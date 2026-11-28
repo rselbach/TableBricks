@@ -75,6 +75,7 @@ jobs:
         with:
           shared-key: ci-macos-rust
           env-vars: MACOSX_DEPLOYMENT_TARGET
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lint and test
         run: |
@@ -128,7 +129,8 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ci-linux-db
+          shared-key: linux-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run live PostgreSQL integration tests
         env:
@@ -139,3 +141,6 @@ jobs:
         env:
           MYSQL_TEST_URL: mysql://root:greendale@127.0.0.1:3306
         run: cargo test --locked -p tb-core --test mysql_live -- --ignored
+
+      - name: Build update tool
+        run: cargo build --locked -p tb-update --bin tb-update-tool

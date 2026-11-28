@@ -49,6 +49,7 @@ pub struct Transport {
 impl Transport {
     /// Creates a transport following redirects only to hosts allowed by `origins`.
     pub fn new(origins: Origins, user_agent: &str) -> Result<Self, String> {
+        drop(rustls::crypto::ring::default_provider().install_default());
         let origins = Arc::new(origins);
         let policy_origins = origins.clone();
         let policy = Policy::custom(move |attempt| {

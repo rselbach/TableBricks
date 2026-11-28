@@ -10,6 +10,11 @@ on:
         description: Version for a manual release build (e.g. 0.1.0); defaults to Cargo.toml version
         required: false
         type: string
+      skip_ci_check:
+        description: Skip verifying that CI passed on this commit
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -22,7 +27,10 @@ jobs:
   check:
     name: Validate version & scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
@@ -68,6 +76,66 @@ jobs:
       - name: Check feed verification script
         run: python3 -m py_compile scripts/verify-published-feeds.py
 
+      - name: Verify CI passed for commit
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_ci_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          deadline=$((SECONDS + 900))
+          seen_run=0
+          while true; do
+            status_json="$(gh run list \
+              --repo "${GITHUB_REPOSITORY}" \
+              --workflow ci.yml \
+              --commit "${COMMIT_SHA}" \
+              --limit 20 \
+              --json status,conclusion,url)"
+
+            verdict="$(STATUS_JSON="${status_json}" python3 - <<'PY'
+          import json, os
+          runs = json.loads(os.environ["STATUS_JSON"])
+          if any(r.get("status") == "completed" and r.get("conclusion") == "success" for r in runs):
+              print("pass")
+          elif any(r.get("status") in {"queued", "in_progress", "waiting", "pending", "requested"} for r in runs):
+              print("wait")
+          elif runs:
+              print("fail:" + (runs[0].get("url") or ""))
+          else:
+              print("none")
+          PY
+            )"
+
+            case "${verdict}" in
+              pass)
+                echo "CI succeeded for ${COMMIT_SHA}"
+                exit 0
+                ;;
+              wait)
+                seen_run=1
+                if (( SECONDS >= deadline )); then
+                  echo "::error::timed out waiting for CI on ${COMMIT_SHA}" >&2
+                  exit 1
+                fi
+                echo "Waiting for CI run on ${COMMIT_SHA} to finish..."
+                sleep 15
+                ;;
+              none)
+                if (( seen_run == 0 && SECONDS < 30 )); then
+                  echo "No CI run registered yet for ${COMMIT_SHA}; retrying..."
+                  sleep 10
+                else
+                  echo "::error::no CI workflow run found for ${COMMIT_SHA}; push to main first or run workflow_dispatch with skip_ci_check=true" >&2
+                  exit 1
+                fi
+                ;;
+              fail:*)
+                echo "::error::CI failed for ${COMMIT_SHA} (${verdict#fail:})" >&2
+                exit 1
+                ;;
+            esac
+          done
+
   build-macos:
     name: Build, sign, and notarize macOS ZIP and DMG
     needs: check
@@ -108,7 +176,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal
           rustup default stable
           [[ "$(uname -m)" == "arm64" ]]
           rustc --version
@@ -117,13 +185,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: macos-rust
+          shared-key: macos-release-rust
           env-vars: MACOSX_DEPLOYMENT_TARGET
-
-      - name: Lint and test
-        run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Import Developer ID signing certificate
         env:
@@ -297,7 +361,8 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: release-update-tool
+          shared-key: linux-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build update tool
         run: cargo build --locked -p tb-update --bin tb-update-tool
