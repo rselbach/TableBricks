@@ -1,4 +1,5 @@
-use rune::{ColorScheme, Key, KeyEvent, MenuItem, Mods, Shortcut, Tx};
+use rune::{ColorScheme, Key, KeyEvent, Label, MenuItem, Mods, Shortcut, Tx};
+use tb_update::UpdateStatus;
 
 use crate::state::{AppState, OverlayState, PickerKind, Screen};
 
@@ -25,6 +26,8 @@ pub enum Action {
     ReloadWorkspace,
     ReloadActiveTab,
     CloseActiveTab,
+    CloseWindow,
+    EditDelete,
     PrevTab,
     NextTab,
     FocusFilter,
@@ -34,7 +37,59 @@ pub enum Action {
     CheckForUpdates,
     OpenSettings,
     SetColorScheme(ColorScheme),
+    ToggleFullScreen,
+    OpenExternalUrl(&'static str),
     DismissOverlay,
+}
+
+/// Snapshot of state flags reflected in native menu checked and enabled states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuContext {
+    pub appearance: ColorScheme,
+    pub in_workspace: bool,
+    pub can_edit_connection: bool,
+    pub sidebar_open: bool,
+    pub console_open: bool,
+    pub inspector_open: bool,
+    pub can_check_updates: bool,
+}
+
+impl MenuContext {
+    /// Initial menu context for the launcher before a session is opened.
+    pub const fn for_launcher(appearance: ColorScheme) -> Self {
+        Self {
+            appearance,
+            in_workspace: false,
+            can_edit_connection: false,
+            sidebar_open: false,
+            console_open: false,
+            inspector_open: false,
+            can_check_updates: true,
+        }
+    }
+
+    /// Derives current menu checked/enabled states from [`AppState`].
+    pub fn from_state(s: &AppState) -> Self {
+        let active = s.active_session();
+        let in_workspace = active.is_some();
+        let can_edit_connection = in_workspace || s.launcher_selected.is_some();
+        let sidebar_open = active.is_some_and(|sess| sess.sidebar_pane.is_open());
+        let console_open = active.is_some_and(|sess| sess.console_open);
+        let inspector_open = active.is_some_and(|sess| sess.inspector_pane.is_open());
+        let can_check_updates = !matches!(
+            s.update.snapshot.status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        );
+        Self {
+            appearance: s.appearance,
+            in_workspace,
+            can_edit_connection,
+            sidebar_open,
+            console_open,
+            inspector_open,
+            can_check_updates,
+        }
+    }
 }
 
 /// Returns whether the platform primary shortcut modifier (`Cmd` on macOS, `Ctrl` elsewhere) is pressed.
@@ -51,8 +106,12 @@ pub const fn primary_prefix() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
 }
 
+const fn has_extra_ctrl(mods: Mods) -> bool {
+    cfg!(target_os = "macos") && mods.ctrl
+}
+
 fn is_primary_enter(ev: &KeyEvent) -> bool {
-    if ev.key != Key::Enter || ev.mods.alt {
+    if ev.key != Key::Enter || ev.mods.alt || has_extra_ctrl(ev.mods) {
         return false;
     }
     if cfg!(target_os = "macos") {
@@ -74,22 +133,27 @@ pub fn action_for_key(ev: &KeyEvent) -> Option<Action> {
             Action::RunCurrentQuery
         });
     }
-    if ev.is_command('t') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('t') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::NewQueryTab);
     }
-    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::SaveQuery);
     }
     if ev.is_command('e') {
-        if ev.mods.shift && !ev.mods.alt {
-            return Some(Action::ExplainQuery);
-        }
-        if !ev.mods.shift && !ev.mods.alt {
-            return Some(Action::ExportData);
+        if !has_extra_ctrl(ev.mods) {
+            if ev.mods.shift && !ev.mods.alt {
+                return Some(Action::ExplainQuery);
+            }
+            if !ev.mods.shift && !ev.mods.alt {
+                return Some(Action::ExportData);
+            }
         }
         return None;
     }
     if ev.is_command('k') {
+        if has_extra_ctrl(ev.mods) {
+            return None;
+        }
         return Some(if ev.mods.shift {
             Action::OpenConnectionSwitcher
         } else if !ev.mods.alt && !ev.mods.ctrl {
@@ -98,40 +162,62 @@ pub fn action_for_key(ev: &KeyEvent) -> Option<Action> {
             return None;
         });
     }
-    if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::QuickJumpObject);
     }
     if ev.is_command('r') {
-        if ev.mods.shift && !ev.mods.alt {
-            return Some(Action::Reconnect);
-        }
-        if ev.mods.alt && !ev.mods.shift {
-            return Some(Action::ReloadActiveTab);
-        }
-        if !ev.mods.shift && !ev.mods.alt {
-            return Some(Action::ReloadWorkspace);
+        if !has_extra_ctrl(ev.mods) {
+            if ev.mods.shift && !ev.mods.alt {
+                return Some(Action::Reconnect);
+            }
+            if ev.mods.alt && !ev.mods.shift {
+                return Some(Action::ReloadActiveTab);
+            }
+            if !ev.mods.shift && !ev.mods.alt {
+                return Some(Action::ReloadWorkspace);
+            }
         }
         return None;
     }
-    if ev.is_command('w') && !ev.mods.shift && !ev.mods.alt {
-        return Some(Action::CloseActiveTab);
+    if ev.is_command('w') && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
+        return Some(if ev.mods.shift {
+            Action::CloseWindow
+        } else {
+            Action::CloseActiveTab
+        });
     }
-    if (ev.is_command('[') || ev.is_command('{')) && ev.mods.shift && !ev.mods.alt {
+    if (ev.is_command('[') || ev.is_command('{'))
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !has_extra_ctrl(ev.mods)
+    {
         return Some(Action::PrevTab);
     }
-    if (ev.is_command(']') || ev.is_command('}')) && ev.mods.shift && !ev.mods.alt {
+    if (ev.is_command(']') || ev.is_command('}'))
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !has_extra_ctrl(ev.mods)
+    {
         return Some(Action::NextTab);
     }
     if ev.is_command('f') {
-        if ev.mods.shift && !ev.mods.alt {
-            return Some(Action::FormatSql);
+        if cfg!(target_os = "macos") && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt {
+            return Some(Action::ToggleFullScreen);
         }
-        if !ev.mods.shift && !ev.mods.alt {
-            return Some(Action::FocusFilter);
+        if !has_extra_ctrl(ev.mods) {
+            if ev.mods.shift && !ev.mods.alt {
+                return Some(Action::FormatSql);
+            }
+            if !ev.mods.shift && !ev.mods.alt {
+                return Some(Action::FocusFilter);
+            }
         }
         return None;
     }
     if ev.is_command('.') {
+        if has_extra_ctrl(ev.mods) {
+            return None;
+        }
         if ev.mods.alt {
             return Some(Action::Disconnect);
         }
@@ -140,25 +226,25 @@ pub fn action_for_key(ev: &KeyEvent) -> Option<Action> {
         }
         return None;
     }
-    if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::NewConnection);
     }
-    if ev.is_command('i') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('i') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::ImportUrl);
     }
-    if ev.is_command('1') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('1') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::ToggleSidebar);
     }
-    if ev.is_command('b') && ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('b') && ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::ToggleSidebar);
     }
-    if ev.is_command('2') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('2') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::ToggleConsole);
     }
-    if ev.is_command('3') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command('3') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::ToggleInspector);
     }
-    if ev.is_command(',') && !ev.mods.shift && !ev.mods.alt {
+    if ev.is_command(',') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
         return Some(Action::OpenSettings);
     }
     None
@@ -330,6 +416,17 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             }
         }
         Action::CloseActiveTab => s.close_active_tab(tx),
+        Action::CloseWindow => {
+            tx.close_window();
+            true
+        }
+        Action::EditDelete => {
+            tx.send_key(KeyEvent {
+                key: Key::Delete,
+                mods: Mods::default(),
+            });
+            true
+        }
         Action::PrevTab => s.cycle_tab(-1, tx),
         Action::NextTab => s.cycle_tab(1, tx),
         Action::FocusFilter => {
@@ -377,6 +474,16 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             s.set_appearance(scheme, tx);
             true
         }
+        Action::ToggleFullScreen => {
+            tx.toggle_full_screen();
+            true
+        }
+        Action::OpenExternalUrl(url) => {
+            if tx.open_url(url).is_err() {
+                s.set_notice(format!("Could not open browser for {url}"), true);
+            }
+            true
+        }
     }
 }
 
@@ -391,178 +498,777 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+/// Registers TableBricks's app-menu display name for AppKit's standard About, Hide, and Quit items.
+///
+/// Ensures unbundled `cargo run` launches show `"TableBricks"` instead of the binary name `tb-app`.
+pub fn configure_labels() {
+    rune::set_labels(|label| match label {
+        Label::About(_) => Some("About TableBricks".to_owned()),
+        Label::Hide(_) => Some("Hide TableBricks".to_owned()),
+        Label::Quit(_) => Some("Quit TableBricks".to_owned()),
+        _ => None,
+    });
+}
+
 fn shortcut(spec: &str) -> Option<Shortcut> {
     spec.parse::<Shortcut>().ok()
 }
 
-fn item_with_shortcut(
-    id: &str,
-    title: &str,
-    menu: &str,
-    chord: &str,
-    action: fn(&mut AppState, &mut Tx),
-) -> MenuItem<AppState> {
-    let mut item = MenuItem::new(title, action).id(id).menu(menu).keys_first();
-    if let Some(sc) = shortcut(chord) {
-        item = item.key_equivalent(sc);
-    }
-    item
+#[derive(Clone, Debug)]
+enum MenuNode {
+    Action {
+        id: &'static str,
+        title: &'static str,
+        menu: Option<&'static str>,
+        after: Option<&'static str>,
+        chord: Option<&'static str>,
+        action: Action,
+        enabled: bool,
+        checked: bool,
+    },
+    Separator {
+        menu: Option<&'static str>,
+        after: Option<&'static str>,
+    },
+    Submenu {
+        id: &'static str,
+        title: &'static str,
+        menu: Option<&'static str>,
+        children: Vec<MenuNode>,
+    },
 }
 
-/// Builds native macOS menu items (`Connection`, `View`, `Theme`) mapped to TableBricks actions.
-pub fn native_menu_items() -> Vec<MenuItem<AppState>> {
-    vec![
-        MenuItem::about("About TableBricks", |s: &mut AppState, tx| {
-            s.set_notice(
-                concat!(
-                    "TableBricks ",
-                    env!("CARGO_PKG_VERSION"),
-                    " — SQL database client built with Rune"
-                ),
-                false,
-            );
-            s.sync_window_title(tx);
-        })
-        .id("tb-about"),
-        MenuItem::new("Check for Updates…", |s: &mut AppState, tx| {
-            dispatch_action(s, Action::CheckForUpdates, tx);
-        })
-        .id("tb-check-updates")
-        .after("tb-about"),
-        MenuItem::separator().after("tb-check-updates"),
-        {
-            let mut item = MenuItem::new("Settings…", |s: &mut AppState, tx| {
-                dispatch_action(s, Action::OpenSettings, tx);
-            })
-            .id("tb-settings")
-            .after("tb-check-updates")
-            .keys_first();
-            if let Some(sc) = shortcut("mod+comma") {
-                item = item.key_equivalent(sc);
+impl MenuNode {
+    const fn item(id: &'static str, title: &'static str, action: Action) -> Self {
+        Self::Action {
+            id,
+            title,
+            menu: None,
+            after: None,
+            chord: None,
+            action,
+            enabled: true,
+            checked: false,
+        }
+    }
+
+    const fn sep() -> Self {
+        Self::Separator {
+            menu: None,
+            after: None,
+        }
+    }
+
+    const fn submenu(
+        id: &'static str,
+        title: &'static str,
+        menu: &'static str,
+        children: Vec<Self>,
+    ) -> Self {
+        Self::Submenu {
+            id,
+            title,
+            menu: Some(menu),
+            children,
+        }
+    }
+
+    const fn in_menu(mut self, target: &'static str) -> Self {
+        match &mut self {
+            Self::Action { menu, .. } | Self::Separator { menu, .. } | Self::Submenu { menu, .. } => {
+                *menu = Some(target);
             }
-            item
-        },
-        item_with_shortcut("conn-new", "New Connection…", "Connection", "mod+n", |s, tx| {
-            dispatch_action(s, Action::NewConnection, tx);
-        }),
-        item_with_shortcut("conn-import", "Import URL…", "Connection", "mod+i", |s, tx| {
-            dispatch_action(s, Action::ImportUrl, tx);
-        }),
-        MenuItem::new("Edit Connection…", |s, tx| {
-            dispatch_action(s, Action::EditActiveConnection, tx);
-        })
-        .id("conn-edit")
-        .menu("Connection"),
-        MenuItem::separator().menu("Connection"),
-        item_with_shortcut("conn-open-db", "Open a Database…", "Connection", "mod+k", |s, tx| {
-            dispatch_action(s, Action::OpenDatabasePicker, tx);
-        }),
-        item_with_shortcut(
-            "conn-open-conn",
-            "Open a Connection…",
-            "Connection",
-            "mod+shift+k",
-            |s, tx| {
-                dispatch_action(s, Action::OpenConnectionSwitcher, tx);
-            },
-        ),
-        item_with_shortcut("conn-quick-jump", "Jump to Table…", "Connection", "mod+p", |s, tx| {
-            dispatch_action(s, Action::QuickJumpObject, tx);
-        }),
-        MenuItem::separator().menu("Connection"),
-        item_with_shortcut("query-new", "New SQL Query", "Connection", "mod+t", |s, tx| {
-            dispatch_action(s, Action::NewQueryTab, tx);
-        }),
-        item_with_shortcut(
-            "query-run-current",
-            "Run Current Query",
-            "Connection",
-            "mod+enter",
-            |s, tx| {
-                dispatch_action(s, Action::RunCurrentQuery, tx);
-            },
-        ),
-        item_with_shortcut(
-            "query-run-all",
-            "Run All Queries",
-            "Connection",
-            "mod+shift+enter",
-            |s, tx| {
-                dispatch_action(s, Action::RunAllQueries, tx);
-            },
-        ),
-        item_with_shortcut("query-cancel", "Cancel Running Query", "Connection", "mod+period", |s, tx| {
-            dispatch_action(s, Action::CancelQuery, tx);
-        }),
-        item_with_shortcut("query-format", "Format SQL", "Connection", "mod+shift+f", |s, tx| {
-            dispatch_action(s, Action::FormatSql, tx);
-        }),
-        item_with_shortcut("query-explain", "Explain Current Query", "Connection", "mod+shift+e", |s, tx| {
-            dispatch_action(s, Action::ExplainQuery, tx);
-        }),
-        item_with_shortcut("query-save", "Save / Review Changes…", "Connection", "mod+s", |s, tx| {
-            dispatch_action(s, Action::SaveQuery, tx);
-        }),
-        item_with_shortcut("data-export", "Export Data…", "Connection", "mod+e", |s, tx| {
-            dispatch_action(s, Action::ExportData, tx);
-        }),
-        MenuItem::new("Connection Launcher", |s, tx| {
-            dispatch_action(s, Action::ShowLauncher, tx);
-        })
-        .id("conn-launcher")
-        .menu("Connection"),
-        MenuItem::separator().menu("Connection"),
-        item_with_shortcut("conn-reload", "Reload Workspace", "Connection", "mod+r", |s, tx| {
-            dispatch_action(s, Action::ReloadWorkspace, tx);
-        }),
-        item_with_shortcut("conn-reload-tab", "Reload Current Tab", "Connection", "mod+alt+r", |s, tx| {
-            dispatch_action(s, Action::ReloadActiveTab, tx);
-        }),
-        item_with_shortcut("conn-close-tab", "Close Tab", "Connection", "mod+w", |s, tx| {
-            dispatch_action(s, Action::CloseActiveTab, tx);
-        }),
-        item_with_shortcut("conn-reconnect", "Reconnect", "Connection", "mod+shift+r", |s, tx| {
-            dispatch_action(s, Action::Reconnect, tx);
-        }),
-        item_with_shortcut("conn-disconnect", "Disconnect", "Connection", "mod+alt+period", |s, tx| {
-            dispatch_action(s, Action::Disconnect, tx);
-        }),
-        item_with_shortcut("nav-filter", "Filter Table…", "Navigate", "mod+f", |s, tx| {
-            dispatch_action(s, Action::FocusFilter, tx);
-        }),
-        MenuItem::new("Previous Tab", |s, tx| {
-            dispatch_action(s, Action::PrevTab, tx);
-        })
-        .id("nav-prev-tab")
-        .menu("Navigate"),
-        MenuItem::new("Next Tab", |s, tx| {
-            dispatch_action(s, Action::NextTab, tx);
-        })
-        .id("nav-next-tab")
-        .menu("Navigate"),
-        item_with_shortcut("view-sidebar", "Toggle Sidebar", "View", "mod+1", |s, tx| {
-            dispatch_action(s, Action::ToggleSidebar, tx);
-        }),
-        item_with_shortcut("view-console", "Toggle Console Log", "View", "mod+2", |s, tx| {
-            dispatch_action(s, Action::ToggleConsole, tx);
-        }),
-        item_with_shortcut("view-inspector", "Toggle Inspector", "View", "mod+3", |s, tx| {
-            dispatch_action(s, Action::ToggleInspector, tx);
-        }),
-        MenuItem::new("System", |s, tx| {
-            dispatch_action(s, Action::SetColorScheme(ColorScheme::System), tx);
-        })
-        .id("theme-system")
-        .menu("Theme"),
-        MenuItem::new("Light", |s, tx| {
-            dispatch_action(s, Action::SetColorScheme(ColorScheme::Light), tx);
-        })
-        .id("theme-light")
-        .menu("Theme"),
-        MenuItem::new("Dark", |s, tx| {
-            dispatch_action(s, Action::SetColorScheme(ColorScheme::Dark), tx);
-        })
-        .id("theme-dark")
-        .menu("Theme"),
+        }
+        self
+    }
+
+    const fn after(mut self, anchor: &'static str) -> Self {
+        match &mut self {
+            Self::Action { after, .. } | Self::Separator { after, .. } => *after = Some(anchor),
+            Self::Submenu { .. } => {}
+        }
+        self
+    }
+
+    const fn chord(mut self, spec: &'static str) -> Self {
+        if let Self::Action { chord, .. } = &mut self {
+            *chord = Some(spec);
+        }
+        self
+    }
+
+    const fn enabled(mut self, value: bool) -> Self {
+        if let Self::Action { enabled, .. } = &mut self {
+            *enabled = value;
+        }
+        self
+    }
+
+    const fn checked(mut self, value: bool) -> Self {
+        if let Self::Action { checked, .. } = &mut self {
+            *checked = value;
+        }
+        self
+    }
+
+    fn into_menu_item(self) -> MenuItem<AppState> {
+        match self {
+            Self::Action {
+                id,
+                title,
+                menu,
+                after,
+                chord,
+                action,
+                enabled,
+                checked,
+            } => {
+                let mut item = MenuItem::with_action(title, move |s: &mut AppState, tx: &mut Tx| {
+                    dispatch_action(s, action, tx);
+                })
+                .id(id)
+                .enabled(enabled)
+                .checked(checked);
+                if let Some(m) = menu {
+                    item = item.menu(m);
+                }
+                if let Some(a) = after {
+                    item = item.after(a);
+                }
+                if let Some(spec) = chord {
+                    item = item.keys_first();
+                    if let Some(sc) = shortcut(spec) {
+                        item = item.key_equivalent(sc);
+                    }
+                }
+                item
+            }
+            Self::Separator { menu, after } => {
+                let mut item = MenuItem::separator();
+                if let Some(m) = menu {
+                    item = item.menu(m);
+                }
+                if let Some(a) = after {
+                    item = item.after(a);
+                }
+                item
+            }
+            Self::Submenu {
+                id,
+                title,
+                menu,
+                children,
+            } => {
+                let mut item =
+                    MenuItem::submenu(title, children.into_iter().map(Self::into_menu_item)).id(id);
+                if let Some(m) = menu {
+                    item = item.menu(m);
+                }
+                item
+            }
+        }
+    }
+}
+
+fn app_menu(ctx: MenuContext) -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("App/CheckForUpdates", "Check for Updates…", Action::CheckForUpdates)
+            .enabled(ctx.can_check_updates),
+        MenuNode::sep(),
+        MenuNode::item("App/Settings", "Settings…", Action::OpenSettings).chord("mod+comma"),
     ]
+}
+
+fn file_menu() -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("File/NewConnection", "New Connection…", Action::NewConnection)
+            .in_menu("File")
+            .chord("mod+n"),
+        MenuNode::item("File/ImportUrl", "Import URL…", Action::ImportUrl)
+            .in_menu("File")
+            .chord("mod+i"),
+        MenuNode::item("File/NewQuery", "New SQL Query", Action::NewQueryTab)
+            .in_menu("File")
+            .chord("mod+t"),
+        MenuNode::sep().in_menu("File"),
+        MenuNode::item("File/Save", "Save / Review Changes…", Action::SaveQuery)
+            .in_menu("File")
+            .chord("mod+s"),
+        MenuNode::item("File/Export", "Export Data…", Action::ExportData)
+            .in_menu("File")
+            .chord("mod+e"),
+        MenuNode::sep().in_menu("File"),
+        MenuNode::item("File/CloseTab", "Close Tab", Action::CloseActiveTab)
+            .in_menu("File")
+            .chord("mod+w"),
+        MenuNode::item("File/CloseWindow", "Close Window", Action::CloseWindow)
+            .in_menu("File")
+            .chord("mod+shift+w"),
+    ]
+}
+
+fn edit_menu() -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("Edit/Delete", "Delete", Action::EditDelete)
+            .in_menu("Edit")
+            .after("paste:"),
+        MenuNode::sep().in_menu("Edit").after("selectAll:"),
+        MenuNode::item("Edit/Filter", "Filter Table…", Action::FocusFilter)
+            .in_menu("Edit")
+            .after("selectAll:")
+            .chord("mod+f"),
+    ]
+}
+
+fn view_menu(ctx: MenuContext) -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("View/ToggleSidebar", "Toggle Sidebar", Action::ToggleSidebar)
+            .in_menu("View")
+            .chord("mod+1")
+            .checked(ctx.in_workspace && ctx.sidebar_open),
+        MenuNode::item("View/ToggleConsole", "Toggle Console Log", Action::ToggleConsole)
+            .in_menu("View")
+            .chord("mod+2")
+            .checked(ctx.in_workspace && ctx.console_open),
+        MenuNode::item("View/ToggleInspector", "Toggle Inspector", Action::ToggleInspector)
+            .in_menu("View")
+            .chord("mod+3")
+            .checked(ctx.in_workspace && ctx.inspector_open),
+        MenuNode::sep().in_menu("View"),
+        MenuNode::item("View/ReloadWorkspace", "Reload Workspace", Action::ReloadWorkspace)
+            .in_menu("View")
+            .chord("mod+r"),
+        MenuNode::item("View/ReloadTab", "Reload Current Tab", Action::ReloadActiveTab)
+            .in_menu("View")
+            .chord("mod+alt+r"),
+        MenuNode::sep().in_menu("View"),
+        MenuNode::submenu(
+            "View/Appearance",
+            "Appearance",
+            "View",
+            vec![
+                MenuNode::item(
+                    "View/Appearance/System",
+                    "System",
+                    Action::SetColorScheme(ColorScheme::System),
+                )
+                .checked(ctx.appearance == ColorScheme::System),
+                MenuNode::item(
+                    "View/Appearance/Light",
+                    "Light",
+                    Action::SetColorScheme(ColorScheme::Light),
+                )
+                .checked(ctx.appearance == ColorScheme::Light),
+                MenuNode::item(
+                    "View/Appearance/Dark",
+                    "Dark",
+                    Action::SetColorScheme(ColorScheme::Dark),
+                )
+                .checked(ctx.appearance == ColorScheme::Dark),
+            ],
+        ),
+        MenuNode::sep().in_menu("View"),
+        MenuNode::item("View/ToggleFullScreen", "Toggle Full Screen", Action::ToggleFullScreen)
+            .in_menu("View")
+            .chord("ctrl+mod+f"),
+    ]
+}
+
+fn connection_menu(ctx: MenuContext) -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("Connection/Edit", "Edit Connection…", Action::EditActiveConnection)
+            .in_menu("Connection")
+            .enabled(ctx.can_edit_connection),
+        MenuNode::sep().in_menu("Connection"),
+        MenuNode::item("Connection/Reconnect", "Reconnect", Action::Reconnect)
+            .in_menu("Connection")
+            .chord("mod+shift+r"),
+        MenuNode::item("Connection/Disconnect", "Disconnect", Action::Disconnect)
+            .in_menu("Connection")
+            .chord("mod+alt+period"),
+    ]
+}
+
+fn query_menu() -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("Query/RunCurrent", "Run Current Query", Action::RunCurrentQuery)
+            .in_menu("Query")
+            .chord("mod+enter"),
+        MenuNode::item("Query/RunAll", "Run All Queries", Action::RunAllQueries)
+            .in_menu("Query")
+            .chord("mod+shift+enter"),
+        MenuNode::item("Query/Explain", "Explain Current Query", Action::ExplainQuery)
+            .in_menu("Query")
+            .chord("mod+shift+e"),
+        MenuNode::item("Query/Cancel", "Cancel Running Query", Action::CancelQuery)
+            .in_menu("Query")
+            .chord("mod+period"),
+        MenuNode::sep().in_menu("Query"),
+        MenuNode::item("Query/Format", "Format SQL", Action::FormatSql)
+            .in_menu("Query")
+            .chord("mod+shift+f"),
+    ]
+}
+
+fn go_menu(ctx: MenuContext) -> Vec<MenuNode> {
+    vec![
+        MenuNode::item("Go/Launcher", "Connection Launcher", Action::ShowLauncher)
+            .in_menu("Go")
+            .enabled(ctx.in_workspace),
+        MenuNode::item("Go/OpenConnection", "Open Connection…", Action::OpenConnectionSwitcher)
+            .in_menu("Go")
+            .chord("mod+shift+k"),
+        MenuNode::item("Go/OpenDatabase", "Open Database…", Action::OpenDatabasePicker)
+            .in_menu("Go")
+            .chord("mod+k"),
+        MenuNode::item("Go/JumpToTable", "Jump to Table…", Action::QuickJumpObject)
+            .in_menu("Go")
+            .chord("mod+p"),
+        MenuNode::sep().in_menu("Go"),
+        MenuNode::item("Go/PreviousTab", "Previous Tab", Action::PrevTab)
+            .in_menu("Go")
+            .chord("mod+shift+bracketleft"),
+        MenuNode::item("Go/NextTab", "Next Tab", Action::NextTab)
+            .in_menu("Go")
+            .chord("mod+shift+bracketright"),
+    ]
+}
+
+fn help_menu() -> Vec<MenuNode> {
+    vec![
+        MenuNode::item(
+            "Help/GitHub",
+            "TableBricks on GitHub",
+            Action::OpenExternalUrl("https://github.com/rselbach/TableBricks"),
+        )
+        .in_menu("Help"),
+        MenuNode::item(
+            "Help/ReleaseNotes",
+            "Release Notes",
+            Action::OpenExternalUrl("https://github.com/rselbach/TableBricks/releases"),
+        )
+        .in_menu("Help"),
+        MenuNode::sep().in_menu("Help"),
+        MenuNode::item(
+            "Help/ReportIssue",
+            "Report an Issue…",
+            Action::OpenExternalUrl("https://github.com/rselbach/TableBricks/issues/new"),
+        )
+        .in_menu("Help"),
+    ]
+}
+
+fn menu_specs(ctx: MenuContext) -> Vec<MenuNode> {
+    [
+        app_menu(ctx),
+        file_menu(),
+        edit_menu(),
+        view_menu(ctx),
+        connection_menu(ctx),
+        query_menu(),
+        go_menu(ctx),
+        help_menu(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Builds native macOS menu items (`App`, `File`, `Edit`, `View`, `Connection`, `Query`, `Go`, `Help`)
+/// keeping AppKit's standard About, Hide, Services, Quit, Edit, and Window items intact.
+pub fn native_menu_items(ctx: MenuContext) -> Vec<MenuItem<AppState>> {
+    menu_specs(ctx)
+        .into_iter()
+        .map(MenuNode::into_menu_item)
+        .collect()
+}
+
+/// Installs native macOS menus and keeps checked/enabled menu states synchronized with [`AppState`].
+pub fn install_native_menu(
+    app: rune::App<AppState>,
+    initial: MenuContext,
+) -> rune::App<AppState> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = native_menu_items(initial)
+            .into_iter()
+            .fold(app, rune::App::menu_item);
+        let handle = app.handle();
+        let mut last = initial;
+        app.on_frame_drawn(move |rt| {
+            let next = MenuContext::from_state(&rt.state);
+            if next != last {
+                last = next;
+                let _updated = handle.set_menu(native_menu_items(next));
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = initial;
+        app
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::scenes::sample_store_data;
+    use crate::state::{ConnectionState, SessionState};
+    use tb_core::RequestId;
+    use tb_update::{UpdateFailure, UpdateStatus};
+
+    fn collect_nodes<'a>(nodes: &'a [MenuNode], out: &mut Vec<(&'a MenuNode, bool)>, nested: bool) {
+        for node in nodes {
+            out.push((node, nested));
+            if let MenuNode::Submenu { children, .. } = node {
+                collect_nodes(children, out, true);
+            }
+        }
+    }
+
+    #[test]
+    fn menu_specs_have_unique_ids_valid_distinct_chords_and_valid_structure() {
+        let specs = menu_specs(MenuContext::for_launcher(ColorScheme::Dark));
+        let mut flat = Vec::new();
+        collect_nodes(&specs, &mut flat, false);
+
+        let mut ids = HashSet::new();
+        let mut chords = HashSet::new();
+        let mut top_menus = Vec::new();
+
+        for &(node, nested) in &flat {
+            match node {
+                MenuNode::Action {
+                    id,
+                    title,
+                    menu,
+                    after,
+                    chord,
+                    enabled,
+                    ..
+                } => {
+                    assert!(!id.trim().is_empty(), "menu item id must not be empty");
+                    assert!(!title.trim().is_empty(), "menu item title must not be empty");
+                    assert!(ids.insert(*id), "duplicate menu item id: {id}");
+                    if nested {
+                        assert!(menu.is_none(), "nested item {id} must not set menu");
+                        assert!(after.is_none(), "nested item {id} must not set after");
+                    } else if let Some(m) = menu
+                        && !top_menus.contains(m)
+                    {
+                        top_menus.push(*m);
+                    }
+                    if let Some(spec) = chord {
+                        assert!(
+                            *enabled,
+                            "menu item {id} has key_equivalent {spec} and must stay enabled"
+                        );
+                        let parsed = spec
+                            .parse::<Shortcut>()
+                            .unwrap_or_else(|e| panic!("invalid shortcut {spec} on {id}: {e}"));
+                        assert!(
+                            chords.insert(parsed.to_string()),
+                            "duplicate shortcut {spec} ({parsed}) on {id}"
+                        );
+                    }
+                }
+                MenuNode::Separator { menu, after } => {
+                    if nested {
+                        assert!(menu.is_none(), "nested separator must not set menu");
+                        assert!(after.is_none(), "nested separator must not set after");
+                    }
+                }
+                MenuNode::Submenu {
+                    id,
+                    title,
+                    menu,
+                    children,
+                } => {
+                    assert!(!id.trim().is_empty(), "submenu id must not be empty");
+                    assert!(!title.trim().is_empty(), "submenu title must not be empty");
+                    assert!(ids.insert(*id), "duplicate submenu id: {id}");
+                    assert!(!children.is_empty(), "submenu {id} must have children");
+                    if let Some(m) = menu
+                        && !top_menus.contains(m)
+                    {
+                        top_menus.push(*m);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            top_menus,
+            vec!["File", "Edit", "View", "Connection", "Query", "Go", "Help"]
+        );
+        assert!(!top_menus.contains(&"Theme"));
+
+        assert!(
+            !flat.iter().any(|(node, _)| matches!(
+                node,
+                MenuNode::Action { id, title, .. } if *id == "tb-about" || title.contains("About")
+            )),
+            "custom About item must stay absent so AppKit's standard About panel remains active"
+        );
+
+        assert!(flat.iter().any(|(node, nested)| matches!(
+            node,
+            MenuNode::Action {
+                id: "Edit/Delete",
+                menu: Some("Edit"),
+                after: Some("paste:"),
+                ..
+            } if !nested
+        )));
+
+        let edit_nodes: Vec<&MenuNode> = flat
+            .iter()
+            .filter_map(|(node, nested)| {
+                if *nested {
+                    return None;
+                }
+                match node {
+                    MenuNode::Action { menu: Some("Edit"), .. }
+                    | MenuNode::Separator { menu: Some("Edit"), .. } => Some(*node),
+                    _ => None,
+                }
+            })
+            .collect();
+        let filter_pos = edit_nodes
+            .iter()
+            .position(|node| matches!(
+                node,
+                MenuNode::Action {
+                    id: "Edit/Filter",
+                    after: Some("selectAll:"),
+                    ..
+                }
+            ))
+            .expect("Edit/Filter should be anchored after selectAll:");
+        assert!(
+            filter_pos > 0
+                && matches!(
+                    edit_nodes[filter_pos - 1],
+                    MenuNode::Separator {
+                        menu: Some("Edit"),
+                        after: Some("selectAll:"),
+                    }
+                ),
+            "Edit/Filter should be immediately preceded by a separator after selectAll:"
+        );
+
+        assert!(flat.iter().any(|(node, nested)| match node {
+            MenuNode::Submenu {
+                id: "View/Appearance",
+                menu: Some("View"),
+                children,
+                ..
+            } if !nested => {
+                let child_ids: Vec<&str> = children
+                    .iter()
+                    .filter_map(|c| match c {
+                        MenuNode::Action { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                child_ids
+                    == [
+                        "View/Appearance/System",
+                        "View/Appearance/Light",
+                        "View/Appearance/Dark",
+                    ]
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn action_for_key_maps_window_and_fullscreen_chords_without_extra_ctrl_bleed() {
+        let cmd = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        let cmd_shift = Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        };
+        let ctrl_cmd = Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+
+        assert_eq!(
+            action_for_key(&KeyEvent {
+                key: Key::Command('w'),
+                mods: cmd,
+            }),
+            Some(Action::CloseActiveTab)
+        );
+        assert_eq!(
+            action_for_key(&KeyEvent {
+                key: Key::Command('w'),
+                mods: cmd_shift,
+            }),
+            Some(Action::CloseWindow)
+        );
+        assert_eq!(
+            action_for_key(&KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd,
+            }),
+            Some(Action::FocusFilter)
+        );
+        assert_eq!(
+            action_for_key(&KeyEvent {
+                key: Key::Command('f'),
+                mods: cmd_shift,
+            }),
+            Some(Action::FormatSql)
+        );
+        assert_eq!(
+            action_for_key(&KeyEvent {
+                key: Key::Command('['),
+                mods: cmd_shift,
+            }),
+            Some(Action::PrevTab)
+        );
+        assert_eq!(
+            action_for_key(&KeyEvent {
+                key: Key::Command(']'),
+                mods: cmd_shift,
+            }),
+            Some(Action::NextTab)
+        );
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                action_for_key(&KeyEvent {
+                    key: Key::Command('f'),
+                    mods: ctrl_cmd,
+                }),
+                Some(Action::ToggleFullScreen)
+            );
+            assert_eq!(
+                action_for_key(&KeyEvent {
+                    key: Key::Command('t'),
+                    mods: ctrl_cmd,
+                }),
+                None
+            );
+            assert_eq!(
+                action_for_key(&KeyEvent {
+                    key: Key::Command('w'),
+                    mods: ctrl_cmd,
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn menu_context_tracks_launcher_workspace_panes_and_update_status() {
+        let mut s = AppState::init_in_memory(sample_store_data());
+        s.appearance = ColorScheme::Light;
+        s.launcher_selected = None;
+
+        let launcher_ctx = MenuContext::from_state(&s);
+        assert_eq!(
+            launcher_ctx,
+            MenuContext {
+                appearance: ColorScheme::Light,
+                in_workspace: false,
+                can_edit_connection: false,
+                sidebar_open: false,
+                console_open: false,
+                inspector_open: false,
+                can_check_updates: true,
+            }
+        );
+
+        s.launcher_selected = Some(s.connections[0].id);
+        assert!(MenuContext::from_state(&s).can_edit_connection);
+
+        let sid = s.alloc_session_id();
+        let mut session = SessionState::new(sid, s.connections[0].clone(), RequestId::new(1));
+        session.status = ConnectionState::Disconnected { reason: None };
+        session.console_open = true;
+        session.inspector_pane.set_open(false);
+        s.sessions.insert(sid, session);
+        s.screen = Screen::Workspace(sid);
+        s.launcher_selected = None;
+
+        let ws_ctx = MenuContext::from_state(&s);
+        assert!(ws_ctx.in_workspace);
+        assert!(ws_ctx.can_edit_connection);
+        assert!(ws_ctx.sidebar_open);
+        assert!(ws_ctx.console_open);
+        assert!(!ws_ctx.inspector_open);
+
+        s.update.snapshot.status = UpdateStatus::Checking;
+        assert!(!MenuContext::from_state(&s).can_check_updates);
+
+        s.update.snapshot.status = UpdateStatus::Downloading {
+            version: "0.5.5".to_owned(),
+            percent: 42,
+        };
+        assert!(!MenuContext::from_state(&s).can_check_updates);
+
+        s.update.snapshot.status = UpdateStatus::Installing {
+            version: "0.5.5".to_owned(),
+        };
+        assert!(!MenuContext::from_state(&s).can_check_updates);
+
+        s.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::Check);
+        assert!(MenuContext::from_state(&s).can_check_updates);
+
+        // Ensure menu_specs reflects workspace flags dynamically.
+        let specs = menu_specs(ws_ctx);
+        let mut flat = Vec::new();
+        collect_nodes(&specs, &mut flat, false);
+        let find_item = |target_id: &str| {
+            flat.iter()
+                .find_map(|(node, _)| match node {
+                    MenuNode::Action {
+                        id,
+                        enabled,
+                        checked,
+                        ..
+                    } if *id == target_id => Some((*enabled, *checked)),
+                    _ => None,
+                })
+                .expect("menu item should exist")
+        };
+        assert_eq!(find_item("App/CheckForUpdates"), (true, false));
+        assert_eq!(find_item("View/ToggleSidebar"), (true, true));
+        assert_eq!(find_item("View/ToggleConsole"), (true, true));
+        assert_eq!(find_item("View/ToggleInspector"), (true, false));
+        assert_eq!(find_item("View/Appearance/Light"), (true, true));
+        assert_eq!(find_item("View/Appearance/Dark"), (true, false));
+        assert_eq!(find_item("Connection/Edit"), (true, false));
+        assert_eq!(find_item("Go/Launcher"), (true, false));
+    }
+
+    #[test]
+    fn configure_labels_uses_tablebricks_display_name() {
+        configure_labels();
+        assert_eq!(
+            rune::labels::label(Label::About("tb-app")),
+            "About TableBricks"
+        );
+        assert_eq!(
+            rune::labels::label(Label::Hide("tb-app")),
+            "Hide TableBricks"
+        );
+        assert_eq!(
+            rune::labels::label(Label::Quit("tb-app")),
+            "Quit TableBricks"
+        );
+        assert_eq!(rune::labels::label(Label::Services), "Services");
+    }
 }

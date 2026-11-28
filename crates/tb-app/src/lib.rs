@@ -36,14 +36,15 @@ pub fn run() {
         .map(|settings| state::appearance_from_pref(settings.appearance))
         .unwrap_or(ColorScheme::System);
 
+    platform::configure_labels();
+
     let base = App::new(spec)
         .color_scheme(initial_scheme)
         .standard_menus()
         .on_quit(|s: &mut AppState, _| s.install_update_on_quit());
 
-    let app = platform::native_menu_items()
-        .into_iter()
-        .fold(base, App::menu_item);
+    let initial_menu_ctx = platform::MenuContext::for_launcher(initial_scheme);
+    let app = platform::install_native_menu(base, initial_menu_ctx);
 
     app.run();
 }
