@@ -1,0 +1,22 @@
+[package]
+name = "tb-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+directories.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+tokio.workspace = true
+tb-core.workspace = true
+tb-update.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

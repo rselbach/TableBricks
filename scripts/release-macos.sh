@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, sign, notarize, staple, verify, and package TableView as a macOS DMG and update ZIP.
+# Build, sign, notarize, staple, verify, and package TableBricks as a macOS DMG and update ZIP.
 # Usage: scripts/release-macos.sh [--skip-notarize] [--version X.Y.Z] [--build N]
 
 set -euo pipefail
@@ -7,10 +7,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly ROOT
 readonly SOURCE_PLIST="${ROOT}/packaging/macos/Info.plist"
-readonly UPDATE_REQUIREMENT="${ROOT}/crates/tv-update/update-requirement.txt"
+readonly UPDATE_REQUIREMENT="${ROOT}/crates/tb-update/update-requirement.txt"
 readonly BUILD_DIR="${ROOT}/build"
-readonly APP_DIR="${BUILD_DIR}/TableView.app"
-readonly VOLUME_NAME="TableView"
+readonly APP_DIR="${BUILD_DIR}/TableBricks.app"
+readonly VOLUME_NAME="TableBricks"
 
 STAGING=""
 MOUNT_POINT=""
@@ -133,7 +133,7 @@ notarize() {
   local submission="$1"
   local target="$2"
   local label="$3"
-  local auth=(--keychain-profile "${NOTARY_PROFILE:-tableview-notary}")
+  local auth=(--keychain-profile "${NOTARY_PROFILE:-tablebricks-notary}")
   if uses_apple_id; then
     auth=(
       --apple-id "${APPLE_ID}"
@@ -180,7 +180,7 @@ notarize() {
 }
 
 notarize_app() {
-  local submission="${STAGING}/TableView-notarize.zip"
+  local submission="${STAGING}/TableBricks-notarize.zip"
   ditto -c -k --keepParent "${APP_DIR}" "${submission}"
   notarize "${submission}" "${APP_DIR}" "app"
   spctl --assess --type execute --verbose=4 "${APP_DIR}"
@@ -204,8 +204,8 @@ verify_app_zip() {
   mkdir -p "${unpack_dir}"
   ditto -x -k "${zip}" "${unpack_dir}"
 
-  local unpacked_app="${unpack_dir}/TableView.app"
-  [[ -d "${unpacked_app}" ]] || die "ZIP has no TableView.app"
+  local unpacked_app="${unpack_dir}/TableBricks.app"
+  [[ -d "${unpacked_app}" ]] || die "ZIP has no TableBricks.app"
 
   local plist="${unpacked_app}/Contents/Info.plist"
   local got_version
@@ -234,7 +234,7 @@ create_dmg() {
 
   rm -rf "${root}"
   mkdir -p "${root}"
-  ditto "${APP_DIR}" "${root}/TableView.app"
+  ditto "${APP_DIR}" "${root}/TableBricks.app"
   ln -s /Applications "${root}/Applications"
   rm -f "${dmg}"
 
@@ -273,8 +273,8 @@ verify_dmg() {
   hdiutil attach -quiet -readonly -nobrowse -noautoopen \
     -mountpoint "${MOUNT_POINT}" "${dmg}"
 
-  local mounted_app="${MOUNT_POINT}/TableView.app"
-  [[ -d "${mounted_app}" ]] || die "DMG has no TableView.app"
+  local mounted_app="${MOUNT_POINT}/TableBricks.app"
+  [[ -d "${mounted_app}" ]] || die "DMG has no TableBricks.app"
 
   local link
   link="$(readlink "${MOUNT_POINT}/Applications" || true)"
@@ -364,12 +364,12 @@ main() {
     echo "skipping notarization" >&2
   fi
 
-  local zip_name="TableView-${version}-macos-arm64.zip"
+  local zip_name="TableBricks-${version}-macos-arm64.zip"
   local zip="${BUILD_DIR}/${zip_name}"
   create_app_zip "${zip}"
   verify_app_zip "${zip}" "${version}" "${build}" "${notarize_dmg}"
 
-  local dmg_name="TableView-${version}-macos-arm64.dmg"
+  local dmg_name="TableBricks-${version}-macos-arm64.dmg"
   local dmg="${BUILD_DIR}/${dmg_name}"
   create_dmg "${dmg}" "${identity}"
   if [[ "${notarize_dmg}" == "true" ]]; then

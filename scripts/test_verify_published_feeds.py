@@ -26,7 +26,7 @@ def make_feed(version: str, build: int, extra: str = "") -> bytes:
     payload = json.dumps(
         {
             "schema": 1,
-            "app": "com.rselbach.tableview",
+            "app": "com.rselbach.tablebricks",
             "channel": "stable",
             "version": version,
             "build": build,

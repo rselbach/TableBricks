@@ -133,9 +133,9 @@ jobs:
       - name: Run live PostgreSQL integration tests
         env:
           POSTGRES_TEST_URL: postgres://postgres:greendale@127.0.0.1:5432/postgres?sslmode=disable
-        run: cargo test --locked -p tv-core --test postgres_live -- --ignored
+        run: cargo test --locked -p tb-core --test postgres_live -- --ignored
 
       - name: Run live MySQL integration tests
         env:
           MYSQL_TEST_URL: mysql://root:greendale@127.0.0.1:3306
-        run: cargo test --locked -p tv-core --test mysql_live -- --ignored
+        run: cargo test --locked -p tb-core --test mysql_live -- --ignored

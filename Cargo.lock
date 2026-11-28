@@ -4714,6 +4714,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb-app"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "directories",
+ "rune",
+ "rune-kit",
+ "tb-core",
+ "tb-update",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "tb-core"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "directories",
+ "exacl",
+ "futures-core",
+ "mysql_async",
+ "rusqlite",
+ "rustix 1.1.6",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sqlparser",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "url",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
+name = "tb-update"
+version = "0.4.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "reqwest",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5067,66 +5127,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "tv-app"
-version = "0.4.0"
-dependencies = [
- "chrono",
- "directories",
- "rune",
- "rune-kit",
- "tempfile",
- "tokio",
- "tv-core",
- "tv-update",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "tv-core"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "chrono",
- "directories",
- "exacl",
- "futures-core",
- "mysql_async",
- "rusqlite",
- "rustix 1.1.6",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "sqlparser",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "url",
- "uuid",
- "webpki-roots",
-]
-
-[[package]]
-name = "tv-update"
-version = "0.4.0"
-dependencies = [
- "base64 0.23.1",
- "ed25519-dalek",
- "reqwest",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "tempfile",
- "tokio",
-]
 
 [[package]]
 name = "twox-hash"

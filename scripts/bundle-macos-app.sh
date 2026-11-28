@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and assemble a signed build/TableView.app bundle on macOS.
+# Build and assemble a signed build/TableBricks.app bundle on macOS.
 # Usage: scripts/bundle-macos-app.sh [--binary PATH] [debug|release]
 
 set -euo pipefail
@@ -10,7 +10,7 @@ readonly PACKAGING_DIR="${ROOT}/packaging/macos"
 readonly SOURCE_PLIST="${PACKAGING_DIR}/Info.plist"
 readonly SOURCE_ICON="${PACKAGING_DIR}/AppIcon.icns"
 readonly BUILD_DIR="${ROOT}/build"
-readonly APP_DIR="${BUILD_DIR}/TableView.app"
+readonly APP_DIR="${BUILD_DIR}/TableBricks.app"
 readonly DEVELOPER_ID="Developer ID Application"
 
 usage() {
@@ -70,7 +70,7 @@ codesign_run() {
 
 build_binary() {
   local profile="$1"
-  local cargo_args=(build --locked -p tv-app)
+  local cargo_args=(build --locked -p tb-app)
   if [[ "${profile}" == "release" ]]; then
     cargo_args+=(--release)
   fi
@@ -166,7 +166,7 @@ main() {
   else
     build_binary "${profile}"
     local target_dir="${CARGO_TARGET_DIR:-${ROOT}/target}"
-    binary_path="${target_dir}/${profile}/tv-app"
+    binary_path="${target_dir}/${profile}/tb-app"
   fi
 
   [[ -f "${binary_path}" ]] || die "binary not found: ${binary_path}"

@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-FEED_URL = "https://rselbach.github.io/TableView/update.json"
+FEED_URL = "https://rselbach.github.io/TableBricks/update.json"
 MAX_FEED_BYTES = 64 * 1024
 
 
@@ -119,7 +119,7 @@ def verify_published(tar_path: str, feed_url: str, attempts: int = 12, retry_del
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify TableView update feed publication")
+    parser = argparse.ArgumentParser(description="Verify TableBricks update feed publication")
     parser.add_argument("artifact_tar", help="Path to Pages artifact tarball containing update.json")
     parser.add_argument(
         "--check-advance",

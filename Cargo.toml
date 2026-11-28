@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/tv-core",
-    "crates/tv-update",
-    "crates/tv-app",
+    "crates/tb-core",
+    "crates/tb-update",
+    "crates/tb-app",
 ]
 
 [workspace.package]
@@ -12,8 +12,8 @@ license = "MIT"
 version = "0.4.0"
 
 [workspace.dependencies]
-tv-core = { path = "crates/tv-core" }
-tv-update = { path = "crates/tv-update" }
+tb-core = { path = "crates/tb-core" }
+tb-update = { path = "crates/tb-update" }
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
