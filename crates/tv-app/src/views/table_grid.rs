@@ -56,6 +56,9 @@ pub fn build_tab_bar(session: &SessionState, k: &Kit, cx: &Cx<AppState>) -> El {
             _ => &icons::TABLE,
         };
         let dirty_title = match &tab.content {
+            TabContent::Query(q) if q.has_staged_changes() => {
+                format!("{display_title} • {}", q.total_staged_change_count())
+            }
             TabContent::Query(q) if q.is_dirty() => format!("{display_title} •"),
             TabContent::Table(t) if t.staged.has_changes() => {
                 format!("{display_title} • {}", t.staged.change_count())
@@ -167,8 +170,12 @@ pub fn build_table_tab(
 }
 
 fn build_nontransactional_banner(tab: &TableTabState, k: &Kit) -> El {
+    build_nontransactional_banner_for_support(&tab.transaction_support(), k)
+}
+
+pub(crate) fn build_nontransactional_banner_for_support(support: &TableTransactionSupport, k: &Kit) -> El {
     let c = &k.c;
-    let msg = match tab.transaction_support() {
+    let msg = match support {
         TableTransactionSupport::Unsupported { engine } => format!(
             "Read-only grid: storage engine '{engine}' is non-transactional, so staged row edits cannot safely roll back."
         ),
@@ -192,8 +199,23 @@ fn build_nontransactional_banner(tab: &TableTabState, k: &Kit) -> El {
 }
 
 fn build_staged_banner(session: &SessionState, tab: &TableTabState, k: &Kit) -> El {
+    build_staged_banner_for_changes(
+        session.profile.safety == SafetyPolicy::ReadOnly,
+        &tab.staged,
+        tab.diff_drawer_open,
+        tab.committing,
+        k,
+    )
+}
+
+pub(crate) fn build_staged_banner_for_changes(
+    is_ro: bool,
+    staged: &tv_core::StagedChanges,
+    diff_drawer_open: bool,
+    committing: bool,
+    k: &Kit,
+) -> El {
     let c = &k.c;
-    let is_ro = session.profile.safety == SafetyPolicy::ReadOnly;
     let mut bar = row()
         .key("table-staged-banner")
         .w_full()
@@ -205,35 +227,35 @@ fn build_staged_banner(session: &SessionState, tab: &TableTabState, k: &Kit) -> 
         .border_sides([1.0, 0.0, 0.0, 0.0], c.warning.border)
         .child(icon(&icons::DIFF_CHANGES, 13.0).color(c.warning.fg))
         .child(
-            text(format!("{} staged row change(s)", tab.staged.change_count()))
+            text(format!("{} staged row change(s)", staged.change_count()))
                 .font(k.ty.small_medium)
                 .color(c.text_base),
         );
 
-    if tab.staged.insert_count() > 0 {
+    if staged.insert_count() > 0 {
         bar = bar.child(pill_badge(
             "staged-banner/ins",
-            format!("+{}", tab.staged.insert_count()),
+            format!("+{}", staged.insert_count()),
             c.success.bg,
             c.success.fg,
             c.success.border,
             k,
         ));
     }
-    if tab.staged.update_count() > 0 {
+    if staged.update_count() > 0 {
         bar = bar.child(pill_badge(
             "staged-banner/upd",
-            format!("~{}", tab.staged.update_count()),
+            format!("~{}", staged.update_count()),
             c.layer_02,
             c.warning.fg,
             c.warning.border,
             k,
         ));
     }
-    if tab.staged.delete_count() > 0 {
+    if staged.delete_count() > 0 {
         bar = bar.child(pill_badge(
             "staged-banner/del",
-            format!("-{}", tab.staged.delete_count()),
+            format!("-{}", staged.delete_count()),
             c.danger.bg,
             c.danger.fg,
             c.danger.border,
@@ -246,17 +268,17 @@ fn build_staged_banner(session: &SessionState, tab: &TableTabState, k: &Kit) -> 
             Button::new("Discard")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .disabled(tab.committing)
+                .disabled(committing)
                 .on_press(|s: &mut AppState| s.discard_staged_changes())
                 .build(k)
                 .key("staged-banner-discard-btn"),
         )
         .child(
-            Button::new(if tab.diff_drawer_open { "Diff Open" } else { "Review & Commit" })
+            Button::new(if diff_drawer_open { "Diff Open" } else { "Review & Commit" })
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Mini)
                 .shortcut("mod+s")
-                .disabled(is_ro || tab.committing)
+                .disabled(is_ro || committing)
                 .on_press(|s: &mut AppState| s.open_staged_diff_drawer())
                 .build(k)
                 .key("staged-review-btn"),
@@ -1032,7 +1054,7 @@ fn build_row_context_menu(
         .min_h(0.0)
 }
 
-fn mount_fk_peek_popover(engine: DbEngine, peek: &FkPeekState, k: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn mount_fk_peek_popover(engine: DbEngine, peek: &FkPeekState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let fk_jump = peek.fk.clone();
     let comps_jump = peek.components.clone();
@@ -1185,7 +1207,7 @@ fn mount_fk_peek_popover(engine: DbEngine, peek: &FkPeekState, k: &Kit, layer: &
     ));
 }
 
-const INLINE_EDITOR_WINDOW_MARGIN: f32 = 8.0;
+pub(crate) const INLINE_EDITOR_WINDOW_MARGIN: f32 = 8.0;
 
 fn inline_editor_layout(text: &str, nullable: bool, anchor_w: f32, win_w: f32) -> (f32, bool) {
     const CHAR_W: f32 = 8.0;
@@ -1211,14 +1233,14 @@ fn inline_editor_layout(text: &str, nullable: bool, anchor_w: f32, win_w: f32) -
     (box_w, is_multiline)
 }
 
-struct InlineEditorBounds {
-    anchor: [f32; 4],
-    min_y: f32,
-    editor_size: Option<[f32; 2]>,
-    win_size: Option<[f32; 2]>,
+pub(crate) struct InlineEditorBounds {
+    pub anchor: [f32; 4],
+    pub min_y: f32,
+    pub editor_size: Option<[f32; 2]>,
+    pub win_size: Option<[f32; 2]>,
 }
 
-fn mount_inline_cell_editor(
+pub(crate) fn mount_inline_cell_editor(
     editing: &ActiveCellEdit,
     col_meta: &ColumnMeta,
     bounds: InlineEditorBounds,
@@ -1888,27 +1910,6 @@ fn format_constraints(col: &ColumnMeta, fks: &[&ForeignKeyRef]) -> String {
     parts.join(" · ")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_cell_value(
-    val: &CellValue,
-    null_bg: Color,
-    null_fg: Color,
-    null_border: Color,
-    bool_true_fg: Color,
-    muted_fg: Color,
-    small_font: TextStyle,
-    radius_xs: f32,
-) -> Cell {
-    match val {
-        CellValue::Null => Cell::el(cell_pill_el("NULL", null_bg, null_fg, null_border, small_font, radius_xs)),
-        CellValue::Bool(b) => Cell::text(if *b { "true" } else { "false" })
-            .mono()
-            .color(if *b { bool_true_fg } else { muted_fg }),
-        v if v.is_mono() => Cell::text(v.display_compact()).mono(),
-        v => Cell::text(v.display_compact()),
-    }
-}
-
 pub(crate) fn is_numeric_udt(udt: &str) -> bool {
     matches!(
         udt,
@@ -1931,7 +1932,14 @@ pub(crate) fn initial_col_width(col: &ColumnMeta) -> f32 {
     base.max(header_fit)
 }
 
-fn cell_pill_el(label: &'static str, bg: Color, fg: Color, border: Color, font: TextStyle, radius: f32) -> El {
+pub(crate) fn cell_pill_el(
+    label: &'static str,
+    bg: Color,
+    fg: Color,
+    border: Color,
+    font: TextStyle,
+    radius: f32,
+) -> El {
     row()
         .h(18.0)
         .px(6.0)

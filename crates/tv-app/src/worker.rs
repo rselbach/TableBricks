@@ -7,9 +7,10 @@ use rune::credentials::Credentials;
 use tv_core::engine::{connect_session, test_connection};
 use tv_core::{
     AccentColor, ColumnSummary, ConnectionId, ConnectionProfile, DatabaseInfo, DbEngine, DbError, DbObject, DbSession,
-    EnvTag, ExecutedSql, ExplainPlan, FkLookupComponent, FkPeekRow, ForeignKeyRef, MysqlQuoteMode, NewHistoryEntry, PageRequest, PasswordMode, PostgresSessionMode, QueryBatchResult,
-    QueryHistoryEntry, QueryStore, RequestId, SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo,
-    ServerInfo, SessionId, SqlSessionMode, TabId, TablePage, TableStructure, TransactionOutcome, StagedCommitBatch,
+    EnvTag, ExecutedSql, ExplainPlan, FkLookupComponent, FkPeekRow, ForeignKeyRef, MysqlQuoteMode, NewHistoryEntry,
+    PageRequest, PasswordMode, PostgresSessionMode, QueryBatchResult, QueryHistoryEntry, QueryStatementResult,
+    QueryStore, RequestId, SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo, ServerInfo, SessionId,
+    SqlSessionMode, StagedCommitBatch, TabId, TablePage, TableStructure, TransactionOutcome,
     batch_sets_credentials_with_session_mode, build_explain_sql_for_engine,
     evaluate_sql_safety_for_engine_with_session_mode, trim_sql_whitespace_for_engine,
 };
@@ -164,6 +165,16 @@ pub enum WorkerCmd {
         req_id: RequestId,
         connect_req_id: RequestId,
         batch: StagedCommitBatch,
+    },
+    RefreshQueryResult {
+        session_id: SessionId,
+        tab_id: TabId,
+        result_idx: usize,
+        req_id: RequestId,
+        connect_req_id: RequestId,
+        sql: String,
+        row_limit: Option<usize>,
+        expected_sql_mode: SqlSessionMode,
     },
     ExplainSql {
         session_id: SessionId,
@@ -322,6 +333,14 @@ pub enum WorkerEvent {
         tab_id: TabId,
         req_id: RequestId,
         result: Result<TransactionOutcome, DbError>,
+        logs: Vec<ExecutedSql>,
+    },
+    QueryResultRefreshed {
+        session_id: SessionId,
+        tab_id: TabId,
+        result_idx: usize,
+        req_id: RequestId,
+        result: Result<QueryStatementResult, DbError>,
         logs: Vec<ExecutedSql>,
     },
     ExplainCompleted {
@@ -2584,6 +2603,81 @@ async fn handle_cmd(
                         },
                     );
                 }
+            }
+        }
+
+        WorkerCmd::RefreshQueryResult {
+            session_id,
+            tab_id,
+            result_idx,
+            req_id,
+            connect_req_id,
+            sql,
+            row_limit,
+            expected_sql_mode,
+        } => {
+            let outcome = run_with_reconnect(
+                worker_ctx,
+                session_id,
+                LivenessCheck::Fast,
+                true,
+                Some(connect_req_id),
+                |session| {
+                    let stmts = vec![sql.clone()];
+                    let mode = expected_sql_mode.clone();
+                    async move {
+                        let (batch, logs) = session
+                            .execute_sql_cancellable_checked(&stmts, row_limit, req_id.get(), None, mode)
+                            .await?;
+                        let first = batch.results.into_iter().next().ok_or_else(|| {
+                            DbError::InvalidInput("Query refresh returned no result".to_owned())
+                        })?;
+                        Ok((first, logs))
+                    }
+                },
+            )
+            .await;
+
+            match outcome {
+                Ok((stmt_res, logs)) => emit(
+                    &event_tx,
+                    &waker,
+                    WorkerEvent::QueryResultRefreshed {
+                        session_id,
+                        tab_id,
+                        result_idx,
+                        req_id,
+                        result: Ok(stmt_res),
+                        logs,
+                    },
+                ),
+                Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
+                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit(
+                        &event_tx,
+                        &waker,
+                        WorkerEvent::QueryResultRefreshed {
+                            session_id,
+                            tab_id,
+                            result_idx,
+                            req_id,
+                            result: Err(DbError::Disconnected),
+                            logs: Vec::new(),
+                        },
+                    );
+                }
+                Err(SessionCallError::Operation { error, .. }) => emit(
+                    &event_tx,
+                    &waker,
+                    WorkerEvent::QueryResultRefreshed {
+                        session_id,
+                        tab_id,
+                        result_idx,
+                        req_id,
+                        result: Err(error),
+                        logs: Vec::new(),
+                    },
+                ),
             }
         }
 

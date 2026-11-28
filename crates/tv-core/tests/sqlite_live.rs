@@ -2250,3 +2250,141 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert!(shrunk_zero.total_is_exact);
     });
 }
+
+#[test]
+fn sqlite_query_results_resolve_edit_target_and_commit_mutations() {
+    let mut profile = ConnectionProfile::new_sqlite("Greendale Query Edit", ":memory:");
+    profile.safety = SafetyPolicy::Unrestricted;
+    let rt = Runtime::new().expect("create tokio runtime");
+    rt.block_on(async {
+        let (session, _) = connect_session(&profile, None, None)
+            .await
+            .expect("connect sqlite");
+
+        session
+            .execute_sql(
+                &[
+                    "CREATE TABLE study_groups (group_id INTEGER PRIMARY KEY, topic TEXT NOT NULL)".to_owned(),
+                    "INSERT INTO study_groups VALUES (1, 'Spanish 101'), (2, 'Anthropology')".to_owned(),
+                    "CREATE TABLE students (student_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, nickname TEXT, group_id INTEGER REFERENCES study_groups(group_id))".to_owned(),
+                    "INSERT INTO students VALUES (1, 'Troy Barnes', 'T-Bone', 1), (2, 'Abed Nadir', NULL, 1), (3, 'Annie Edison', 'Little Annie Adderall', 2)".to_owned(),
+                    "CREATE VIEW active_students AS SELECT student_id, full_name FROM students".to_owned(),
+                    "CREATE TABLE composite_scores (term TEXT NOT NULL, student_id INTEGER NOT NULL, score INTEGER NOT NULL, PRIMARY KEY (term, student_id))".to_owned(),
+                    "INSERT INTO composite_scores VALUES ('Fall', 1, 95)".to_owned(),
+                ],
+                None,
+            )
+            .await
+            .expect("seed tables");
+
+        // 1. Simple SELECT with alias + computed expression resolves edit_target & commits UPDATE + INSERT + DELETE.
+        let (batch, _) = session
+            .execute_sql(
+                &["SELECT student_id, full_name AS display_name, nickname, UPPER(full_name) AS shout FROM students ORDER BY student_id".to_owned()],
+                None,
+            )
+            .await
+            .expect("execute editable select");
+        let res = &batch.results[0];
+        assert_eq!(res.rows.len(), 3);
+        assert_eq!(res.raw_rows.len(), 3);
+        assert_eq!(res.columns[1].name, "display_name");
+        assert_eq!(res.columns[3].name, "shout");
+        let target = res.edit_target.as_ref().expect("edit_target resolved");
+        assert_eq!(target.schema, "main");
+        assert_eq!(target.table, "students");
+        assert_eq!(target.object_kind, DbObjectKind::Table);
+        assert!(target.has_all_primary_keys);
+        assert_eq!(target.source_column(0).map(|c| c.name.as_str()), Some("student_id"));
+        assert_eq!(target.source_column(1).map(|c| c.name.as_str()), Some("full_name"));
+        assert_eq!(target.source_column(2).map(|c| c.name.as_str()), Some("nickname"));
+        assert!(target.source_column(3).is_none());
+
+        let mut staged = StagedChanges::new();
+        staged.stage_cell_edit_with_raw(
+            0,
+            &res.rows[0],
+            res.raw_row(0),
+            1,
+            StagedCellValue::Literal("Troy \"Butt Soup\" Barnes".to_owned()),
+        );
+        staged.stage_cell_edit_with_raw(0, &res.rows[0], res.raw_row(0), 2, StagedCellValue::Null);
+        let draft = staged.stage_insert_row_with_sources(&target.column_sources);
+        staged.stage_insert_cell_edit(draft, 0, StagedCellValue::Literal("4".to_owned()));
+        staged.stage_insert_cell_edit(draft, 1, StagedCellValue::Literal("Shirley Bennett".to_owned()));
+        staged.toggle_delete_row_with_raw(2, &res.rows[2], res.raw_row(2));
+
+        let commit_batch = staged
+            .build_commit_batch_with_sources(
+                DbEngine::Sqlite,
+                &target.schema,
+                &target.table,
+                &target.column_sources,
+                &target.table_columns,
+            )
+            .expect("build commit batch");
+        let (outcome, _) = session
+            .execute_staged_mutations(&commit_batch)
+            .await
+            .expect("commit query result edits");
+        assert_eq!(outcome.total_rows_affected, 3);
+
+        let (verify, _) = session
+            .execute_sql(&["SELECT student_id, full_name, nickname FROM students ORDER BY student_id".to_owned()], None)
+            .await
+            .expect("verify persisted rows");
+        assert_eq!(
+            verify.results[0].rows,
+            vec![
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Text("Troy \"Butt Soup\" Barnes".to_owned()),
+                    CellValue::Null,
+                ],
+                vec![CellValue::Int(2), CellValue::Text("Abed Nadir".to_owned()), CellValue::Null],
+                vec![CellValue::Int(4), CellValue::Text("Shirley Bennett".to_owned()), CellValue::Null],
+            ]
+        );
+
+        // 2. Duplicate source column projection disables both duplicate slots.
+        let (dup_batch, _) = session
+            .execute_sql(&["SELECT student_id, full_name, full_name AS dup_name FROM students".to_owned()], None)
+            .await
+            .expect("execute duplicate projection");
+        let dup_target = dup_batch.results[0].edit_target.as_ref().expect("dup target");
+        assert!(dup_target.source_column(0).is_some());
+        assert!(dup_target.source_column(1).is_none());
+        assert!(dup_target.source_column(2).is_none());
+
+        // 3. Partial composite PK marks has_all_primary_keys = false.
+        let (partial_pk_batch, _) = session
+            .execute_sql(&["SELECT student_id, score FROM composite_scores".to_owned()], None)
+            .await
+            .expect("execute partial composite pk");
+        let partial_target = partial_pk_batch.results[0]
+            .edit_target
+            .as_ref()
+            .expect("partial pk target");
+        assert!(!partial_target.has_all_primary_keys);
+        assert!(partial_target.table_has_primary_key());
+
+        // 4. Views report DbObjectKind::View; JOINs & aggregates have edit_target = None.
+        let (view_batch, _) = session
+            .execute_sql(&["SELECT * FROM active_students".to_owned()], None)
+            .await
+            .expect("select view");
+        assert_eq!(
+            view_batch.results[0].edit_target.as_ref().map(|t| t.object_kind),
+            Some(DbObjectKind::View)
+        );
+
+        let (join_batch, _) = session
+            .execute_sql(
+                &["SELECT s.student_id, g.topic FROM students s JOIN study_groups g ON g.group_id = s.group_id".to_owned()],
+                None,
+            )
+            .await
+            .expect("select join");
+        assert!(join_batch.results[0].edit_target.is_none());
+    });
+}

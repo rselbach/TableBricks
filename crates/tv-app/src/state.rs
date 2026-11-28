@@ -12,12 +12,13 @@ use tv_core::{
     AccentColor, AppSettings, AppearancePreference, CellValue, ColumnMeta, ColumnSummary, ConnectionId,
     ConnectionProfile, ConnectionStore, DatabaseInfo, DbEngine, DbError, DbObject, DbObjectKind, DraftRowId, EnvTag,
     ExecutedSql, ExplainPlan, ExportFormat, FkLookupComponent, FkPeekRow, ForeignKeyRef, PageRequest, PasswordMode,
-    QueryBatchResult, QueryHistoryEntry, QueryStatementResult, RawCellValue, RequestId, SafetyDecision, SafetyPolicy,
-    SavedQuery, SavedQueryId, SchemaInfo, SessionId, SettingsStore, SortOrder, SortSpec, SslMode, StagedCellValue,
-    StagedChanges, StatementInspection, StorageError, StoreData, TabId, TablePage, TableStructure,
-    TableTransactionSupport, atomic_write_bytes, build_explain_sql_for_engine, build_fk_where_clause_for_engine,
-    default_export_filename, evaluate_sql_safety_for_engine_with_session_mode, evaluate_staged_commit_safety,
-    export_rows_for_engine, validate_row_editable, validate_table_filter_where,
+    QueryBatchResult, QueryEditTarget, QueryHistoryEntry, QueryStatementResult, RawCellValue, RequestId,
+    SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo, SessionId, SettingsStore, SortOrder, SortSpec,
+    SslMode, StagedCellValue, StagedChanges, StatementInspection, StorageError, StoreData, TabId, TablePage,
+    TableStructure, TableTransactionSupport, atomic_write_bytes, build_explain_sql_for_engine,
+    build_fk_where_clause_for_engine, default_export_filename, evaluate_sql_safety_for_engine_with_session_mode,
+    evaluate_staged_commit_safety, export_rows_for_engine, validate_row_editable, validate_row_editable_with_sources,
+    validate_table_filter_where,
 };
 use tv_core::sql::{
     MysqlQuoteMode, PostgresSessionMode, SqlSessionMode, batch_sets_credentials_with_session_mode, cursor_line_col,
@@ -982,10 +983,26 @@ pub const QUERY_LIMIT_OPTIONS: &[(Option<usize>, &str)] = &[
 /// One statement result pane rendered under the SQL editor.
 pub struct QueryResultTabState {
     pub statement: QueryStatementResult,
+    pub pending_statement: Option<QueryStatementResult>,
     pub table_key: String,
     pub table: TableState,
     pub hscroll: TableHScroll,
     pub selected_row: Option<usize>,
+    pub selected_row_key: Option<RowKey>,
+    pub selected_cell: Option<(RowKey, usize)>,
+    pub editing_cell: Option<ActiveCellEdit>,
+    pub row_menu: Option<(RowKey, PointerPress)>,
+    pub staged: StagedChanges,
+    pub staged_gen: u64,
+    pub commit_staged_gen: Option<u64>,
+    pub diff_drawer_open: bool,
+    pub diff_state: DiffState,
+    pub committing: bool,
+    pub commit_req_id: Option<RequestId>,
+    pub commit_error: Option<String>,
+    pub fk_peek: Option<FkPeekState>,
+    pub refreshing: bool,
+    pub refresh_req_id: Option<RequestId>,
 }
 
 impl QueryResultTabState {
@@ -997,10 +1014,291 @@ impl QueryResultTabState {
         };
         Self {
             statement,
+            pending_statement: None,
             table: TableState::new().key(table_key.clone()),
             table_key,
             hscroll: TableHScroll::default(),
             selected_row: None,
+            selected_row_key: None,
+            selected_cell: None,
+            editing_cell: None,
+            row_menu: None,
+            staged: StagedChanges::new(),
+            staged_gen: 0,
+            commit_staged_gen: None,
+            diff_drawer_open: false,
+            diff_state: DiffState::default(),
+            committing: false,
+            commit_req_id: None,
+            commit_error: None,
+            fk_peek: None,
+            refreshing: false,
+            refresh_req_id: None,
+        }
+    }
+
+    pub fn mark_staged_mutated(&mut self) {
+        self.staged_gen = self.staged_gen.wrapping_add(1);
+    }
+
+    pub fn active_row_key(&self) -> Option<RowKey> {
+        self.selected_row_key.or_else(|| self.selected_row.map(RowKey::Existing))
+    }
+
+    pub fn edit_target(&self) -> Option<&QueryEditTarget> {
+        self.statement.edit_target.as_ref()
+    }
+
+    pub fn transaction_support(&self, engine: DbEngine) -> TableTransactionSupport {
+        if engine != DbEngine::Mysql {
+            return TableTransactionSupport::Supported;
+        }
+        self.edit_target()
+            .map_or(TableTransactionSupport::Unknown, |t| t.transaction_support.clone())
+    }
+
+    pub fn can_edit_target(&self, engine: DbEngine, policy: SafetyPolicy) -> Result<&QueryEditTarget, String> {
+        if policy == SafetyPolicy::ReadOnly {
+            return Err("Connection is Read-Only; editing is disabled".to_owned());
+        }
+        let Some(target) = self.edit_target() else {
+            return Err("Query results can only be edited when selecting from a single base table".to_owned());
+        };
+        if target.object_kind != DbObjectKind::Table {
+            return Err("Only base tables support inline row editing".to_owned());
+        }
+        match self.transaction_support(engine) {
+            TableTransactionSupport::Supported => Ok(target),
+            TableTransactionSupport::Unsupported { engine } => Err(format!(
+                "Table uses non-transactional storage engine '{engine}'; inline row edits are disabled to prevent partial commits"
+            )),
+            TableTransactionSupport::Unknown => Err(
+                "Table storage engine transaction support is not yet verified; inline row edits are disabled"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    pub fn can_edit_existing_row(&self, engine: DbEngine, policy: SafetyPolicy, row_idx: usize) -> Result<(), String> {
+        let target = self.can_edit_target(engine, policy)?;
+        let Some(row) = self.statement.rows.get(row_idx) else {
+            return Err("Selected row is no longer present in this result".to_owned());
+        };
+        validate_row_editable_with_sources(
+            engine,
+            &target.column_sources,
+            target.has_all_primary_keys,
+            target.table_has_primary_key(),
+            row,
+            self.statement.raw_row(row_idx),
+        )
+    }
+
+    pub fn can_edit_cell(
+        &self,
+        engine: DbEngine,
+        policy: SafetyPolicy,
+        row_key: RowKey,
+        col_idx: usize,
+    ) -> Result<(), String> {
+        let target = self.can_edit_target(engine, policy)?;
+        if target.source_column(col_idx).is_none() {
+            let col_name = self
+                .statement
+                .columns
+                .get(col_idx)
+                .map_or("this column", |c| c.name.as_str());
+            return Err(format!(
+                "Column '{col_name}' is computed or duplicated and cannot be edited"
+            ));
+        }
+        if let RowKey::Existing(idx) = row_key {
+            self.can_edit_existing_row(engine, policy, idx)?;
+        }
+        Ok(())
+    }
+
+    pub fn visual_row_count(&self) -> usize {
+        self.staged.inserts.len() + self.statement.rows.len()
+    }
+
+    pub fn visual_row_key(&self, visual_idx: usize) -> Option<RowKey> {
+        if let Some(draft) = self.staged.inserts.get(visual_idx) {
+            return Some(RowKey::Draft(draft.id));
+        }
+        let row_idx = visual_idx.checked_sub(self.staged.inserts.len())?;
+        (row_idx < self.statement.rows.len()).then_some(RowKey::Existing(row_idx))
+    }
+
+    pub fn row_id_string(&self, visual_idx: usize) -> String {
+        match self.visual_row_key(visual_idx) {
+            Some(RowKey::Draft(id)) => id.to_string(),
+            Some(RowKey::Existing(i)) => format!("r-{i}"),
+            None => format!("r-missing-{visual_idx}"),
+        }
+    }
+
+    pub fn row_key_to_visual_idx(&self, row_key: RowKey) -> Option<usize> {
+        match row_key {
+            RowKey::Draft(id) => self.staged.inserts.iter().position(|d| d.id == id),
+            RowKey::Existing(idx) => {
+                (idx < self.statement.rows.len()).then_some(self.staged.inserts.len() + idx)
+            }
+        }
+    }
+
+    pub fn effective_cell(&self, row_key: RowKey, col_idx: usize) -> CellValue {
+        let col = self
+            .edit_target()
+            .and_then(|t| t.source_column(col_idx))
+            .or_else(|| self.statement.columns.get(col_idx));
+        let Some(col) = col else {
+            return CellValue::Null;
+        };
+        match row_key {
+            RowKey::Draft(id) => self
+                .staged
+                .insert_row(id)
+                .and_then(|d| d.values.get(col_idx))
+                .map_or(CellValue::Null, |v| v.to_preview_cell(col)),
+            RowKey::Existing(idx) => {
+                if let Some(staged_val) = self.staged.effective_existing_cell(idx, col_idx) {
+                    staged_val.to_preview_cell(col)
+                } else {
+                    self.statement
+                        .rows
+                        .get(idx)
+                        .and_then(|r| r.get(col_idx))
+                        .cloned()
+                        .unwrap_or(CellValue::Null)
+                }
+            }
+        }
+    }
+
+    pub fn effective_raw_cell(&self, row_key: RowKey, col_idx: usize) -> Option<RawCellValue> {
+        match row_key {
+            RowKey::Draft(_) => None,
+            RowKey::Existing(idx) => {
+                if self.staged.effective_existing_cell(idx, col_idx).is_some() {
+                    return None;
+                }
+                self.statement
+                    .raw_row(idx)
+                    .and_then(|r| r.get(col_idx))
+                    .cloned()
+            }
+        }
+    }
+
+    pub fn all_foreign_keys(&self) -> Vec<ForeignKeyRef> {
+        self.edit_target()
+            .map(|t| t.all_foreign_keys().into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn resolve_fk_for_row(&self, fk: &ForeignKeyRef, row_key: RowKey) -> Option<Vec<FkLookupComponent>> {
+        if !fk.is_resolvable() {
+            return None;
+        }
+        let target = self.edit_target()?;
+        let mut components = Vec::with_capacity(fk.source_columns.len());
+        for (src_col, dst_col) in fk.source_columns.iter().zip(fk.target_columns.iter()) {
+            let col_idx = target
+                .column_sources
+                .iter()
+                .position(|opt| opt.as_ref().is_some_and(|c| c.name == *src_col))?;
+            let source_col = target.source_column(col_idx)?;
+            let val = self.effective_cell(row_key, col_idx);
+            if val.is_null() {
+                return None;
+            }
+            let raw_value = self.effective_raw_cell(row_key, col_idx);
+            if raw_value.as_ref().is_some_and(RawCellValue::is_null) {
+                return None;
+            }
+            components.push(FkLookupComponent {
+                target_column: dst_col.clone(),
+                source_col: source_col.clone(),
+                value: val,
+                raw_value,
+            });
+        }
+        Some(components)
+    }
+
+    pub fn rebuild_diff_state(&mut self, engine: DbEngine) {
+        if self.staged.is_empty() {
+            self.diff_state.set_files(Vec::new());
+            return;
+        }
+        let Some(target) = self.edit_target() else {
+            self.diff_state.set_files(Vec::new());
+            return;
+        };
+        let (before, after) =
+            self.staged
+                .build_diff_texts_with_sources(&target.schema, &target.table, &target.column_sources);
+        let row_file = FileDiff::from_texts(format!("{}.{}.rows", target.schema, target.table), &before, &after);
+        let mut files = vec![row_file];
+        match self.staged.build_transaction_sql_with_sources(
+            engine,
+            &target.schema,
+            &target.table,
+            &target.column_sources,
+            &target.table_columns,
+        ) {
+            Ok(sql) => {
+                files.push(FileDiff::between(
+                    None,
+                    Some(format!("{}.{}.sql", target.schema, target.table)),
+                    "",
+                    &sql,
+                ));
+            }
+            Err(err) => {
+                files.push(FileDiff::between(
+                    None,
+                    Some(format!("{}.{}.warning.txt", target.schema, target.table)),
+                    "",
+                    &err.to_string(),
+                ));
+            }
+        }
+        self.diff_state.set_files(files);
+    }
+
+    pub fn apply_refreshed_statement(
+        &mut self,
+        engine: DbEngine,
+        statement: QueryStatementResult,
+        clear_staged: bool,
+    ) {
+        let row_count = statement.rows.len();
+        self.statement = statement;
+        self.pending_statement = None;
+        if clear_staged {
+            self.editing_cell = None;
+            self.staged.clear();
+            self.mark_staged_mutated();
+            self.rebuild_diff_state(engine);
+        }
+        if let Some(sel) = self.selected_row
+            && sel >= row_count
+        {
+            self.selected_row = None;
+            self.selected_row_key = None;
+            self.selected_cell = None;
+            self.table.clear_selection();
+        }
+    }
+
+    pub fn apply_pending_statement_if_clean(&mut self, engine: DbEngine) {
+        if !self.committing
+            && !self.staged.has_changes()
+            && let Some(deferred) = self.pending_statement.take()
+        {
+            self.apply_refreshed_statement(engine, deferred, true);
         }
     }
 }
@@ -1248,6 +1546,34 @@ impl QueryTabState {
         self.results.get_mut(self.active_result)
     }
 
+    pub fn active_result_if_visible(&self) -> Option<&QueryResultTabState> {
+        (!self.show_explain).then(|| self.active_result_state()).flatten()
+    }
+
+    pub fn active_result_if_visible_mut(&mut self) -> Option<&mut QueryResultTabState> {
+        (!self.show_explain)
+            .then(|| self.active_result_state_mut())
+            .flatten()
+    }
+
+    pub fn has_staged_changes(&self) -> bool {
+        self.results.iter().any(|r| r.staged.has_changes())
+    }
+
+    pub fn total_staged_change_count(&self) -> usize {
+        self.results.iter().map(|r| r.staged.change_count()).sum()
+    }
+
+    pub fn is_committing(&self) -> bool {
+        self.results.iter().any(|r| r.committing)
+    }
+
+    pub fn first_dirty_result_idx(&self) -> Option<usize> {
+        self.results
+            .iter()
+            .position(|r| r.staged.has_changes() || r.committing)
+    }
+
     pub fn replace_results(&mut self, statements: Vec<QueryStatementResult>) {
         self.result_gen = self.result_gen.wrapping_add(1);
         let tab_id = self.tab_id;
@@ -1345,7 +1671,9 @@ impl WorkspaceTab {
     pub fn is_loading(&self) -> bool {
         match &self.content {
             TabContent::Table(t) => t.page_loading || t.structure_loading || t.committing,
-            TabContent::Query(q) => q.running || q.explain_loading,
+            TabContent::Query(q) => {
+                q.running || q.explain_loading || q.results.iter().any(|r| r.committing || r.refreshing)
+            }
         }
     }
 
@@ -1360,7 +1688,9 @@ impl WorkspaceTab {
             TabContent::Query(q) => {
                 q.batch_error.is_some()
                     || q.explain_error.is_some()
-                    || q.results.iter().any(|r| r.statement.error.is_some())
+                    || q.results
+                        .iter()
+                        .any(|r| r.statement.error.is_some() || r.commit_error.is_some())
             }
         }
     }
@@ -1535,9 +1865,11 @@ impl SessionState {
     pub fn first_dirty_table_tab_id(&self) -> Option<TabId> {
         self.tabs
             .iter()
-            .filter_map(WorkspaceTab::as_table)
-            .find(|t| t.staged.has_changes() || t.committing)
-            .map(|t| t.tab_id)
+            .find(|tab| match &tab.content {
+                TabContent::Table(t) => t.staged.has_changes() || t.committing,
+                TabContent::Query(q) => q.has_staged_changes() || q.is_committing(),
+            })
+            .map(|tab| tab.id)
     }
 
     pub fn has_staged_edits_or_committing(&self) -> bool {
@@ -2001,36 +2333,90 @@ impl AppState {
     }
 
     pub fn inline_cell_edit_mut(&mut self) -> &mut TextEdit {
-        if let Screen::Workspace(sid) = self.screen
-            && self
-                .sessions
-                .get(&sid)
-                .and_then(SessionState::active_table_tab)
-                .is_some_and(|t| t.editing_cell.is_some())
-            && let Some(tab) = self.sessions.get_mut(&sid).and_then(SessionState::active_table_tab_mut)
-            && let Some(ref mut editing) = tab.editing_cell
-        {
-            editing.set_null = false;
-            editing.set_default = false;
-            return &mut editing.edit;
+        #[derive(Clone, Copy)]
+        enum EditOwner {
+            Table,
+            Query,
         }
-        &mut self.fallback_edit
+        let owner = match self.screen {
+            Screen::Workspace(sid) => self.sessions.get(&sid).and_then(|sess| match &sess.active_tab()?.content {
+                TabContent::Table(t) if t.editing_cell.is_some() => Some((sid, EditOwner::Table)),
+                TabContent::Query(q) if q.active_result_if_visible().is_some_and(|r| r.editing_cell.is_some()) => {
+                    Some((sid, EditOwner::Query))
+                }
+                _ => None,
+            }),
+            Screen::Launcher => None,
+        };
+        match owner {
+            Some((sid, EditOwner::Table)) => {
+                if let Some(tab) = self.sessions.get_mut(&sid).and_then(SessionState::active_table_tab_mut)
+                    && let Some(ref mut editing) = tab.editing_cell
+                {
+                    editing.set_null = false;
+                    editing.set_default = false;
+                    return &mut editing.edit;
+                }
+                &mut self.fallback_edit
+            }
+            Some((sid, EditOwner::Query)) => {
+                if let Some(res) = self
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(SessionState::active_query_tab_mut)
+                    .and_then(QueryTabState::active_result_if_visible_mut)
+                    && let Some(ref mut editing) = res.editing_cell
+                {
+                    editing.set_null = false;
+                    editing.set_default = false;
+                    return &mut editing.edit;
+                }
+                &mut self.fallback_edit
+            }
+            None => &mut self.fallback_edit,
+        }
     }
 
     pub fn active_staged_diff(&self) -> &DiffState {
-        self.active_session()
-            .and_then(SessionState::active_table_tab)
-            .map_or(&self.fallback_diff, |t| &t.diff_state)
+        let Some(tab) = self.active_session().and_then(SessionState::active_tab) else {
+            return &self.fallback_diff;
+        };
+        match &tab.content {
+            TabContent::Table(t) => &t.diff_state,
+            TabContent::Query(q) => q
+                .active_result_if_visible()
+                .map_or(&self.fallback_diff, |r| &r.diff_state),
+        }
     }
 
     pub fn active_staged_diff_mut(&mut self) -> &mut DiffState {
-        if let Screen::Workspace(sid) = self.screen
-            && self.sessions.get(&sid).and_then(SessionState::active_table_tab).is_some()
-            && let Some(tab) = self.sessions.get_mut(&sid).and_then(SessionState::active_table_tab_mut)
-        {
-            return &mut tab.diff_state;
+        #[derive(Clone, Copy)]
+        enum DiffOwner {
+            Table,
+            Query,
         }
-        &mut self.fallback_diff
+        let owner = match self.screen {
+            Screen::Workspace(sid) => self.sessions.get(&sid).and_then(|sess| match &sess.active_tab()?.content {
+                TabContent::Table(_) => Some((sid, DiffOwner::Table)),
+                TabContent::Query(q) if q.active_result_if_visible().is_some() => Some((sid, DiffOwner::Query)),
+                _ => None,
+            }),
+            Screen::Launcher => None,
+        };
+        match owner {
+            Some((sid, DiffOwner::Table)) => self
+                .sessions
+                .get_mut(&sid)
+                .and_then(SessionState::active_table_tab_mut)
+                .map_or(&mut self.fallback_diff, |t| &mut t.diff_state),
+            Some((sid, DiffOwner::Query)) => self
+                .sessions
+                .get_mut(&sid)
+                .and_then(SessionState::active_query_tab_mut)
+                .and_then(QueryTabState::active_result_if_visible_mut)
+                .map_or(&mut self.fallback_diff, |r| &mut r.diff_state),
+            None => &mut self.fallback_diff,
+        }
     }
 
     pub fn sidebar_pane_mut(&mut self, id: SessionId) -> &mut PaneState {
@@ -2555,6 +2941,7 @@ impl AppState {
     fn focus_dirty_table_tab(&mut self, session_id: SessionId, tab_id: TabId, tx: &mut Tx) {
         self.screen = Screen::Workspace(session_id);
         if let Some(session) = self.sessions.get_mut(&session_id) {
+            let engine = session.profile.engine;
             session.active_tab = Some(tab_id);
             let target = session
                 .tabs
@@ -2562,8 +2949,22 @@ impl AppState {
                 .find(|t| t.id == tab_id)
                 .and_then(WorkspaceTab::schema_and_name)
                 .map(|(s, n)| (s.to_owned(), n.to_owned()));
-            if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) {
-                tab.diff_drawer_open = true;
+            if let Some(wtab) = session.tab_mut(tab_id) {
+                match &mut wtab.content {
+                    TabContent::Table(tab) => {
+                        tab.diff_drawer_open = true;
+                    }
+                    TabContent::Query(q) => {
+                        if let Some(dirty_idx) = q.first_dirty_result_idx() {
+                            q.active_result = dirty_idx;
+                            q.show_explain = false;
+                            if let Some(res) = q.results.get_mut(dirty_idx) {
+                                res.rebuild_diff_state(engine);
+                                res.diff_drawer_open = true;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(obj) = target
                 && let ConnectionState::Connected(ref mut data) = session.status
@@ -3235,12 +3636,12 @@ impl AppState {
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return;
             };
-            let is_dirty = session
-                .tabs
-                .iter()
-                .find(|t| t.id == tab_id)
-                .and_then(WorkspaceTab::as_table)
-                .is_some_and(|t| t.staged.has_changes() || t.committing);
+            let is_dirty = session.tabs.iter().find(|t| t.id == tab_id).is_some_and(|wtab| {
+                match &wtab.content {
+                    TabContent::Table(t) => t.staged.has_changes() || t.committing,
+                    TabContent::Query(q) => q.has_staged_changes() || q.is_committing(),
+                }
+            });
             if is_dirty {
                 (true, 0)
             } else {
@@ -3681,10 +4082,23 @@ impl AppState {
                 }
             }
             TabContent::Query(q) => {
-                if let Some(idx) = row_id.strip_prefix("r-").and_then(|s| s.parse::<usize>().ok())
-                    && let Some(res) = q.active_result_state_mut()
-                {
-                    res.selected_row = Some(idx);
+                if let Some(res) = q.active_result_state_mut() {
+                    if let Some(idx) = row_id.strip_prefix("r-").and_then(|s| s.parse::<usize>().ok()) {
+                        res.selected_row = Some(idx);
+                        res.selected_row_key = Some(RowKey::Existing(idx));
+                        res.row_menu = None;
+                        if res.editing_cell.as_ref().is_some_and(|e| e.row_key != RowKey::Existing(idx)) {
+                            res.editing_cell = None;
+                        }
+                    } else if let Some(draft_num) = row_id.strip_prefix("new-").and_then(|s| s.parse::<u64>().ok()) {
+                        let key = RowKey::Draft(DraftRowId(draft_num));
+                        res.selected_row = None;
+                        res.selected_row_key = Some(key);
+                        res.row_menu = None;
+                        if res.editing_cell.as_ref().is_some_and(|e| e.row_key != key) {
+                            res.editing_cell = None;
+                        }
+                    }
                 }
             }
         }
@@ -3705,6 +4119,9 @@ impl AppState {
             TabContent::Query(q) => {
                 if let Some(res) = q.active_result_state_mut() {
                     res.selected_row = None;
+                    res.selected_row_key = None;
+                    res.selected_cell = None;
+                    res.editing_cell = None;
                     res.table.clear_selection();
                 }
             }
@@ -3760,6 +4177,11 @@ impl AppState {
         if let Some(tab) = self.active_session_mut().and_then(SessionState::active_query_tab_mut)
             && index < tab.results.len()
         {
+            if let Some(prev) = tab.active_result_state_mut() {
+                prev.editing_cell = None;
+                prev.row_menu = None;
+                prev.fk_peek = None;
+            }
             tab.active_result = index;
             tab.show_explain = false;
         }
@@ -3767,6 +4189,11 @@ impl AppState {
 
     pub fn show_active_query_explain_tab(&mut self) {
         if let Some(tab) = self.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            if let Some(prev) = tab.active_result_state_mut() {
+                prev.editing_cell = None;
+                prev.row_menu = None;
+                prev.fk_peek = None;
+            }
             tab.show_explain = true;
         }
     }
@@ -3802,33 +4229,72 @@ impl AppState {
             }
             return true;
         }
+        let query_has_staged = self
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(QueryTabState::active_result_if_visible)
+            .is_some_and(|r| r.staged.has_changes());
+        if query_has_staged {
+            self.open_staged_diff_drawer();
+            return true;
+        }
         self.open_save_query_modal(tx)
     }
 
     pub fn select_table_cell(&mut self, row_key: RowKey, col_idx: usize) {
-        let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
+        let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
             return;
         };
-        let row_id = match row_key {
-            RowKey::Draft(id) => {
-                tab.selected_row = None;
-                id.to_string()
+        match &mut wtab.content {
+            TabContent::Table(tab) => {
+                let row_id = match row_key {
+                    RowKey::Draft(id) => {
+                        tab.selected_row = None;
+                        id.to_string()
+                    }
+                    RowKey::Existing(idx) => {
+                        tab.selected_row = Some(idx);
+                        format!("r-{idx}")
+                    }
+                };
+                tab.selected_row_key = Some(row_key);
+                tab.selected_cell = Some((row_key, col_idx));
+                tab.row_menu = None;
+                tab.data_table.select(row_id);
+                if tab
+                    .editing_cell
+                    .as_ref()
+                    .is_some_and(|e| e.row_key != row_key || e.col_idx != col_idx)
+                {
+                    tab.editing_cell = None;
+                }
             }
-            RowKey::Existing(idx) => {
-                tab.selected_row = Some(idx);
-                format!("r-{idx}")
+            TabContent::Query(q) => {
+                let Some(res) = q.active_result_if_visible_mut() else {
+                    return;
+                };
+                let row_id = match row_key {
+                    RowKey::Draft(id) => {
+                        res.selected_row = None;
+                        id.to_string()
+                    }
+                    RowKey::Existing(idx) => {
+                        res.selected_row = Some(idx);
+                        format!("r-{idx}")
+                    }
+                };
+                res.selected_row_key = Some(row_key);
+                res.selected_cell = Some((row_key, col_idx));
+                res.row_menu = None;
+                res.table.select(row_id);
+                if res
+                    .editing_cell
+                    .as_ref()
+                    .is_some_and(|e| e.row_key != row_key || e.col_idx != col_idx)
+                {
+                    res.editing_cell = None;
+                }
             }
-        };
-        tab.selected_row_key = Some(row_key);
-        tab.selected_cell = Some((row_key, col_idx));
-        tab.row_menu = None;
-        tab.data_table.select(row_id);
-        if tab
-            .editing_cell
-            .as_ref()
-            .is_some_and(|e| e.row_key != row_key || e.col_idx != col_idx)
-        {
-            tab.editing_cell = None;
         }
     }
 
@@ -3839,56 +4305,111 @@ impl AppState {
         let Some(session) = self.sessions.get(&sid) else {
             return false;
         };
+        let engine = session.profile.engine;
         let policy = session.profile.safety;
-        let Some(tab) = session.active_table_tab() else {
+        let Some(wtab) = session.active_tab() else {
             return false;
         };
-        if let Err(reason) = session.check_table_mutation_ready(tab) {
-            self.set_notice(reason, true);
-            return false;
-        }
-        if let Err(reason) = tab.can_edit_table(policy) {
-            self.set_notice(reason, true);
-            return false;
-        }
-        if let RowKey::Existing(idx) = row_key
-            && let Err(reason) = tab.can_edit_existing_row(policy, idx)
-        {
-            self.set_notice(reason, true);
-            return false;
-        }
-        let current = tab.effective_cell(row_key, col_idx);
-        let initial_text = match &current {
-            CellValue::Null => String::new(),
-            other => other.to_edit_string(),
+        let (initial_text, is_null, is_default) = match &wtab.content {
+            TabContent::Table(tab) => {
+                if let Err(reason) = session.check_table_mutation_ready(tab) {
+                    self.set_notice(reason, true);
+                    return false;
+                }
+                if let Err(reason) = tab.can_edit_table(policy) {
+                    self.set_notice(reason, true);
+                    return false;
+                }
+                if let RowKey::Existing(idx) = row_key
+                    && let Err(reason) = tab.can_edit_existing_row(policy, idx)
+                {
+                    self.set_notice(reason, true);
+                    return false;
+                }
+                let current = tab.effective_cell(row_key, col_idx);
+                let initial_text = match &current {
+                    CellValue::Null => String::new(),
+                    other => other.to_edit_string(),
+                };
+                let is_null = current.is_null();
+                let is_default = matches!(row_key, RowKey::Draft(id) if tab
+                    .staged
+                    .insert_row(id)
+                    .and_then(|d| d.values.get(col_idx))
+                    .is_some_and(|v| matches!(v, StagedCellValue::DefaultExpr)));
+                (initial_text, is_null, is_default)
+            }
+            TabContent::Query(q) => {
+                let Some(res) = q.active_result_if_visible() else {
+                    return false;
+                };
+                if res.committing {
+                    self.set_notice("Wait for staged changes commit to finish before editing", true);
+                    return false;
+                }
+                if session.pending_db_switch_req.is_some() {
+                    self.set_notice("Wait for database switch to finish before editing", true);
+                    return false;
+                }
+                if let Err(reason) = res.can_edit_cell(engine, policy, row_key, col_idx) {
+                    self.set_notice(reason, true);
+                    return false;
+                }
+                let current = res.effective_cell(row_key, col_idx);
+                let initial_text = match &current {
+                    CellValue::Null => String::new(),
+                    other => other.to_edit_string(),
+                };
+                let is_null = current.is_null();
+                let is_default = matches!(row_key, RowKey::Draft(id) if res
+                    .staged
+                    .insert_row(id)
+                    .and_then(|d| d.values.get(col_idx))
+                    .is_some_and(|v| matches!(v, StagedCellValue::DefaultExpr)));
+                (initial_text, is_null, is_default)
+            }
         };
-        let is_null = current.is_null();
-        let is_default = matches!(row_key, RowKey::Draft(id) if tab
-            .staged
-            .insert_row(id)
-            .and_then(|d| d.values.get(col_idx))
-            .is_some_and(|v| matches!(v, StagedCellValue::DefaultExpr)));
 
         self.select_table_cell(row_key, col_idx);
-        if let Some(tab_mut) = self.sessions.get_mut(&sid).and_then(SessionState::active_table_tab_mut) {
-            if let RowKey::Existing(idx) = row_key
-                && tab_mut.staged.is_row_deleted(idx)
-            {
-                self.set_notice("Undo deletion on this row before editing cells", true);
-                return false;
+        let Some(wtab_mut) = self.sessions.get_mut(&sid).and_then(SessionState::active_tab_mut) else {
+            return false;
+        };
+        let len = initial_text.len();
+        let mut edit = TextEdit::new(&initial_text);
+        edit.set_selection(0, len);
+        let active_edit = ActiveCellEdit {
+            row_key,
+            col_idx,
+            edit,
+            set_null: is_null,
+            set_default: is_default,
+        };
+        match &mut wtab_mut.content {
+            TabContent::Table(tab_mut) => {
+                if let RowKey::Existing(idx) = row_key
+                    && tab_mut.staged.is_row_deleted(idx)
+                {
+                    self.set_notice("Undo deletion on this row before editing cells", true);
+                    return false;
+                }
+                tab_mut.editing_cell = Some(active_edit);
+                tab_mut.fk_peek = None;
+                tab_mut.row_menu = None;
             }
-            let len = initial_text.len();
-            let mut edit = TextEdit::new(&initial_text);
-            edit.set_selection(0, len);
-            tab_mut.editing_cell = Some(ActiveCellEdit {
-                row_key,
-                col_idx,
-                edit,
-                set_null: is_null,
-                set_default: is_default,
-            });
-            tab_mut.fk_peek = None;
-            tab_mut.row_menu = None;
+            TabContent::Query(q_mut) => {
+                let Some(res_mut) = q_mut.active_result_if_visible_mut() else {
+                    return false;
+                };
+                if let RowKey::Existing(idx) = row_key
+                    && res_mut.staged.is_row_deleted(idx)
+                {
+                    self.set_notice("Undo deletion on this row before editing cells", true);
+                    return false;
+                }
+                res_mut.editing_cell = Some(active_edit);
+                res_mut.fk_peek = None;
+                res_mut.row_menu = None;
+            }
         }
         tx.scroll_into_view("inline-editor-anchor");
         tx.focus_when_shown("inline-cell-editor", true);
@@ -3896,8 +4417,16 @@ impl AppState {
     }
 
     pub fn cancel_inline_cell_edit(&mut self) {
-        if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-            tab.editing_cell = None;
+        let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
+            return;
+        };
+        match &mut wtab.content {
+            TabContent::Table(tab) => tab.editing_cell = None,
+            TabContent::Query(q) => {
+                if let Some(res) = q.active_result_if_visible_mut() {
+                    res.editing_cell = None;
+                }
+            }
         }
     }
 
@@ -3906,61 +4435,116 @@ impl AppState {
             let Some(session) = self.active_session_mut() else {
                 return;
             };
+            let engine = session.profile.engine;
             let policy = session.profile.safety;
             let db_switching = session.pending_db_switch_req.is_some();
-            let Some(tab) = session.active_table_tab_mut() else {
+            let Some(wtab) = session.active_tab_mut() else {
                 return;
             };
-            if tab.committing || db_switching {
-                tab.editing_cell = None;
-                Some(if tab.committing {
-                    "Wait for staged changes commit to finish before editing".to_owned()
-                } else {
-                    "Wait for database switch to finish before editing".to_owned()
-                })
-            } else if let Err(reason) = tab.can_edit_table(policy) {
-                tab.editing_cell = None;
-                Some(reason)
-            } else {
-                let Some(editing) = tab.editing_cell.take() else {
-                    return;
-                };
-                if let RowKey::Existing(idx) = editing.row_key
-                    && let Err(reason) = tab.can_edit_existing_row(policy, idx)
-                {
-                    Some(reason)
-                } else {
-                    let new_val = if editing.set_null {
-                        StagedCellValue::Null
-                    } else if editing.set_default {
-                        StagedCellValue::DefaultExpr
+            match &mut wtab.content {
+                TabContent::Table(tab) => {
+                    if tab.committing || db_switching {
+                        tab.editing_cell = None;
+                        Some(if tab.committing {
+                            "Wait for staged changes commit to finish before editing".to_owned()
+                        } else {
+                            "Wait for database switch to finish before editing".to_owned()
+                        })
+                    } else if let Err(reason) = tab.can_edit_table(policy) {
+                        tab.editing_cell = None;
+                        Some(reason)
                     } else {
-                        StagedCellValue::Literal(editing.edit.text.clone())
-                    };
-                    match editing.row_key {
-                        RowKey::Draft(id) => {
-                            tab.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
-                        }
-                        RowKey::Existing(idx) => {
-                            if let Some(page) = tab.page.as_ref()
-                                && let Some(orig_row) = page.rows.get(idx).cloned()
-                            {
-                                let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
-                                tab.staged.stage_cell_edit_with_raw(
-                                    idx,
-                                    &orig_row,
-                                    orig_raw.as_deref(),
-                                    editing.col_idx,
-                                    new_val,
-                                );
+                        let Some(editing) = tab.editing_cell.take() else {
+                            return;
+                        };
+                        if let RowKey::Existing(idx) = editing.row_key
+                            && let Err(reason) = tab.can_edit_existing_row(policy, idx)
+                        {
+                            Some(reason)
+                        } else {
+                            let new_val = if editing.set_null {
+                                StagedCellValue::Null
+                            } else if editing.set_default {
+                                StagedCellValue::DefaultExpr
+                            } else {
+                                StagedCellValue::Literal(editing.edit.text.clone())
+                            };
+                            match editing.row_key {
+                                RowKey::Draft(id) => {
+                                    tab.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
+                                }
+                                RowKey::Existing(idx) => {
+                                    if let Some(page) = tab.page.as_ref()
+                                        && let Some(orig_row) = page.rows.get(idx).cloned()
+                                    {
+                                        let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                        tab.staged.stage_cell_edit_with_raw(
+                                            idx,
+                                            &orig_row,
+                                            orig_raw.as_deref(),
+                                            editing.col_idx,
+                                            new_val,
+                                        );
+                                    }
+                                }
                             }
+                            tab.mark_staged_mutated();
+                            tab.commit_error = None;
+                            tab.rebuild_diff_state();
+                            tab.apply_pending_page_if_clean();
+                            None
                         }
                     }
-                    tab.mark_staged_mutated();
-                    tab.commit_error = None;
-                    tab.rebuild_diff_state();
-                    tab.apply_pending_page_if_clean();
-                    None
+                }
+                TabContent::Query(q) => {
+                    let Some(res) = q.active_result_if_visible_mut() else {
+                        return;
+                    };
+                    if res.committing || db_switching {
+                        res.editing_cell = None;
+                        Some(if res.committing {
+                            "Wait for staged changes commit to finish before editing".to_owned()
+                        } else {
+                            "Wait for database switch to finish before editing".to_owned()
+                        })
+                    } else {
+                        let Some(editing) = res.editing_cell.take() else {
+                            return;
+                        };
+                        if let Err(reason) = res.can_edit_cell(engine, policy, editing.row_key, editing.col_idx) {
+                            Some(reason)
+                        } else {
+                            let new_val = if editing.set_null {
+                                StagedCellValue::Null
+                            } else if editing.set_default {
+                                StagedCellValue::DefaultExpr
+                            } else {
+                                StagedCellValue::Literal(editing.edit.text.clone())
+                            };
+                            match editing.row_key {
+                                RowKey::Draft(id) => {
+                                    res.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
+                                }
+                                RowKey::Existing(idx) => {
+                                    if let Some(orig_row) = res.statement.rows.get(idx).cloned() {
+                                        let orig_raw = res.statement.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                        res.staged.stage_cell_edit_with_raw(
+                                            idx,
+                                            &orig_row,
+                                            orig_raw.as_deref(),
+                                            editing.col_idx,
+                                            new_val,
+                                        );
+                                    }
+                                }
+                            }
+                            res.mark_staged_mutated();
+                            res.commit_error = None;
+                            res.rebuild_diff_state(engine);
+                            res.apply_pending_statement_if_clean(engine);
+                            None
+                        }
+                    }
                 }
             }
         };
@@ -3974,53 +4558,100 @@ impl AppState {
             let Some(session) = self.active_session_mut() else {
                 return;
             };
+            let engine = session.profile.engine;
             let policy = session.profile.safety;
             let db_switching = session.pending_db_switch_req.is_some();
-            let Some(tab) = session.active_table_tab_mut() else {
+            let Some(wtab) = session.active_tab_mut() else {
                 return;
             };
-            if tab.committing {
-                Some("Wait for staged changes commit to finish before editing".to_owned())
-            } else if db_switching {
-                Some("Wait for database switch to finish before editing".to_owned())
-            } else if let Err(reason) = tab.can_edit_table(policy) {
-                Some(reason)
-            } else if let RowKey::Existing(idx) = row_key
-                && let Err(reason) = tab.can_edit_existing_row(policy, idx)
-            {
-                Some(reason)
-            } else if tab
-                .columns()
-                .and_then(|c| c.get(col_idx))
-                .is_some_and(|c| !c.nullable)
-            {
-                Some("Column is NOT NULL".to_owned())
-            } else {
-                tab.editing_cell = None;
-                match row_key {
-                    RowKey::Draft(id) => {
-                        tab.staged.stage_insert_cell_edit(id, col_idx, StagedCellValue::Null);
-                    }
-                    RowKey::Existing(idx) => {
-                        if let Some(page) = tab.page.as_ref()
-                            && let Some(orig_row) = page.rows.get(idx).cloned()
-                        {
-                            let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
-                            tab.staged.stage_cell_edit_with_raw(
-                                idx,
-                                &orig_row,
-                                orig_raw.as_deref(),
-                                col_idx,
-                                StagedCellValue::Null,
-                            );
+            match &mut wtab.content {
+                TabContent::Table(tab) => {
+                    if tab.committing {
+                        Some("Wait for staged changes commit to finish before editing".to_owned())
+                    } else if db_switching {
+                        Some("Wait for database switch to finish before editing".to_owned())
+                    } else if let Err(reason) = tab.can_edit_table(policy) {
+                        Some(reason)
+                    } else if let RowKey::Existing(idx) = row_key
+                        && let Err(reason) = tab.can_edit_existing_row(policy, idx)
+                    {
+                        Some(reason)
+                    } else if tab
+                        .columns()
+                        .and_then(|c| c.get(col_idx))
+                        .is_some_and(|c| !c.nullable)
+                    {
+                        Some("Column is NOT NULL".to_owned())
+                    } else {
+                        tab.editing_cell = None;
+                        match row_key {
+                            RowKey::Draft(id) => {
+                                tab.staged.stage_insert_cell_edit(id, col_idx, StagedCellValue::Null);
+                            }
+                            RowKey::Existing(idx) => {
+                                if let Some(page) = tab.page.as_ref()
+                                    && let Some(orig_row) = page.rows.get(idx).cloned()
+                                {
+                                    let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                    tab.staged.stage_cell_edit_with_raw(
+                                        idx,
+                                        &orig_row,
+                                        orig_raw.as_deref(),
+                                        col_idx,
+                                        StagedCellValue::Null,
+                                    );
+                                }
+                            }
                         }
+                        tab.mark_staged_mutated();
+                        tab.commit_error = None;
+                        tab.rebuild_diff_state();
+                        tab.apply_pending_page_if_clean();
+                        None
                     }
                 }
-                tab.mark_staged_mutated();
-                tab.commit_error = None;
-                tab.rebuild_diff_state();
-                tab.apply_pending_page_if_clean();
-                None
+                TabContent::Query(q) => {
+                    let Some(res) = q.active_result_if_visible_mut() else {
+                        return;
+                    };
+                    if res.committing {
+                        Some("Wait for staged changes commit to finish before editing".to_owned())
+                    } else if db_switching {
+                        Some("Wait for database switch to finish before editing".to_owned())
+                    } else if let Err(reason) = res.can_edit_cell(engine, policy, row_key, col_idx) {
+                        Some(reason)
+                    } else if res
+                        .edit_target()
+                        .and_then(|t| t.source_column(col_idx))
+                        .is_some_and(|c| !c.nullable)
+                    {
+                        Some("Column is NOT NULL".to_owned())
+                    } else {
+                        res.editing_cell = None;
+                        match row_key {
+                            RowKey::Draft(id) => {
+                                res.staged.stage_insert_cell_edit(id, col_idx, StagedCellValue::Null);
+                            }
+                            RowKey::Existing(idx) => {
+                                if let Some(orig_row) = res.statement.rows.get(idx).cloned() {
+                                    let orig_raw = res.statement.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                    res.staged.stage_cell_edit_with_raw(
+                                        idx,
+                                        &orig_row,
+                                        orig_raw.as_deref(),
+                                        col_idx,
+                                        StagedCellValue::Null,
+                                    );
+                                }
+                            }
+                        }
+                        res.mark_staged_mutated();
+                        res.commit_error = None;
+                        res.rebuild_diff_state(engine);
+                        res.apply_pending_statement_if_clean(engine);
+                        None
+                    }
+                }
             }
         };
         if let Some(msg) = error_notice {
@@ -4033,31 +4664,71 @@ impl AppState {
             let Some(session) = self.active_session_mut() else {
                 return false;
             };
+            let engine = session.profile.engine;
             let policy = session.profile.safety;
             let db_switching = session.pending_db_switch_req.is_some();
-            let Some(tab) = session.active_table_tab_mut() else {
+            let Some(wtab) = session.active_tab_mut() else {
                 return false;
             };
-            if tab.committing {
-                Err("Wait for staged changes commit to finish before editing".to_owned())
-            } else if db_switching {
-                Err("Wait for database switch to finish before editing".to_owned())
-            } else if let Err(reason) = tab.can_edit_table(policy) {
-                Err(reason)
-            } else if let Some(cols) = tab.columns().map(|c| c.to_vec()) {
-                let draft_id = tab.staged.stage_insert_row(&cols);
-                let col_idx = cols
-                    .iter()
-                    .position(|c| c.default_expr.is_none() && !c.is_primary_key)
-                    .unwrap_or(0);
-                tab.mark_staged_mutated();
-                tab.commit_error = None;
-                tab.fk_peek = None;
-                tab.row_menu = None;
-                tab.rebuild_diff_state();
-                Ok((RowKey::Draft(draft_id), col_idx))
-            } else {
-                Err("Load table columns before inserting a row".to_owned())
+            match &mut wtab.content {
+                TabContent::Table(tab) => {
+                    if tab.committing {
+                        Err("Wait for staged changes commit to finish before editing".to_owned())
+                    } else if db_switching {
+                        Err("Wait for database switch to finish before editing".to_owned())
+                    } else if let Err(reason) = tab.can_edit_table(policy) {
+                        Err(reason)
+                    } else if let Some(cols) = tab.columns().map(|c| c.to_vec()) {
+                        let draft_id = tab.staged.stage_insert_row(&cols);
+                        let col_idx = cols
+                            .iter()
+                            .position(|c| c.default_expr.is_none() && !c.is_primary_key)
+                            .unwrap_or(0);
+                        tab.mark_staged_mutated();
+                        tab.commit_error = None;
+                        tab.fk_peek = None;
+                        tab.row_menu = None;
+                        tab.rebuild_diff_state();
+                        Ok((RowKey::Draft(draft_id), col_idx))
+                    } else {
+                        Err("Load table columns before inserting a row".to_owned())
+                    }
+                }
+                TabContent::Query(q) => {
+                    let Some(res) = q.active_result_if_visible_mut() else {
+                        return false;
+                    };
+                    if res.committing {
+                        Err("Wait for staged changes commit to finish before editing".to_owned())
+                    } else if db_switching {
+                        Err("Wait for database switch to finish before editing".to_owned())
+                    } else {
+                        match res.can_edit_target(engine, policy).map(|t| t.column_sources.clone()) {
+                            Err(reason) => Err(reason),
+                            Ok(sources) => {
+                                let first_editable = sources.iter().position(Option::is_some);
+                                if let Some(fallback_col) = first_editable {
+                                    let draft_id = res.staged.stage_insert_row_with_sources(&sources);
+                                    let col_idx = sources
+                                        .iter()
+                                        .position(|opt| {
+                                            opt.as_ref()
+                                                .is_some_and(|c| c.default_expr.is_none() && !c.is_primary_key)
+                                        })
+                                        .unwrap_or(fallback_col);
+                                    res.mark_staged_mutated();
+                                    res.commit_error = None;
+                                    res.fk_peek = None;
+                                    res.row_menu = None;
+                                    res.rebuild_diff_state(engine);
+                                    Ok((RowKey::Draft(draft_id), col_idx))
+                                } else {
+                                    Err("Query result has no editable table columns to insert".to_owned())
+                                }
+                            }
+                        }
+                    }
+                }
             }
         };
         match outcome {
@@ -4074,57 +4745,115 @@ impl AppState {
             let Some(session) = self.active_session_mut() else {
                 return;
             };
+            let engine = session.profile.engine;
             let policy = session.profile.safety;
             let db_switching = session.pending_db_switch_req.is_some();
-            let Some(tab) = session.active_table_tab_mut() else {
+            let Some(wtab) = session.active_tab_mut() else {
                 return;
             };
-            if tab.committing {
-                Some("Wait for staged changes commit to finish before editing".to_owned())
-            } else if db_switching {
-                Some("Wait for database switch to finish before editing".to_owned())
-            } else if let Err(reason) = tab.can_edit_table(policy) {
-                Some(reason)
-            } else {
-                match row_key {
-                    RowKey::Draft(id) => {
-                        tab.editing_cell = None;
-                        tab.row_menu = None;
-                        tab.staged.remove_insert_row(id);
-                        if tab.selected_row_key == Some(row_key) {
-                            tab.selected_row_key = None;
-                            tab.selected_cell = None;
-                            tab.data_table.clear_selection();
-                        }
-                        tab.mark_staged_mutated();
-                        tab.commit_error = None;
-                        tab.rebuild_diff_state();
-                        tab.apply_pending_page_if_clean();
-                        None
-                    }
-                    RowKey::Existing(idx) => {
-                        if !tab.staged.is_row_deleted(idx)
-                            && let Err(reason) = tab.can_edit_existing_row(policy, idx)
-                        {
-                            Some(reason)
-                        } else {
-                            tab.editing_cell = None;
-                            tab.row_menu = None;
-                            if let Some(page) = tab.page.as_ref()
-                                && let Some(orig_row) = page.rows.get(idx).cloned()
-                            {
-                                let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
-                                tab.staged.toggle_delete_row_with_raw(
-                                    idx,
-                                    &orig_row,
-                                    orig_raw.as_deref(),
-                                );
+            match &mut wtab.content {
+                TabContent::Table(tab) => {
+                    if tab.committing {
+                        Some("Wait for staged changes commit to finish before editing".to_owned())
+                    } else if db_switching {
+                        Some("Wait for database switch to finish before editing".to_owned())
+                    } else if let Err(reason) = tab.can_edit_table(policy) {
+                        Some(reason)
+                    } else {
+                        match row_key {
+                            RowKey::Draft(id) => {
+                                tab.editing_cell = None;
+                                tab.row_menu = None;
+                                tab.staged.remove_insert_row(id);
+                                if tab.selected_row_key == Some(row_key) {
+                                    tab.selected_row_key = None;
+                                    tab.selected_cell = None;
+                                    tab.data_table.clear_selection();
+                                }
                                 tab.mark_staged_mutated();
+                                tab.commit_error = None;
+                                tab.rebuild_diff_state();
+                                tab.apply_pending_page_if_clean();
+                                None
                             }
-                            tab.commit_error = None;
-                            tab.rebuild_diff_state();
-                            tab.apply_pending_page_if_clean();
-                            None
+                            RowKey::Existing(idx) => {
+                                if !tab.staged.is_row_deleted(idx)
+                                    && let Err(reason) = tab.can_edit_existing_row(policy, idx)
+                                {
+                                    Some(reason)
+                                } else {
+                                    tab.editing_cell = None;
+                                    tab.row_menu = None;
+                                    if let Some(page) = tab.page.as_ref()
+                                        && let Some(orig_row) = page.rows.get(idx).cloned()
+                                    {
+                                        let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                        tab.staged.toggle_delete_row_with_raw(
+                                            idx,
+                                            &orig_row,
+                                            orig_raw.as_deref(),
+                                        );
+                                        tab.mark_staged_mutated();
+                                    }
+                                    tab.commit_error = None;
+                                    tab.rebuild_diff_state();
+                                    tab.apply_pending_page_if_clean();
+                                    None
+                                }
+                            }
+                        }
+                    }
+                }
+                TabContent::Query(q) => {
+                    let Some(res) = q.active_result_if_visible_mut() else {
+                        return;
+                    };
+                    if res.committing {
+                        Some("Wait for staged changes commit to finish before editing".to_owned())
+                    } else if db_switching {
+                        Some("Wait for database switch to finish before editing".to_owned())
+                    } else if let Err(reason) = res.can_edit_target(engine, policy) {
+                        Some(reason)
+                    } else {
+                        match row_key {
+                            RowKey::Draft(id) => {
+                                res.editing_cell = None;
+                                res.row_menu = None;
+                                res.staged.remove_insert_row(id);
+                                if res.selected_row_key == Some(row_key) {
+                                    res.selected_row_key = None;
+                                    res.selected_cell = None;
+                                    res.table.clear_selection();
+                                }
+                                res.mark_staged_mutated();
+                                res.commit_error = None;
+                                res.rebuild_diff_state(engine);
+                                res.apply_pending_statement_if_clean(engine);
+                                None
+                            }
+                            RowKey::Existing(idx) => {
+                                if !res.staged.is_row_deleted(idx)
+                                    && let Err(reason) = res.can_edit_existing_row(engine, policy, idx)
+                                {
+                                    Some(reason)
+                                } else {
+                                    res.editing_cell = None;
+                                    res.row_menu = None;
+                                    if let Some(orig_row) = res.statement.rows.get(idx).cloned() {
+                                        let orig_raw = res.statement.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                        res.staged.toggle_delete_row_with_raw(
+                                            idx,
+                                            &orig_row,
+                                            orig_raw.as_deref(),
+                                        );
+                                        res.mark_staged_mutated();
+                                    }
+                                    res.commit_error = None;
+                                    res.rebuild_diff_state(engine);
+                                    res.apply_pending_statement_if_clean(engine);
+                                    None
+                                }
+                            }
                         }
                     }
                 }
@@ -4136,32 +4865,64 @@ impl AppState {
     }
 
     pub fn toggle_delete_selected_row(&mut self) {
-        let row_key = self
-            .active_session()
-            .and_then(SessionState::active_table_tab)
-            .and_then(TableTabState::active_row_key);
+        let row_key = self.active_session().and_then(|s| match &s.active_tab()?.content {
+            TabContent::Table(t) => t.active_row_key(),
+            TabContent::Query(q) => q.active_result_if_visible().and_then(QueryResultTabState::active_row_key),
+        });
         if let Some(rk) = row_key {
             self.toggle_delete_row(rk);
         }
     }
 
     pub fn open_staged_diff_drawer(&mut self) {
-        if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-            tab.commit_error = None;
-            tab.rebuild_diff_state();
-            tab.diff_drawer_open = true;
+        let Some(session) = self.active_session_mut() else {
+            return;
+        };
+        let engine = session.profile.engine;
+        let Some(wtab) = session.active_tab_mut() else {
+            return;
+        };
+        match &mut wtab.content {
+            TabContent::Table(tab) => {
+                tab.commit_error = None;
+                tab.rebuild_diff_state();
+                tab.diff_drawer_open = true;
+            }
+            TabContent::Query(q) => {
+                if let Some(res) = q.active_result_if_visible_mut() {
+                    res.commit_error = None;
+                    res.rebuild_diff_state(engine);
+                    res.diff_drawer_open = true;
+                }
+            }
         }
     }
 
     pub fn close_staged_diff_drawer(&mut self) {
-        if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-            tab.diff_drawer_open = false;
+        let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
+            return;
+        };
+        match &mut wtab.content {
+            TabContent::Table(tab) => tab.diff_drawer_open = false,
+            TabContent::Query(q) => {
+                if let Some(res) = q.active_result_if_visible_mut() {
+                    res.diff_drawer_open = false;
+                }
+            }
         }
     }
 
     pub fn set_staged_diff_mode(&mut self, mode: DiffMode) {
-        if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-            tab.diff_state.set_mode(mode);
+        let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
+            return;
+        };
+        match &mut wtab.content {
+            TabContent::Table(tab) => tab.diff_state.set_mode(mode),
+            TabContent::Query(q) => {
+                if let Some(res) = q.active_result_if_visible_mut() {
+                    res.diff_state.set_mode(mode);
+                }
+            }
         }
     }
 
@@ -4170,28 +4931,57 @@ impl AppState {
             let Some(session) = self.active_session_mut() else {
                 return;
             };
+            let engine = session.profile.engine;
             let db_switching = session.pending_db_switch_req.is_some();
-            let Some(tab) = session.active_table_tab_mut() else {
+            let Some(wtab) = session.active_tab_mut() else {
                 return;
             };
-            if tab.committing {
-                Some("Wait for staged changes commit to finish before discarding")
-            } else if db_switching {
-                Some("Wait for database switch to finish before discarding")
-            } else {
-                tab.staged.clear();
-                tab.mark_staged_mutated();
-                tab.editing_cell = None;
-                tab.commit_error = None;
-                tab.diff_drawer_open = false;
-                if matches!(tab.selected_row_key, Some(RowKey::Draft(_))) {
-                    tab.selected_row_key = None;
-                    tab.selected_cell = None;
-                    tab.data_table.clear_selection();
+            match &mut wtab.content {
+                TabContent::Table(tab) => {
+                    if tab.committing {
+                        Some("Wait for staged changes commit to finish before discarding")
+                    } else if db_switching {
+                        Some("Wait for database switch to finish before discarding")
+                    } else {
+                        tab.staged.clear();
+                        tab.mark_staged_mutated();
+                        tab.editing_cell = None;
+                        tab.commit_error = None;
+                        tab.diff_drawer_open = false;
+                        if matches!(tab.selected_row_key, Some(RowKey::Draft(_))) {
+                            tab.selected_row_key = None;
+                            tab.selected_cell = None;
+                            tab.data_table.clear_selection();
+                        }
+                        tab.rebuild_diff_state();
+                        tab.apply_pending_page_if_clean();
+                        None
+                    }
                 }
-                tab.rebuild_diff_state();
-                tab.apply_pending_page_if_clean();
-                None
+                TabContent::Query(q) => {
+                    let Some(res) = q.active_result_if_visible_mut() else {
+                        return;
+                    };
+                    if res.committing {
+                        Some("Wait for staged changes commit to finish before discarding")
+                    } else if db_switching {
+                        Some("Wait for database switch to finish before discarding")
+                    } else {
+                        res.staged.clear();
+                        res.mark_staged_mutated();
+                        res.editing_cell = None;
+                        res.commit_error = None;
+                        res.diff_drawer_open = false;
+                        if matches!(res.selected_row_key, Some(RowKey::Draft(_))) {
+                            res.selected_row_key = None;
+                            res.selected_cell = None;
+                            res.table.clear_selection();
+                        }
+                        res.rebuild_diff_state(engine);
+                        res.apply_pending_statement_if_clean(engine);
+                        None
+                    }
+                }
             }
         };
         if let Some(reason) = blocked_reason {
@@ -4219,41 +5009,84 @@ impl AppState {
                 let Some(tab_id) = session.active_tab else {
                     return;
                 };
-                let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) else {
+                let Some(wtab) = session.tab_mut(tab_id) else {
                     return;
                 };
-                if tab.committing {
-                    return;
-                }
-                if let Err(msg) = tab.can_edit_table(policy) {
-                    tab.commit_error = Some(msg);
-                    tab.diff_drawer_open = true;
-                    return;
-                }
-                if let Err(msg) = evaluate_staged_commit_safety(policy) {
-                    tab.commit_error = Some(msg);
-                    return;
-                }
-                let Some(cols) = tab.columns().map(|c| c.to_vec()) else {
-                    tab.commit_error = Some("Missing table columns metadata".to_owned());
-                    return;
-                };
-                let batch = match tab
-                    .staged
-                    .build_commit_batch(engine, &tab.schema, &tab.object_name, &cols)
-                {
-                    Ok(b) => b,
-                    Err(err) => {
-                        tab.commit_error = Some(err.to_string());
-                        return;
+                match &mut wtab.content {
+                    TabContent::Table(tab) => {
+                        if tab.committing {
+                            return;
+                        }
+                        if let Err(msg) = tab.can_edit_table(policy) {
+                            tab.commit_error = Some(msg);
+                            tab.diff_drawer_open = true;
+                            return;
+                        }
+                        if let Err(msg) = evaluate_staged_commit_safety(policy) {
+                            tab.commit_error = Some(msg);
+                            return;
+                        }
+                        let Some(cols) = tab.columns().map(|c| c.to_vec()) else {
+                            tab.commit_error = Some("Missing table columns metadata".to_owned());
+                            return;
+                        };
+                        let batch = match tab
+                            .staged
+                            .build_commit_batch(engine, &tab.schema, &tab.object_name, &cols)
+                        {
+                            Ok(b) => b,
+                            Err(err) => {
+                                tab.commit_error = Some(err.to_string());
+                                return;
+                            }
+                        };
+                        tab.editing_cell = None;
+                        tab.committing = true;
+                        tab.commit_req_id = Some(req_id);
+                        tab.commit_staged_gen = Some(tab.staged_gen);
+                        tab.commit_error = None;
+                        Some((tab_id, connect_req_id, batch))
                     }
-                };
-                tab.editing_cell = None;
-                tab.committing = true;
-                tab.commit_req_id = Some(req_id);
-                tab.commit_staged_gen = Some(tab.staged_gen);
-                tab.commit_error = None;
-                Some((tab_id, connect_req_id, batch))
+                    TabContent::Query(q) => {
+                        let Some(res) = q.active_result_if_visible_mut() else {
+                            return;
+                        };
+                        if res.committing {
+                            return;
+                        }
+                        let target = match res.can_edit_target(engine, policy) {
+                            Ok(t) => t.clone(),
+                            Err(msg) => {
+                                res.commit_error = Some(msg);
+                                res.diff_drawer_open = true;
+                                return;
+                            }
+                        };
+                        if let Err(msg) = evaluate_staged_commit_safety(policy) {
+                            res.commit_error = Some(msg);
+                            return;
+                        }
+                        let batch = match res.staged.build_commit_batch_with_sources(
+                            engine,
+                            &target.schema,
+                            &target.table,
+                            &target.column_sources,
+                            &target.table_columns,
+                        ) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                res.commit_error = Some(err.to_string());
+                                return;
+                            }
+                        };
+                        res.editing_cell = None;
+                        res.committing = true;
+                        res.commit_req_id = Some(req_id);
+                        res.commit_staged_gen = Some(res.staged_gen);
+                        res.commit_error = None;
+                        Some((tab_id, connect_req_id, batch))
+                    }
+                }
             }
         };
 
@@ -4275,14 +5108,32 @@ impl AppState {
                 connect_req_id,
                 batch,
             });
-        } else if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-            tab.committing = false;
-            tab.commit_req_id = None;
-            tab.commit_staged_gen = None;
-            tab.staged.clear();
-            tab.mark_staged_mutated();
-            tab.diff_drawer_open = false;
-            tab.rebuild_diff_state();
+        } else if let Some(session) = self.active_session_mut() {
+            let engine = session.profile.engine;
+            if let Some(wtab) = session.active_tab_mut() {
+                match &mut wtab.content {
+                    TabContent::Table(tab) => {
+                        tab.committing = false;
+                        tab.commit_req_id = None;
+                        tab.commit_staged_gen = None;
+                        tab.staged.clear();
+                        tab.mark_staged_mutated();
+                        tab.diff_drawer_open = false;
+                        tab.rebuild_diff_state();
+                    }
+                    TabContent::Query(q) => {
+                        if let Some(res) = q.active_result_if_visible_mut() {
+                            res.committing = false;
+                            res.commit_req_id = None;
+                            res.commit_staged_gen = None;
+                            res.staged.clear();
+                            res.mark_staged_mutated();
+                            res.diff_drawer_open = false;
+                            res.rebuild_diff_state(engine);
+                        }
+                    }
+                }
+            }
             self.set_notice("Committed staged changes", false);
         }
     }
@@ -4324,10 +5175,10 @@ impl AppState {
         let Some(tab_id) = session.active_tab else {
             return;
         };
-        let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) else {
+        let Some(wtab) = session.tab_mut(tab_id) else {
             return;
         };
-        tab.fk_peek = Some(FkPeekState {
+        let peek_state = FkPeekState {
             anchor_key,
             fk: fk.clone(),
             components: components.clone(),
@@ -4336,7 +5187,16 @@ impl AppState {
             loading: has_worker,
             result: None,
             error: (!has_worker).then(|| "Connect to a live database to load referenced rows.".to_owned()),
-        });
+        };
+        match &mut wtab.content {
+            TabContent::Table(tab) => tab.fk_peek = Some(peek_state),
+            TabContent::Query(q) => {
+                let Some(res) = q.active_result_if_visible_mut() else {
+                    return;
+                };
+                res.fk_peek = Some(peek_state);
+            }
+        }
         if let (Some(worker), Some(rid)) = (&self.worker, req_id) {
             worker.send(WorkerCmd::FetchFkPeek {
                 session_id,
@@ -4359,8 +5219,11 @@ impl AppState {
         let selected = self
             .sessions
             .get(&session_id)
-            .and_then(SessionState::active_table_tab)
-            .and_then(|t| t.fk_peek.as_ref())
+            .and_then(SessionState::active_tab)
+            .and_then(|wtab| match &wtab.content {
+                TabContent::Table(t) => t.fk_peek.as_ref(),
+                TabContent::Query(q) => q.active_result_if_visible().and_then(|r| r.fk_peek.as_ref()),
+            })
             .and_then(|p| p.choices.get(choice_idx).cloned());
         let Some((fk, components)) = selected else {
             return;
@@ -4378,10 +5241,14 @@ impl AppState {
         let Some(tab_id) = session.active_tab else {
             return;
         };
-        let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) else {
+        let Some(wtab) = session.tab_mut(tab_id) else {
             return;
         };
-        if let Some(ref mut peek) = tab.fk_peek {
+        let peek_opt = match &mut wtab.content {
+            TabContent::Table(t) => t.fk_peek.as_mut(),
+            TabContent::Query(q) => q.active_result_if_visible_mut().and_then(|r| r.fk_peek.as_mut()),
+        };
+        if let Some(peek) = peek_opt {
             peek.fk = fk.clone();
             peek.components = components.clone();
             peek.req_id = req_id;
@@ -4402,8 +5269,16 @@ impl AppState {
     }
 
     pub fn close_fk_peek(&mut self) {
-        if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-            tab.fk_peek = None;
+        let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
+            return;
+        };
+        match &mut wtab.content {
+            TabContent::Table(tab) => tab.fk_peek = None,
+            TabContent::Query(q) => {
+                if let Some(res) = q.active_result_if_visible_mut() {
+                    res.fk_peek = None;
+                }
+            }
         }
     }
 
@@ -4570,11 +5445,15 @@ impl AppState {
                     self.set_notice("Active statement has no tabular result to export", false);
                     return true;
                 }
+                let (schema, table_name) = match res.edit_target() {
+                    Some(t) => (Some(t.schema.clone()), t.table.clone()),
+                    None => (None, "query_result".to_owned()),
+                };
                 ExportModalState {
                     engine,
                     source_label: q.title.clone(),
-                    schema: None,
-                    table_name: TextEdit::new("query_result"),
+                    schema,
+                    table_name: TextEdit::new(&table_name),
                     columns: res.statement.columns.clone(),
                     rows: res.statement.rows.clone(),
                     format: ExportFormat::Csv,
@@ -4681,6 +5560,16 @@ impl AppState {
                 return false;
             };
             if tab.running {
+                return true;
+            }
+            if let Some(dirty_idx) = tab.first_dirty_result_idx() {
+                tab.active_result = dirty_idx;
+                tab.show_explain = false;
+                if let Some(res) = tab.results.get_mut(dirty_idx) {
+                    res.rebuild_diff_state(engine);
+                    res.diff_drawer_open = true;
+                }
+                self.set_notice("Commit or discard staged changes before re-running query", true);
                 return true;
             }
             if !is_connected {
@@ -6301,57 +7190,134 @@ impl AppState {
                 result,
                 logs,
             } => {
-                let mut reload_target: Option<(TabId, RequestId, PageRequest)> = None;
+                enum ReloadAfterCommit {
+                    Table {
+                        tab_id: TabId,
+                        connect_req_id: RequestId,
+                        request: PageRequest,
+                    },
+                    QueryResult {
+                        tab_id: TabId,
+                        result_idx: usize,
+                        connect_req_id: RequestId,
+                        sql: String,
+                        row_limit: Option<usize>,
+                        sql_mode: SqlSessionMode,
+                    },
+                }
+                let mut reload_target: Option<ReloadAfterCommit> = None;
                 let mut notice: Option<(String, bool)> = None;
 
                 {
                     let Some(session) = self.sessions.get_mut(&session_id) else {
                         return;
                     };
+                    let engine = session.profile.engine;
+                    let sql_mode = session.sql_mode();
                     let connect_req_id = session.active_connect_req_id;
                     append_logs(&mut session.console_entries, logs);
 
-                    if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut)
-                        && tab.commit_req_id == Some(req_id)
-                    {
-                        let commit_gen = tab.commit_staged_gen.take();
-                        tab.committing = false;
-                        tab.commit_req_id = None;
-                        match result {
-                            Ok(outcome) => {
-                                let changes = tab.staged.change_count();
-                                if commit_gen == Some(tab.staged_gen) {
-                                    tab.staged.clear();
-                                    tab.mark_staged_mutated();
-                                    tab.diff_drawer_open = false;
-                                }
-                                tab.commit_error = None;
-                                tab.editing_cell = None;
-                                tab.rebuild_diff_state();
-                                reload_target = Some((tab_id, connect_req_id, tab.page_request()));
-                                notice = Some((
-                                    format!(
-                                        "Committed {changes} change(s) ({} rows affected · {} ms)",
-                                        outcome.total_rows_affected, outcome.elapsed_ms
-                                    ),
-                                    false,
-                                ));
-                            }
-                            Err(err) => {
-                                if let DbError::NonTransactionalTable { ref support, .. } = err {
-                                    if let Some(page) = &mut tab.page {
-                                        page.transaction_support = support.clone();
+                    if let Some(wtab) = session.tab_mut(tab_id) {
+                        match &mut wtab.content {
+                            TabContent::Table(tab) if tab.commit_req_id == Some(req_id) => {
+                                let commit_gen = tab.commit_staged_gen.take();
+                                tab.committing = false;
+                                tab.commit_req_id = None;
+                                match result {
+                                    Ok(outcome) => {
+                                        let changes = tab.staged.change_count();
+                                        if commit_gen == Some(tab.staged_gen) {
+                                            tab.staged.clear();
+                                            tab.mark_staged_mutated();
+                                            tab.diff_drawer_open = false;
+                                        }
+                                        tab.commit_error = None;
+                                        tab.editing_cell = None;
+                                        tab.rebuild_diff_state();
+                                        reload_target = Some(ReloadAfterCommit::Table {
+                                            tab_id,
+                                            connect_req_id,
+                                            request: tab.page_request(),
+                                        });
+                                        notice = Some((
+                                            format!(
+                                                "Committed {changes} change(s) ({} rows affected · {} ms)",
+                                                outcome.total_rows_affected, outcome.elapsed_ms
+                                            ),
+                                            false,
+                                        ));
                                     }
-                                    if let Some(st) = &mut tab.structure {
-                                        st.stats.transaction_support = support.clone();
+                                    Err(err) => {
+                                        if let DbError::NonTransactionalTable { ref support, .. } = err {
+                                            if let Some(page) = &mut tab.page {
+                                                page.transaction_support = support.clone();
+                                            }
+                                            if let Some(st) = &mut tab.structure {
+                                                st.stats.transaction_support = support.clone();
+                                            }
+                                            tab.editing_cell = None;
+                                        }
+                                        let msg = err.to_string();
+                                        tab.commit_error = Some(msg.clone());
+                                        tab.diff_drawer_open = true;
+                                        notice = Some((msg, true));
                                     }
-                                    tab.editing_cell = None;
                                 }
-                                let msg = err.to_string();
-                                tab.commit_error = Some(msg.clone());
-                                tab.diff_drawer_open = true;
-                                notice = Some((msg, true));
                             }
+                            TabContent::Query(q) => {
+                                let row_limit = q.row_limit;
+                                if let Some((result_idx, res)) = q
+                                    .results
+                                    .iter_mut()
+                                    .enumerate()
+                                    .find(|(_, r)| r.commit_req_id == Some(req_id))
+                                {
+                                    let commit_gen = res.commit_staged_gen.take();
+                                    res.committing = false;
+                                    res.commit_req_id = None;
+                                    match result {
+                                        Ok(outcome) => {
+                                            let changes = res.staged.change_count();
+                                            if commit_gen == Some(res.staged_gen) {
+                                                res.staged.clear();
+                                                res.mark_staged_mutated();
+                                                res.diff_drawer_open = false;
+                                            }
+                                            res.commit_error = None;
+                                            res.editing_cell = None;
+                                            res.rebuild_diff_state(engine);
+                                            reload_target = Some(ReloadAfterCommit::QueryResult {
+                                                tab_id,
+                                                result_idx,
+                                                connect_req_id,
+                                                sql: res.statement.sql.clone(),
+                                                row_limit,
+                                                sql_mode,
+                                            });
+                                            notice = Some((
+                                                format!(
+                                                    "Committed {changes} change(s) ({} rows affected · {} ms)",
+                                                    outcome.total_rows_affected, outcome.elapsed_ms
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            if let DbError::NonTransactionalTable { ref support, .. } = err {
+                                                if let Some(ref mut target) = res.statement.edit_target {
+                                                    target.transaction_support = support.clone();
+                                                }
+                                                res.editing_cell = None;
+                                            }
+                                            let msg = err.to_string();
+                                            res.commit_error = Some(msg.clone());
+                                            res.diff_drawer_open = true;
+                                            notice = Some((msg, true));
+                                        }
+                                    }
+                                }
+                            }
+                            TabContent::Table(_) => {}
                         }
                     }
                 }
@@ -6359,27 +7325,113 @@ impl AppState {
                 if let Some((msg, is_err)) = notice {
                     self.set_notice(msg, is_err);
                 }
-                if let Some((tid, connect_req_id, request)) = reload_target {
-                    let next_req = self.alloc_req_id();
-                    if let Some(t) = self
-                        .sessions
-                        .get_mut(&session_id)
-                        .and_then(|s| s.tab_mut(tid))
-                        .and_then(WorkspaceTab::as_table_mut)
+                match reload_target {
+                    Some(ReloadAfterCommit::Table {
+                        tab_id: tid,
+                        connect_req_id,
+                        request,
+                    }) => {
+                        let next_req = self.alloc_req_id();
+                        if let Some(t) = self
+                            .sessions
+                            .get_mut(&session_id)
+                            .and_then(|s| s.tab_mut(tid))
+                            .and_then(WorkspaceTab::as_table_mut)
+                        {
+                            t.page_loading = true;
+                            t.pending_page = None;
+                            t.latest_page_req = Some(next_req);
+                        }
+                        if let Some(worker) = &self.worker {
+                            worker.send(WorkerCmd::FetchTablePage {
+                                session_id,
+                                tab_id: tid,
+                                req_id: next_req,
+                                connect_req_id,
+                                request,
+                            });
+                        }
+                    }
+                    Some(ReloadAfterCommit::QueryResult {
+                        tab_id: tid,
+                        result_idx,
+                        connect_req_id,
+                        sql,
+                        row_limit,
+                        sql_mode,
+                    }) => {
+                        let next_req = self.alloc_req_id();
+                        if let Some(res) = self
+                            .sessions
+                            .get_mut(&session_id)
+                            .and_then(|s| s.tab_mut(tid))
+                            .and_then(WorkspaceTab::as_query_mut)
+                            .and_then(|q| q.results.get_mut(result_idx))
+                        {
+                            res.refreshing = true;
+                            res.pending_statement = None;
+                            res.refresh_req_id = Some(next_req);
+                        }
+                        if let Some(worker) = &self.worker {
+                            worker.send(WorkerCmd::RefreshQueryResult {
+                                session_id,
+                                tab_id: tid,
+                                result_idx,
+                                req_id: next_req,
+                                connect_req_id,
+                                sql,
+                                row_limit,
+                                expected_sql_mode: sql_mode,
+                            });
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            WorkerEvent::QueryResultRefreshed {
+                session_id,
+                tab_id,
+                result_idx,
+                req_id,
+                result,
+                logs,
+            } => {
+                let mut err_notice: Option<String> = None;
+                {
+                    let Some(session) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    let engine = session.profile.engine;
+                    append_logs(&mut session.console_entries, logs);
+                    if let Some(res) = session
+                        .tab_mut(tab_id)
+                        .and_then(WorkspaceTab::as_query_mut)
+                        .and_then(|q| q.results.get_mut(result_idx))
+                        && res.refresh_req_id == Some(req_id)
                     {
-                        t.page_loading = true;
-                        t.pending_page = None;
-                        t.latest_page_req = Some(next_req);
+                        res.refreshing = false;
+                        res.refresh_req_id = None;
+                        match result {
+                            Ok(stmt_res) => {
+                                if let Some(stmt_err) = stmt_res.error {
+                                    err_notice = Some(format!("Changes committed, but refreshing result failed: {stmt_err}"));
+                                } else if res.committing || res.staged.has_changes() {
+                                    res.pending_statement = Some(stmt_res);
+                                } else {
+                                    res.apply_refreshed_statement(engine, stmt_res, true);
+                                }
+                            }
+                            Err(err) => {
+                                if !matches!(err, DbError::Disconnected) {
+                                    err_notice = Some(format!("Changes committed, but refreshing result failed: {err}"));
+                                }
+                            }
+                        }
                     }
-                    if let Some(worker) = &self.worker {
-                        worker.send(WorkerCmd::FetchTablePage {
-                            session_id,
-                            tab_id: tid,
-                            req_id: next_req,
-                            connect_req_id,
-                            request,
-                        });
-                    }
+                }
+                if let Some(msg) = err_notice {
+                    self.set_notice(msg, true);
                 }
             }
 
@@ -6425,21 +7477,31 @@ impl AppState {
                     return;
                 };
                 append_logs(&mut session.console_entries, logs);
-                if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut)
-                    && let Some(ref mut peek) = tab.fk_peek
-                    && peek.req_id == Some(req_id)
-                {
-                    peek.loading = false;
-                    match result {
-                        Ok(row) => {
-                            peek.result = Some(row);
-                            peek.error = None;
-                        }
-                        Err(err) => {
-                            if matches!(err, tv_core::DbError::Disconnected) {
-                                tab.fk_peek = None;
-                            } else {
-                                peek.error = Some(err.to_string());
+                if let Some(wtab) = session.tab_mut(tab_id) {
+                    let peek_slot = match &mut wtab.content {
+                        TabContent::Table(tab) => Some(&mut tab.fk_peek),
+                        TabContent::Query(q) => q
+                            .results
+                            .iter_mut()
+                            .find(|r| r.fk_peek.as_ref().is_some_and(|p| p.req_id == Some(req_id)))
+                            .map(|r| &mut r.fk_peek),
+                    };
+                    if let Some(slot) = peek_slot
+                        && let Some(ref mut peek) = *slot
+                        && peek.req_id == Some(req_id)
+                    {
+                        peek.loading = false;
+                        match result {
+                            Ok(row) => {
+                                peek.result = Some(row);
+                                peek.error = None;
+                            }
+                            Err(err) => {
+                                if matches!(err, tv_core::DbError::Disconnected) {
+                                    *slot = None;
+                                } else {
+                                    peek.error = Some(err.to_string());
+                                }
                             }
                         }
                     }

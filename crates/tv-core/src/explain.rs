@@ -1088,6 +1088,8 @@ mod tests {
             rows: vec![
                 vec![CellValue::Int(2), CellValue::Int(0), CellValue::Int(0), CellValue::Text("SEARCH students USING INDEX idx_gpa (gpa>?)".to_owned())],
             ],
+            raw_rows: Vec::new(),
+            edit_target: None,
             rows_affected: None,
             truncated: false,
             total_rows_seen: 1,

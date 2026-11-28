@@ -207,11 +207,29 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                         return true;
                     }
                 }
-                if let Some(q) = session.active_query_tab_mut()
-                    && q.limit_dropdown_open
-                {
-                    q.limit_dropdown_open = false;
-                    return true;
+                if let Some(q) = session.active_query_tab_mut() {
+                    if let Some(res) = q.active_result_if_visible_mut() {
+                        if res.editing_cell.is_some() {
+                            res.editing_cell = None;
+                            return true;
+                        }
+                        if res.fk_peek.is_some() {
+                            res.fk_peek = None;
+                            return true;
+                        }
+                        if res.row_menu.is_some() {
+                            res.row_menu = None;
+                            return true;
+                        }
+                        if res.diff_drawer_open {
+                            res.diff_drawer_open = false;
+                            return true;
+                        }
+                    }
+                    if q.limit_dropdown_open {
+                        q.limit_dropdown_open = false;
+                        return true;
+                    }
                 }
             }
             false

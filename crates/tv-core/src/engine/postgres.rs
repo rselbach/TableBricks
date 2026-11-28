@@ -22,7 +22,7 @@ use crate::connection::{ConnectionProfile, DbEngine, EnvTag, PasswordMode, Safet
 use crate::engine::{
     CellValue, ColumnMeta, ColumnSummary, DatabaseInfo, DbError, DbObject, DbObjectKind, DbSession, DecodedPageBatch,
     ExecutedSql, FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, PageRequest, PostgresRawValue, QueryBatchResult,
-    QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, StableOrderKey, TablePage, TableStats,
+    QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, StableOrderKey, TablePage, TableStats,
     TableStructure, TableTransactionSupport, TransactionOutcome, attach_foreign_keys_to_columns, encode_hex,
     last_page_offset,
 };
@@ -31,7 +31,7 @@ use crate::staging::{
     StagedCellValue, StagedColumnValue, StagedCommitBatch, StagedMutation, build_fk_where_clause,
     format_fk_lookup_display, strip_hex_prefix,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 static CRYPTO_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -712,6 +712,16 @@ impl PostgresSession {
         schema: &str,
         table: &str,
     ) -> Result<(Vec<ColumnMeta>, Vec<ForeignKeyRef>, ExecutedSql), DbError> {
+        let (cols_with_attnums, foreign_keys, log) = self.fetch_column_metas_with_attnums(schema, table).await?;
+        let columns = cols_with_attnums.into_iter().map(|(_, col)| col).collect();
+        Ok((columns, foreign_keys, log))
+    }
+
+    async fn fetch_column_metas_with_attnums(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<(Vec<(i16, ColumnMeta)>, Vec<ForeignKeyRef>, ExecutedSql), DbError> {
         let col_sql = "SELECT \
                        a.attname, \
                        pg_catalog.format_type(a.atttypid, a.atttypmod), \
@@ -720,7 +730,8 @@ impl PostgresSession {
                        pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), \
                        BOOL_OR(COALESCE(i.indisprimary, false)), \
                        BOOL_OR(COALESCE(i.indisunique AND NOT i.indisprimary AND i.indnkeyatts = 1 AND a.attnum = i.indkey[0], false)), \
-                       pg_catalog.col_description(c.oid, a.attnum) \
+                       pg_catalog.col_description(c.oid, a.attnum), \
+                       a.attnum \
                        FROM pg_catalog.pg_attribute a \
                        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -787,17 +798,21 @@ impl PostgresSession {
             .map(|row| {
                 let name: String = row.get(0);
                 let foreign_key = fks.remove(&name);
-                ColumnMeta {
-                    name,
-                    data_type: row.get(1),
-                    udt_name: row.get(2),
-                    nullable: row.get(3),
-                    default_expr: row.get(4),
-                    is_primary_key: row.get(5),
-                    is_unique: row.get(6),
-                    comment: row.get(7),
-                    foreign_key,
-                }
+                let attnum: i16 = row.get(8);
+                (
+                    attnum,
+                    ColumnMeta {
+                        name,
+                        data_type: row.get(1),
+                        udt_name: row.get(2),
+                        nullable: row.get(3),
+                        default_expr: row.get(4),
+                        is_primary_key: row.get(5),
+                        is_unique: row.get(6),
+                        comment: row.get(7),
+                        foreign_key,
+                    },
+                )
             })
             .collect();
 
@@ -811,6 +826,86 @@ impl PostgresSession {
             error: None,
         };
         Ok((columns, foreign_keys, log))
+    }
+
+    async fn resolve_pg_query_edit_target(
+        &self,
+        stmt_sql: &str,
+        prepared_cols: &[PgPreparedCol],
+        display_columns: &mut [ColumnMeta],
+    ) -> Option<QueryEditTarget> {
+        crate::query_edit::analyze_editable_select_sql(DbEngine::Postgres, stmt_sql)?;
+        if prepared_cols.len() != display_columns.len() || display_columns.is_empty() {
+            return None;
+        }
+
+        let mut single_oid: Option<u32> = None;
+        for col in prepared_cols {
+            if let (Some(oid), Some(attnum)) = (col.table_oid, col.column_id)
+                && oid != 0
+                && attnum > 0
+            {
+                match single_oid {
+                    None => single_oid = Some(oid),
+                    Some(existing) if existing == oid => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        let oid = single_oid?;
+
+        let rel_row = self
+            .client
+            .query_opt(
+                "SELECT n.nspname::text, c.relname::text, c.relkind::text \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.oid = $1",
+                &[&oid],
+            )
+            .await
+            .ok()??;
+        let schema: String = rel_row.get(0);
+        let table: String = rel_row.get(1);
+        let relkind: String = rel_row.get(2);
+        let object_kind = match relkind.as_str() {
+            "r" | "p" => DbObjectKind::Table,
+            "v" => DbObjectKind::View,
+            "m" => DbObjectKind::MaterializedView,
+            "f" => DbObjectKind::ForeignTable,
+            _ => return None,
+        };
+
+        let (cols_with_attnums, foreign_keys, _) = self
+            .fetch_column_metas_with_attnums(&schema, &table)
+            .await
+            .ok()?;
+        let attnum_map: HashMap<i16, ColumnMeta> = cols_with_attnums.iter().cloned().collect();
+        let table_columns: Vec<ColumnMeta> = cols_with_attnums.into_iter().map(|(_, c)| c).collect();
+
+        let raw_sources: Vec<Option<ColumnMeta>> = prepared_cols
+            .iter()
+            .map(|col| {
+                if col.table_oid == Some(oid)
+                    && let Some(attnum) = col.column_id
+                {
+                    attnum_map.get(&attnum).cloned()
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        Some(crate::query_edit::finalize_query_edit_target(
+            schema,
+            table,
+            object_kind,
+            TableTransactionSupport::Supported,
+            table_columns,
+            foreign_keys,
+            raw_sources,
+            display_columns,
+        ))
     }
 
     async fn fetch_stable_order_keys(&self, schema: &str, table: &str) -> Result<Vec<StableOrderKey>, DbError> {
@@ -2116,6 +2211,8 @@ impl PostgresSession {
                             sql: stmt.to_owned(),
                             columns: Vec::new(),
                             rows: Vec::new(),
+                            raw_rows: Vec::new(),
+                            edit_target: None,
                             rows_affected: None,
                             truncated: false,
                             total_rows_seen: 0,
@@ -2126,12 +2223,16 @@ impl PostgresSession {
                     }
                 }
                 let start = Instant::now();
-                let prepared_cols: Option<Vec<(String, String)>> =
+                let prepared_cols: Option<Vec<PgPreparedCol>> =
                     match self.client.prepare(stmt).await {
                         Ok(s) => Some(
                             s.columns()
                                 .iter()
-                                .map(|c| (c.name().to_owned(), c.type_().name().to_owned()))
+                                .map(|c| PgPreparedCol {
+                                    udt_name: c.type_().name().to_owned(),
+                                    table_oid: c.table_oid(),
+                                    column_id: c.column_id(),
+                                })
                                 .collect(),
                         ),
                         Err(prep_err)
@@ -2159,6 +2260,8 @@ impl PostgresSession {
                                 sql: stmt.to_owned(),
                                 columns: Vec::new(),
                                 rows: Vec::new(),
+                                raw_rows: Vec::new(),
+                                edit_target: None,
                                 rows_affected: None,
                                 truncated: false,
                                 total_rows_seen: 0,
@@ -2195,6 +2298,8 @@ impl PostgresSession {
                             sql: stmt.to_owned(),
                             columns: Vec::new(),
                             rows: Vec::new(),
+                            raw_rows: Vec::new(),
+                            edit_target: None,
                             rows_affected: None,
                             truncated: false,
                             total_rows_seen: 0,
@@ -2211,6 +2316,7 @@ impl PostgresSession {
                     Ok(stream) => {
                         let mut columns: Vec<ColumnMeta> = Vec::new();
                         let mut rows: Vec<Vec<CellValue>> = Vec::new();
+                        let mut raw_rows: Vec<Vec<RawCellValue>> = Vec::new();
                         let mut rows_affected: Option<u64> = None;
                         let mut truncated = false;
                         let mut total_rows_seen = 0usize;
@@ -2227,10 +2333,10 @@ impl PostgresSession {
                                             let udt_name = prepared_cols
                                                 .as_ref()
                                                 .and_then(|pc| pc.get(idx))
-                                                .filter(|(_, _)| {
+                                                .filter(|_| {
                                                     prepared_cols.as_ref().is_some_and(|p| p.len() == desc.len())
                                                 })
-                                                .map_or_else(|| "text".to_owned(), |(_, ty)| ty.clone());
+                                                .map_or_else(|| "text".to_owned(), |pc| pc.udt_name.clone());
                                             ColumnMeta {
                                                 name: col.name().to_owned(),
                                                 data_type: human_pg_type(&udt_name).to_owned(),
@@ -2249,11 +2355,23 @@ impl PostgresSession {
                                     total_rows_seen += 1;
                                     if row_limit.is_none_or(|lim| rows.len() < lim) {
                                         let mut decoded = Vec::with_capacity(columns.len());
+                                        let mut raw_decoded = Vec::with_capacity(columns.len());
                                         for (idx, col) in columns.iter().enumerate() {
                                             let val = row.get(idx).map(str::to_owned);
-                                            decoded.push(CellValue::parse_from_pg_text(&col.udt_name, val));
+                                            let cell = CellValue::parse_from_pg_text(&col.udt_name, val.clone());
+                                            let raw_cell = match val {
+                                                None => PostgresRawValue::Null,
+                                                Some(s) if col.udt_name == "bytea" => match &cell {
+                                                    CellValue::Bytes(bytes) => PostgresRawValue::Bytes(bytes.clone()),
+                                                    _ => PostgresRawValue::Text(s),
+                                                },
+                                                Some(s) => PostgresRawValue::Text(s),
+                                            };
+                                            decoded.push(cell);
+                                            raw_decoded.push(RawCellValue::Postgres(raw_cell));
                                         }
                                         rows.push(decoded);
+                                        raw_rows.push(raw_decoded);
                                     } else {
                                         truncated = true;
                                     }
@@ -2271,7 +2389,7 @@ impl PostgresSession {
 
                         match stream_err {
                             Some(pg_err) => Err(pg_err),
-                            None => Ok((columns, rows, rows_affected, truncated, total_rows_seen)),
+                            None => Ok((columns, rows, raw_rows, rows_affected, truncated, total_rows_seen)),
                         }
                     }
                     Err(pg_err) => Err(pg_err),
@@ -2281,7 +2399,7 @@ impl PostgresSession {
                 }
 
                 match stream_result {
-                    Ok((columns, rows, rows_affected, truncated, total_rows_seen)) => {
+                    Ok((mut columns, rows, raw_rows, rows_affected, truncated, total_rows_seen)) => {
                         let after_scs = self.sync_standard_conforming_strings().await;
                         self.record_pg_stmt_success(stmt, live_scs, after_scs);
                         if let Some(ref mut tracker) = expected_tracker {
@@ -2291,6 +2409,14 @@ impl PostgresSession {
                         live_scs = after_scs;
                         dispatched_any = true;
                         let elapsed_ms = start.elapsed().as_millis() as u64;
+                        let edit_target = if !columns.is_empty()
+                            && !is_cancelled()
+                            && let Some(ref pc) = prepared_cols
+                        {
+                            self.resolve_pg_query_edit_target(stmt, pc, &mut columns).await
+                        } else {
+                            None
+                        };
 
                         logs.push(ExecutedSql {
                             sql: stmt.to_owned(),
@@ -2301,6 +2427,8 @@ impl PostgresSession {
                             sql: stmt.to_owned(),
                             columns,
                             rows,
+                            raw_rows,
+                            edit_target,
                             rows_affected,
                             truncated,
                             total_rows_seen,
@@ -2330,6 +2458,8 @@ impl PostgresSession {
                             sql: stmt.to_owned(),
                             columns: Vec::new(),
                             rows: Vec::new(),
+                            raw_rows: Vec::new(),
+                            edit_target: None,
                             rows_affected: None,
                             truncated: false,
                             total_rows_seen: 0,
@@ -2371,6 +2501,12 @@ impl PostgresSession {
 
         outcome
     }
+}
+
+struct PgPreparedCol {
+    udt_name: String,
+    table_oid: Option<u32>,
+    column_id: Option<i16>,
 }
 
 fn human_pg_type(udt_name: &str) -> &str {

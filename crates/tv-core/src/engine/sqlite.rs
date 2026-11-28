@@ -12,8 +12,8 @@ use crate::connection::{ConnectionProfile, DbEngine, SafetyPolicy};
 use crate::engine::{
     CellValue, ColumnMeta, ColumnSummary, DatabaseInfo, DbError, DbObject, DbObjectKind, DbSession, DecodedPageBatch,
     ExecutedSql, FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, PageRequest, QueryBatchResult,
-    QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, SqliteRawValue, StableOrderKey, TableMetaWithOrder,
-    TablePage, TableStats, TableStructure, TableTransactionSupport, TransactionOutcome,
+    QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, SqliteRawValue, StableOrderKey,
+    TableMetaWithOrder, TablePage, TableStats, TableStructure, TableTransactionSupport, TransactionOutcome,
     attach_foreign_keys_to_columns, decode_hex, last_page_offset,
 };
 use crate::explain::{ExplainPlan, build_explain_sql_for_engine};
@@ -319,6 +319,8 @@ impl SqliteSession {
                             sql: stmt_sql.to_owned(),
                             columns: stmt_outcome.columns,
                             rows: stmt_outcome.rows,
+                            raw_rows: stmt_outcome.raw_rows,
+                            edit_target: stmt_outcome.edit_target,
                             rows_affected: stmt_outcome.rows_affected,
                             truncated: stmt_outcome.truncated,
                             total_rows_seen: stmt_outcome.total_rows_seen,
@@ -341,6 +343,8 @@ impl SqliteSession {
                             sql: stmt_sql.to_owned(),
                             columns: Vec::new(),
                             rows: Vec::new(),
+                            raw_rows: Vec::new(),
+                            edit_target: None,
                             rows_affected: None,
                             truncated: false,
                             total_rows_seen: 0,
@@ -1158,9 +1162,122 @@ impl DbSession for SqliteSession {
 struct SingleStmtOutcome {
     columns: Vec<ColumnMeta>,
     rows: Vec<Vec<CellValue>>,
+    raw_rows: Vec<Vec<RawCellValue>>,
+    edit_target: Option<QueryEditTarget>,
     rows_affected: Option<u64>,
     truncated: bool,
     total_rows_seen: usize,
+}
+
+fn lookup_sqlite_object_in_schema(
+    conn: &Connection,
+    schema: &str,
+    table: &str,
+) -> Option<(String, String, DbObjectKind)> {
+    let master = if schema.eq_ignore_ascii_case("temp") {
+        "sqlite_temp_master".to_owned()
+    } else {
+        format!("{}.sqlite_master", quote_ident(schema))
+    };
+    let sql = format!(
+        "SELECT name, type FROM {master} WHERE LOWER(name) = LOWER(?1) AND type IN ('table', 'view') LIMIT 1"
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let (canonical_name, obj_type): (String, String) = stmt
+        .query_row([table], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok()?;
+    let kind = match obj_type.as_str() {
+        "table" => DbObjectKind::Table,
+        "view" => DbObjectKind::View,
+        _ => return None,
+    };
+    Some((schema.to_owned(), canonical_name, kind))
+}
+
+fn resolve_sqlite_query_edit_target(
+    conn: &Connection,
+    sql: &str,
+    display_columns: &mut [ColumnMeta],
+) -> Option<QueryEditTarget> {
+    let info = crate::query_edit::analyze_editable_select_sql(DbEngine::Sqlite, sql)?;
+    if display_columns.is_empty() {
+        return None;
+    }
+
+    let mut attached_schemas: Vec<String> = Vec::new();
+    if let Ok(mut db_stmt) = conn.prepare("PRAGMA database_list")
+        && let Ok(mut db_rows) = db_stmt.query([])
+    {
+        while let Ok(Some(row)) = db_rows.next() {
+            if let Ok(name) = row.get::<_, String>(1) {
+                attached_schemas.push(name);
+            }
+        }
+    }
+
+    let (resolved_schema, canonical_table, object_kind) = if let Some(ref requested_schema) = info.schema {
+        let matched_schema = attached_schemas
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(requested_schema))
+            .map(String::as_str)
+            .unwrap_or(requested_schema.as_str());
+        lookup_sqlite_object_in_schema(conn, matched_schema, &info.table)?
+    } else {
+        // SQLite resolves unqualified names in order: temp -> main -> attached databases.
+        let mut search_order: Vec<String> = Vec::new();
+        if attached_schemas.iter().any(|s| s.eq_ignore_ascii_case("temp")) {
+            search_order.push("temp".to_owned());
+        }
+        if attached_schemas.iter().any(|s| s.eq_ignore_ascii_case("main")) || search_order.is_empty() {
+            search_order.push("main".to_owned());
+        }
+        for s in &attached_schemas {
+            if !s.eq_ignore_ascii_case("temp") && !s.eq_ignore_ascii_case("main") {
+                search_order.push(s.clone());
+            }
+        }
+        search_order
+            .into_iter()
+            .find_map(|sch| lookup_sqlite_object_in_schema(conn, &sch, &info.table))?
+    };
+
+    let meta = fetch_column_metas_and_order_sync(conn, &resolved_schema, &canonical_table).ok()?;
+    let mut expanded_sources: Vec<Option<ColumnMeta>> = Vec::with_capacity(display_columns.len());
+    for proj in &info.projections {
+        match proj {
+            crate::query_edit::ProjectedSelectItem::Wildcard => {
+                for col in &meta.columns {
+                    expanded_sources.push(Some(col.clone()));
+                }
+            }
+            crate::query_edit::ProjectedSelectItem::Column(col_name) => {
+                let found = meta
+                    .columns
+                    .iter()
+                    .find(|c| c.name == *col_name)
+                    .or_else(|| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)))
+                    .cloned();
+                expanded_sources.push(found);
+            }
+            crate::query_edit::ProjectedSelectItem::Computed => {
+                expanded_sources.push(None);
+            }
+        }
+    }
+    if expanded_sources.len() != display_columns.len() {
+        return None;
+    }
+
+    Some(crate::query_edit::finalize_query_edit_target(
+        resolved_schema,
+        canonical_table,
+        object_kind,
+        TableTransactionSupport::Supported,
+        meta.columns,
+        meta.foreign_keys,
+        expanded_sources,
+        display_columns,
+    ))
 }
 
 fn execute_single_sqlite_stmt<F>(
@@ -1185,6 +1302,8 @@ where
         return Ok(SingleStmtOutcome {
             columns: Vec::new(),
             rows: Vec::new(),
+            raw_rows: Vec::new(),
+            edit_target: None,
             rows_affected: Some(affected as u64),
             truncated: false,
             total_rows_seen: 0,
@@ -1207,6 +1326,7 @@ where
         .collect();
 
     let mut rows = Vec::new();
+    let mut raw_rows = Vec::new();
     let mut truncated = false;
     let mut total_rows_seen = 0usize;
     let mut query_rows = prepared.query([]).map_err(map_sqlite_err)?;
@@ -1218,8 +1338,10 @@ where
         total_rows_seen += 1;
         if row_limit.is_none_or(|lim| rows.len() < lim) {
             let mut decoded = Vec::with_capacity(col_count);
+            let mut raw_decoded = Vec::with_capacity(col_count);
             for (idx, col) in columns.iter_mut().enumerate() {
                 let val_ref = row.get_ref(idx).map_err(map_sqlite_err)?;
+                raw_decoded.push(RawCellValue::Sqlite(sqlite_value_ref_to_raw(val_ref)));
                 let cell = decode_sqlite_cell(val_ref, &col.data_type);
                 if col.data_type.is_empty()
                     && let Some(inferred) = infer_type_from_cell(&cell)
@@ -1230,10 +1352,15 @@ where
                 decoded.push(cell);
             }
             rows.push(decoded);
+            raw_rows.push(raw_decoded);
         } else {
             truncated = true;
         }
     }
+    drop(query_rows);
+    drop(prepared);
+
+    let edit_target = resolve_sqlite_query_edit_target(conn, sql, &mut columns);
 
     for col in &mut columns {
         if col.data_type.is_empty() {
@@ -1245,6 +1372,8 @@ where
     Ok(SingleStmtOutcome {
         columns,
         rows,
+        raw_rows,
+        edit_target,
         rows_affected: None,
         truncated,
         total_rows_seen,

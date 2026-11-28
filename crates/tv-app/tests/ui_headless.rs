@@ -2049,6 +2049,8 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
             sql: "SELECT * FROM public.greendale_roster WHERE student_id = 1422876;".to_owned(),
             columns: wide_greendale_columns(),
             rows: single_row,
+            raw_rows: Vec::new(),
+            edit_target: None,
             rows_affected: None,
             total_rows_seen: 1,
             truncated: false,
@@ -2098,6 +2100,8 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
             sql: "SELECT * FROM public.greendale_roster WHERE false;".to_owned(),
             columns: wide_greendale_columns(),
             rows: Vec::new(),
+            raw_rows: Vec::new(),
+            edit_target: None,
             rows_affected: None,
             total_rows_seen: 0,
             truncated: false,
@@ -3657,6 +3661,8 @@ impl DbSession for MockSession {
                         sql: sql.clone(),
                         columns: Vec::new(),
                         rows: Vec::new(),
+                        raw_rows: Vec::new(),
+                        edit_target: None,
                         rows_affected: None,
                         truncated: false,
                         total_rows_seen: 0,
@@ -3694,6 +3700,8 @@ impl DbSession for MockSession {
                     sql: sql.clone(),
                     columns,
                     rows,
+                    raw_rows: Vec::new(),
+                    edit_target: None,
                     rows_affected,
                     truncated: false,
                     total_rows_seen: 1,
@@ -11191,4 +11199,210 @@ fn overlapping_fks_on_same_target_disambiguate_source_columns() {
     rt.frame(0.1);
     assert!(has_text(&rt, "rooms (school, home_room → school, room)"));
     assert!(has_text(&rt, "rooms (school, work_room → school, room)"));
+}
+
+#[test]
+fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh() {
+    let mut profile = ConnectionProfile::new_sqlite("Greendale SQLite", ":memory:");
+    profile.safety = SafetyPolicy::Unrestricted;
+    let conn_id = profile.id;
+
+    let mut state = AppState::init_in_memory(StoreData {
+        version: tv_core::storage::STORE_SCHEMA_VERSION,
+        folders: Vec::new(),
+        connections: vec![profile],
+    });
+    state.appearance = ColorScheme::Dark;
+
+    let sqlite_connector: SessionConnector = Arc::new(|profile, password, db_override| {
+        let profile = profile.clone();
+        let password = password.clone();
+        let db_override = db_override.clone();
+        Box::pin(async move { connect_session(&profile, password.as_deref(), db_override.as_deref()).await })
+    });
+    state.worker = Some(WorkerBridge::spawn_with_connector(sqlite_connector).expect("spawn sqlite worker"));
+
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.on_key = Some(tv_app::platform::handle_global_key);
+    rt.poll = Some(AppState::poll);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| s.start_or_focus_connection(conn_id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(|s| s.status.as_connected())
+            .is_some()
+    });
+
+    // Seed table and open a single-table SELECT with an alias and a computed column.
+    rt.update(|s, tx| {
+        s.open_new_query_tab(tx);
+        if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            q.editor = rune::TextEdit::new(
+                "CREATE TABLE students (student_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, nickname TEXT);\n\
+                 INSERT INTO students (student_id, full_name, nickname) VALUES (1, 'Troy Barnes', 'T-Bone'), (2, 'Abed Nadir', 'Batman');\n\
+                 SELECT student_id, full_name AS display_name, nickname, UPPER(full_name) AS loud FROM students ORDER BY student_id;",
+            );
+        }
+        s.run_active_query(true);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.running && q.results.len() == 3)
+    });
+    rt.update(|s, _| s.select_active_query_result_tab(2));
+    settle_frames(&mut rt);
+
+    // Header shows + Row and Delete controls for editable base-table results.
+    assert!(rt.find("query-insert-row-btn").is_some());
+    assert!(rt.find("query-delete-row-btn").is_some());
+
+    // Ensure Inspector is open and select row 0: editable columns have edit pencils, computed column does not.
+    if !rt
+        .state
+        .active_session()
+        .expect("session")
+        .inspector_pane
+        .is_open()
+    {
+        rt.key(KeyEvent {
+            key: Key::Command('3'),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+    }
+    rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
+    settle_frames(&mut rt);
+    assert!(rt.find("inspector/edit/1").is_some(), "real column should be editable in inspector");
+    assert!(
+        rt.find("inspector/edit/3").is_none(),
+        "computed column should not offer edit button in inspector"
+    );
+
+    // Attempting to edit computed column shows error notice and does not open inline editor.
+    rt.update(|s, tx| {
+        assert!(!s.begin_cell_edit(RowKey::Existing(0), 3, tx));
+    });
+    assert!(
+        rt.state
+            .status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("computed"))
+    );
+
+    // Edit aliased column `display_name` (backed by `full_name`) via inline editor and press Enter.
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 1, tx));
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("inline-cell-editor").is_some());
+    rt.update(|s, _| {
+        let edit = s.inline_cell_edit_mut();
+        edit.text = "Troy \"Butt Soup\" Barnes".to_owned();
+        edit.anchor = edit.text.len();
+        edit.focus = edit.text.len();
+        s.commit_inline_cell_edit();
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("table-staged-banner").is_some());
+    assert!(has_text(&rt, "1 staged row change(s)"));
+
+    // Dirty guard blocks re-running the query while staged edits exist and opens the diff drawer.
+    rt.update(|s, _| {
+        s.run_active_query(false);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("staged-diff-drawer").is_some());
+    assert!(
+        rt.state
+            .status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("re-running query"))
+    );
+
+    // Stage a NULL edit on row 0 col 2, insert a new draft row, and mark row 1 for delete.
+    rt.update(|s, tx| {
+        s.stage_cell_null(RowKey::Existing(0), 2);
+        assert!(s.insert_staged_row(tx));
+        let edit = s.inline_cell_edit_mut();
+        edit.text = "Annie Edison".to_owned();
+        edit.anchor = edit.text.len();
+        edit.focus = edit.text.len();
+        s.commit_inline_cell_edit();
+        let draft_id = s
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(tv_app::state::QueryTabState::active_result_state)
+            .expect("active result")
+            .staged
+            .inserts[0]
+            .id;
+        assert!(s.begin_cell_edit(RowKey::Draft(draft_id), 0, tx));
+        let edit = s.inline_cell_edit_mut();
+        edit.text = "3".to_owned();
+        edit.anchor = edit.text.len();
+        edit.focus = edit.text.len();
+        s.commit_inline_cell_edit();
+        s.toggle_delete_row(RowKey::Existing(1));
+    });
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, "3 staged row change(s)"));
+
+    // Dirty guard also blocks closing the query tab until committed or discarded.
+    let q_tab_id = rt.state.active_session().expect("session").active_tab.expect("active tab");
+    rt.update(|s, tx| s.close_tab(q_tab_id, tx));
+    assert_eq!(rt.state.active_session().expect("session").tabs.len(), 1);
+
+    // Commit staged changes via the Staged Diff drawer button and wait for commit + automatic result refresh.
+    let (commit_x, commit_y) = rt.find("staged-commit-btn").expect("commit button in diff drawer");
+    rt.pointer_down(commit_x, commit_y);
+    rt.pointer_up(commit_x, commit_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(tv_app::state::QueryTabState::active_result_state)
+            .is_some_and(|r| {
+                !r.committing
+                    && !r.refreshing
+                    && !r.staged.has_changes()
+                    && r.statement.rows.len() == 2
+                    && r.statement.rows[0][1] == CellValue::Text("Troy \"Butt Soup\" Barnes".to_owned())
+                    && r.statement.rows[0][2] == CellValue::Null
+                    && r.statement.rows[1][1] == CellValue::Text("Annie Edison".to_owned())
+            })
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("staged-diff-drawer").is_none());
+    assert!(rt.find("table-staged-banner").is_none());
+
+    // Non-editable query (aggregate) shows no + Row / Delete buttons and gives clear feedback on edit attempt.
+    rt.update(|s, _| {
+        if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            q.editor = rune::TextEdit::new("SELECT COUNT(*) AS total FROM students");
+        }
+        s.run_active_query(false);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.running && q.results.len() == 1 && q.results[0].statement.columns[0].name == "total")
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("query-insert-row-btn").is_none());
+    rt.update(|s, tx| {
+        assert!(!s.begin_cell_edit(RowKey::Existing(0), 0, tx));
+    });
+    assert!(
+        rt.state
+            .status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("single base table"))
+    );
 }

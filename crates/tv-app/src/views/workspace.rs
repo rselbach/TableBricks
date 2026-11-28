@@ -773,6 +773,11 @@ fn build_main_pane(
         && table_tab.diff_drawer_open
     {
         main = main.child(staged_diff::build_drawer(s, session, table_tab, k));
+    } else if let Some(query_tab) = session.active_query_tab()
+        && let Some(res) = query_tab.active_result_if_visible()
+        && res.diff_drawer_open
+    {
+        main = main.child(staged_diff::build_drawer_for_query_result(s, session, query_tab, res, k));
     } else if session.console_open {
         main = main.child(build_console_drawer(session, main_h, k));
     }

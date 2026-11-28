@@ -1,20 +1,28 @@
 use std::borrow::Cow;
 
-use rune::{Align, Cursor, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
+use rune::{Align, Cursor, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, Dialog, Field, Kit, Placement, RollingText, Select,
-    SelectAppearance, Spinner, Table, TableColumn, TextInput,
+    Button, ButtonVariant, Cell, Checkbox, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit, MenuItem,
+    Placement, RollingText, Select, SelectAppearance, Spinner, Table, TableColumn, TextInput, context_menu,
 };
-use tv_core::DbEngine;
+use tv_core::{
+    CellValue, DbEngine, DbObjectKind, ExportFormat, FkLookupComponent, ForeignKeyRef, SafetyPolicy, StagedCellValue,
+    TableTransactionSupport, export_rows_for_engine, format_fk_lookup_display,
+};
 
 use crate::icons;
+use crate::platform;
 use crate::state::{
-    AppState, OverlayState, QUERY_LIMIT_OPTIONS, QueryResultTabState, QueryTabState, SaveQueryModalState, SessionState,
+    AppState, OverlayState, QUERY_LIMIT_OPTIONS, QueryResultTabState, QueryTabState, RowKey, SaveQueryModalState,
+    SessionState,
 };
 use crate::views::explain_view;
 use crate::views::pill_badge;
-use crate::views::table_grid::{initial_col_width, is_numeric_udt, render_cell_value};
+use crate::views::table_grid::{
+    self, INLINE_EDITOR_WINDOW_MARGIN, InlineEditorBounds, cell_pill_el, initial_col_width, is_numeric_udt,
+    mount_fk_peek_popover, mount_inline_cell_editor,
+};
 use crate::views::table_scroll::wrap_table_hscroll;
 
 /// Builds the full SQL query workbench tab: action bar, syntax-highlighted editor,
@@ -43,7 +51,7 @@ pub fn build_query_tab(
 
     let editor_pane = build_editor_pane(tab, editor_h, k);
     let splitter = build_split_handle(total_h, k);
-    let results_pane = build_results_pane(s, session, tab, k, cx);
+    let results_pane = build_results_pane(s, session, tab, k, cx, layer);
 
     let split_body = col()
         .key(split_key)
@@ -382,9 +390,10 @@ fn build_results_pane(
     tab: &QueryTabState,
     k: &Kit,
     cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
 ) -> El {
     let c = &k.c;
-    let header = build_results_header(tab, k);
+    let header = build_results_header(session, tab, k);
 
     let body = if tab.show_explain {
         explain_view::build_explain_pane(tab, session.profile.engine.supports_explain_analyze(), k)
@@ -412,7 +421,7 @@ fn build_results_pane(
                 k,
             )
         } else if res.statement.is_tabular() {
-            build_result_grid(s, tab, res, k, cx)
+            build_result_grid(s, session, tab, res, k, cx, layer)
         } else {
             build_dml_card(res, k)
         }
@@ -447,17 +456,44 @@ fn build_results_pane(
             )
     };
 
-    col()
+    let mut pane = col()
         .key(format!("query-results-pane-{}", tab.tab_id.get()))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .fill(c.bg_base)
         .child(header)
-        .child(body)
+        .child(body);
+
+    if !tab.show_explain
+        && let Some(res) = tab.active_result_state()
+        && res.statement.is_tabular()
+        && res.statement.error.is_none()
+    {
+        let tx_support = res.transaction_support(session.profile.engine);
+        if res
+            .edit_target()
+            .is_some_and(|t| t.object_kind == DbObjectKind::Table)
+            && session.profile.safety != SafetyPolicy::ReadOnly
+            && !matches!(tx_support, TableTransactionSupport::Supported)
+        {
+            pane = pane.child(table_grid::build_nontransactional_banner_for_support(&tx_support, k));
+        }
+        if res.staged.has_changes() {
+            pane = pane.child(table_grid::build_staged_banner_for_changes(
+                session.profile.safety == SafetyPolicy::ReadOnly,
+                &res.staged,
+                res.diff_drawer_open,
+                res.committing,
+                k,
+            ));
+        }
+    }
+
+    pane
 }
 
-fn build_results_header(tab: &QueryTabState, k: &Kit) -> El {
+fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) -> El {
     let c = &k.c;
     let mut tabs_row = row().gap(4.0).center_y().shrink();
 
@@ -469,7 +505,7 @@ fn build_results_header(tab: &QueryTabState, k: &Kit) -> El {
         for (idx, res) in tab.results.iter().enumerate() {
             let selected = !tab.show_explain && idx == tab.active_result;
             let num = idx + 1;
-            let label = if res.statement.error.is_some() {
+            let base_label = if res.statement.error.is_some() {
                 format!("Error {num}")
             } else if res.statement.is_tabular() {
                 let suffix = if res.statement.truncated { "+" } else { "" };
@@ -482,6 +518,11 @@ fn build_results_header(tab: &QueryTabState, k: &Kit) -> El {
                 }
             } else {
                 format!("Stmt {num} (OK)")
+            };
+            let label = if res.staged.has_changes() {
+                format!("{base_label} • {}", res.staged.change_count())
+            } else {
+                base_label
             };
             let fg = if res.statement.error.is_some() {
                 c.danger.fg
@@ -569,6 +610,49 @@ fn build_results_header(tab: &QueryTabState, k: &Kit) -> El {
     if !tab.show_explain
         && let Some(res) = tab.active_result_state()
     {
+        if res.refreshing {
+            summary_row = summary_row.child(Spinner::new().size(12.0).color(c.icon_muted).build(k));
+        }
+        if res.statement.is_tabular() && res.statement.error.is_none() && res.edit_target().is_some() {
+            let engine = session.profile.engine;
+            let safety = session.profile.safety;
+            let can_insert = !res.committing
+                && res
+                    .can_edit_target(engine, safety)
+                    .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
+            let can_delete = !res.committing
+                && res.can_edit_target(engine, safety).is_ok()
+                && res.active_row_key().is_some_and(|rk| match rk {
+                    RowKey::Draft(_) => true,
+                    RowKey::Existing(idx) => {
+                        res.staged.is_row_deleted(idx) || res.can_edit_existing_row(engine, safety, idx).is_ok()
+                    }
+                });
+            summary_row = summary_row
+                .child(
+                    Button::new("Row")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Mini)
+                        .icon(&icons::PLUS)
+                        .disabled(!can_insert)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            s.insert_staged_row(tx);
+                        })
+                        .build(k)
+                        .key("query-insert-row-btn"),
+                )
+                .child(
+                    IconButton::new(&icons::TRASH)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .label("Delete selected row")
+                        .help("Toggle delete on selected row")
+                        .disabled(!can_delete)
+                        .on_press(|s: &mut AppState| s.toggle_delete_selected_row())
+                        .build(k)
+                        .key("query-delete-row-btn"),
+                );
+        }
         if res.statement.truncated {
             summary_row = summary_row.child(pill_badge(
                 "query/truncated-badge",
@@ -628,10 +712,12 @@ fn build_results_header(tab: &QueryTabState, k: &Kit) -> El {
 
 fn build_result_grid(
     s: &AppState,
+    session: &SessionState,
     tab: &QueryTabState,
     res: &QueryResultTabState,
     k: &Kit,
     cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
 ) -> El {
     let c = &k.c;
     if res.statement.columns.is_empty() {
@@ -641,10 +727,40 @@ fn build_result_grid(
     let null_bg = c.layer_02;
     let null_fg = c.text_faint;
     let null_border = c.border_muted;
+    let hover_bg = c.hover;
     let bool_true_fg = c.success.fg;
     let muted_fg = c.text_muted;
+    let text_base = c.text_base;
+    let text_accent = c.text_accent;
+    let warn_bg = c.warning.bg;
+    let warn_fg = c.warning.fg;
+    let warn_border = c.warning.border;
+    let success_bg = c.success.bg;
+    let success_fg = c.success.fg;
+    let danger_bg = c.danger.bg;
+    let danger_fg = c.danger.fg;
+    let ui_font = k.ty.ui_compact;
+    let mono_font = k.ty.mono;
     let small_font = k.ty.small;
     let radius_xs = k.radius.xs;
+    let anchor_rect = res
+        .editing_cell
+        .as_ref()
+        .and_then(|_| rune::memo::window_layout("inline-editor-anchor"));
+    let editor_size = res
+        .editing_cell
+        .as_ref()
+        .and_then(|_| rune::memo::layout_size("inline-editor-wrap"));
+    let win_size = res
+        .editing_cell
+        .as_ref()
+        .and_then(|_| rune::memo::layout_size("tv-app-base"));
+    let grid_rect = res
+        .editing_cell
+        .as_ref()
+        .and_then(|_| rune::memo::layout("query-grid-clip"));
+    let header_h = rune_kit::TableStyle::from_kit(k).header_height;
+    let frozen_w = res.table.column_width("#").unwrap_or(52.0);
 
     let mut table = Table::new(
         |s: &AppState| s.active_query_result_table(),
@@ -653,9 +769,16 @@ fn build_result_grid(
             s.active_session()
                 .and_then(SessionState::active_query_tab)
                 .and_then(QueryTabState::active_result_state)
-                .map_or(0, |r| r.statement.rows.len())
+                .map_or(0, QueryResultTabState::visual_row_count)
         },
-        |_s: &AppState, i| Cow::Owned(format!("r-{i}")),
+        |s: &AppState, i| {
+            let row_id = s
+                .active_session()
+                .and_then(SessionState::active_query_tab)
+                .and_then(QueryTabState::active_result_state)
+                .map_or_else(|| format!("r-{i}"), |r| r.row_id_string(i));
+            Cow::Owned(row_id)
+        },
     )
     .column(
         TableColumn::new("#", "#")
@@ -669,8 +792,13 @@ fn build_result_grid(
     // Key columns by positional ID `c-{idx}` rather than column name because arbitrary SQL
     // outputs commonly contain duplicate aliases such as `?column?` or joined `id` fields.
     for (idx, col_meta) in res.statement.columns.iter().enumerate() {
+        let extra = if col_meta.foreign_key.as_ref().is_some_and(ForeignKeyRef::is_resolvable) {
+            20.0
+        } else {
+            0.0
+        };
         let mut column = TableColumn::new(format!("c-{idx}"), &col_meta.name)
-            .width(initial_col_width(col_meta))
+            .width(initial_col_width(col_meta) + extra)
             .min(68.0)
             .max(640.0)
             .resizable(true);
@@ -682,8 +810,51 @@ fn build_result_grid(
 
     let row_hscroll = res.hscroll.clone();
     let built = table
-        .row(move |_, _, r| row_hscroll.attach_row(r))
-        .cell(move |s: &AppState, row_idx, col_id| {
+        .row(move |s: &AppState, visual_idx, r| {
+            let r = row_hscroll.attach_row(r);
+            let Some(res) = s
+                .active_session()
+                .and_then(SessionState::active_query_tab)
+                .and_then(QueryTabState::active_result_state)
+            else {
+                return r;
+            };
+            let Some(row_key) = res.visual_row_key(visual_idx) else {
+                return r;
+            };
+            let row_id = res.row_id_string(visual_idx);
+            let is_sel = res.table.is_selected(&row_id);
+            let mut r = r.on_secondary_press(move |s: &mut AppState, press, _| {
+                if let Some(res_mut) = s
+                    .active_session_mut()
+                    .and_then(SessionState::active_query_tab_mut)
+                    .and_then(QueryTabState::active_result_if_visible_mut)
+                {
+                    if !res_mut.table.is_selected(&row_id) {
+                        res_mut.table.select(row_id.clone());
+                        res_mut.selected_row_key = Some(row_key);
+                        res_mut.selected_row = match row_key {
+                            RowKey::Existing(idx) => Some(idx),
+                            RowKey::Draft(_) => None,
+                        };
+                    }
+                    res_mut.row_menu = Some((row_key, press));
+                }
+            });
+            if !is_sel {
+                match row_key {
+                    RowKey::Draft(_) => {
+                        r = r.fill(success_bg);
+                    }
+                    RowKey::Existing(idx) if res.staged.is_row_deleted(idx) => {
+                        r = r.fill(danger_bg);
+                    }
+                    _ => {}
+                }
+            }
+            r
+        })
+        .cell(move |s: &AppState, visual_idx, col_id| {
             let Some(res) = s
                 .active_session()
                 .and_then(SessionState::active_query_tab)
@@ -691,25 +862,171 @@ fn build_result_grid(
             else {
                 return Cell::text("");
             };
+            let Some(row_key) = res.visual_row_key(visual_idx) else {
+                return Cell::text("");
+            };
             if col_id == "#" {
-                return Cell::text((row_idx + 1).to_string()).mono().muted();
+                return match row_key {
+                    RowKey::Draft(_) => Cell::text("+").mono().color(success_fg),
+                    RowKey::Existing(idx) if res.staged.is_row_deleted(idx) => {
+                        Cell::text("−").mono().color(danger_fg)
+                    }
+                    RowKey::Existing(idx) if res.staged.is_row_updated(idx) => {
+                        Cell::text(format!("• {}", idx + 1)).mono().color(warn_fg)
+                    }
+                    RowKey::Existing(idx) => Cell::text((idx + 1).to_string()).mono().muted(),
+                };
             }
             let Some(col_idx) = col_id.strip_prefix("c-").and_then(|n| n.parse::<usize>().ok()) else {
                 return Cell::text("");
             };
-            let Some(val) = res.statement.rows.get(row_idx).and_then(|r| r.get(col_idx)) else {
+            let Some(col_meta) = res.statement.columns.get(col_idx) else {
                 return Cell::text("");
             };
-            render_cell_value(
-                val,
-                null_bg,
-                null_fg,
-                null_border,
-                bool_true_fg,
-                muted_fg,
-                small_font,
-                radius_xs,
-            )
+            let row_id_str = res.row_id_string(visual_idx);
+
+            if let Some(ref editing) = res.editing_cell
+                && editing.row_key == row_key
+                && editing.col_idx == col_idx
+            {
+                let anchor = row()
+                    .key("inline-editor-anchor")
+                    .w_full()
+                    .h(24.0)
+                    .px(4.0)
+                    .center_y()
+                    .radius(radius_xs)
+                    .fill(text_accent.alpha(0.10))
+                    .border(1.0, text_accent.alpha(0.55));
+                return Cell::el(anchor);
+            }
+
+            let is_draft_default = matches!(row_key, RowKey::Draft(id) if res
+                .staged
+                .insert_row(id)
+                .and_then(|d| d.values.get(col_idx))
+                .is_some_and(|v| matches!(v, StagedCellValue::DefaultExpr)));
+            let is_draft_computed = matches!(row_key, RowKey::Draft(_))
+                && res
+                    .edit_target()
+                    .is_some_and(|t| t.source_column(col_idx).is_none());
+            let is_cell_edited =
+                matches!(row_key, RowKey::Existing(idx) if res.staged.effective_existing_cell(idx, col_idx).is_some());
+            let val = res.effective_cell(row_key, col_idx);
+
+            let display_el = if is_draft_computed {
+                text("—").font(small_font).color(null_fg)
+            } else if is_draft_default {
+                cell_pill_el("DEFAULT", null_bg, null_fg, null_border, small_font, radius_xs)
+                    .key(format!("cell-default/{row_id_str}/{col_idx}"))
+            } else {
+                match &val {
+                    CellValue::Null => cell_pill_el("NULL", null_bg, null_fg, null_border, small_font, radius_xs),
+                    CellValue::Bool(b) => text(if *b { "true" } else { "false" })
+                        .font(mono_font)
+                        .color(if *b { bool_true_fg } else { muted_fg })
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                    v if v.is_mono() => text(v.display_compact())
+                        .font(mono_font)
+                        .color(text_base)
+                        .align(if is_numeric_udt(&col_meta.udt_name) {
+                            Align::End
+                        } else {
+                            Align::Start
+                        })
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                    v => text(v.display_compact())
+                        .font(ui_font)
+                        .color(text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                }
+            };
+
+            let right_aligned = is_numeric_udt(&col_meta.udt_name);
+            let mut inner = row().w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
+            if right_aligned {
+                inner = inner.child(spacer()).child(display_el);
+            } else {
+                inner = inner.child(el().grow(1.0).min_w(0.0).child(display_el));
+            }
+            if is_cell_edited {
+                inner = inner
+                    .px(4.0)
+                    .radius(radius_xs)
+                    .fill(warn_bg)
+                    .border(0.5, warn_border);
+            }
+
+            let col_fks: Vec<(ForeignKeyRef, Vec<FkLookupComponent>)> = res
+                .edit_target()
+                .and_then(|t| {
+                    let src = t.source_column(col_idx)?;
+                    Some(
+                        t.foreign_keys_for_source_column(&src.name)
+                            .into_iter()
+                            .filter_map(|fk| res.resolve_fk_for_row(fk, row_key).map(|comps| (fk.clone(), comps)))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap_or_default();
+            let anchor_key = format!("fk-peek-{row_id_str}-{col_idx}");
+            let fk_for_press = col_fks.clone();
+            let anchor_for_cell = anchor_key.clone();
+
+            inner = inner
+                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    if platform::is_primary_mod(tx.mods()) && !fk_for_press.is_empty() {
+                        if fk_for_press.len() == 1 {
+                            let (ref fk, ref comps) = fk_for_press[0];
+                            s.jump_to_foreign_key(fk.clone(), comps.clone(), tx);
+                        } else {
+                            s.open_fk_peek_choices(anchor_for_cell.clone(), fk_for_press.clone());
+                        }
+                    } else {
+                        s.select_table_cell(row_key, col_idx);
+                    }
+                })
+                .on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    s.begin_cell_edit(row_key, col_idx, tx);
+                });
+
+            if !col_fks.is_empty() {
+                let anchor_for_click = anchor_key.clone();
+                let btn_label = if col_fks.len() == 1 {
+                    format!("Inspect {} foreign key", col_fks[0].0.target_table)
+                } else {
+                    format!("Inspect {} foreign keys", col_fks.len())
+                };
+                let fk_btn = row()
+                    .key(anchor_key)
+                    .role("button")
+                    .label(btn_label)
+                    .focusable(false)
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(radius_xs)
+                    .fill(null_bg)
+                    .border(0.5, null_border)
+                    .hover(hover_bg)
+                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        if platform::is_primary_mod(tx.mods()) && col_fks.len() == 1 {
+                            let (ref fk, ref comps) = col_fks[0];
+                            s.jump_to_foreign_key(fk.clone(), comps.clone(), tx);
+                        } else {
+                            s.open_fk_peek_choices(anchor_for_click.clone(), col_fks.clone());
+                        }
+                    })
+                    .child(icon(&icons::ARROW_UP_RIGHT, 11.0).color(text_accent));
+                inner = inner.child(fk_btn);
+            }
+
+            Cell::el(inner)
         })
         .zebra(true)
         .scroll_wide(true)
@@ -722,7 +1039,7 @@ fn build_result_grid(
         .grow(1.0)
         .min_h(0.0);
 
-    let grid = if res.statement.rows.is_empty() {
+    let grid = if res.visual_row_count() == 0 {
         el().w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -741,8 +1058,205 @@ fn build_result_grid(
         built
     };
 
-    let has_rows = !res.statement.rows.is_empty();
-    wrap_table_hscroll(&res.table_key, &res.hscroll, grid, has_rows, cx, k)
+    let has_rows = res.visual_row_count() > 0;
+    let grid_host = wrap_table_hscroll(&res.table_key, &res.hscroll, grid, has_rows, cx, k);
+
+    let visible_anchor = anchor_rect.filter(|&[ax, ay, aw, ah]| {
+        grid_rect.is_none_or(|[gx, gy, gw, gh]| {
+            ax + aw > gx + frozen_w && ax < gx + gw && ay + ah > gy && ay < gy + gh
+        })
+    });
+    let min_y = grid_rect.map_or(INLINE_EDITOR_WINDOW_MARGIN, |[_, gy, _, _]| {
+        (gy + header_h).max(INLINE_EDITOR_WINDOW_MARGIN)
+    });
+
+    let mut grid_host = col()
+        .key("query-grid-clip")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(grid_host);
+    if res.editing_cell.is_some() && visible_anchor.is_none() {
+        grid_host = grid_host.on_any_press(|s: &mut AppState, _btn, _p, _| {
+            s.cancel_inline_cell_edit();
+        });
+    }
+
+    if let Some(ref editing) = res.editing_cell
+        && let Some(col_meta) = res
+            .edit_target()
+            .and_then(|t| t.source_column(editing.col_idx))
+            .or_else(|| res.statement.columns.get(editing.col_idx))
+        && let Some(anchor) = visible_anchor
+    {
+        let bounds = InlineEditorBounds {
+            anchor,
+            min_y,
+            editor_size,
+            win_size,
+        };
+        mount_inline_cell_editor(editing, col_meta, bounds, k, layer);
+    }
+
+    if let Some(ref peek) = res.fk_peek {
+        mount_fk_peek_popover(session.profile.engine, peek, k, layer);
+    }
+
+    if let Some((row_key, press)) = res.row_menu {
+        build_query_row_context_menu(session, res, row_key, press, grid_host, k, layer)
+    } else {
+        grid_host
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_query_row_context_menu(
+    session: &SessionState,
+    res: &QueryResultTabState,
+    row_key: RowKey,
+    press: rune::PointerPress,
+    grid_host: El,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let engine = session.profile.engine;
+    let safety = session.profile.safety;
+    let col_count = res.statement.columns.len();
+    let fallback_col = res
+        .edit_target()
+        .and_then(|t| t.column_sources.iter().position(Option::is_some))
+        .unwrap_or(0);
+    let target_col_idx = res
+        .selected_cell
+        .filter(|(rk, _)| *rk == row_key)
+        .map_or(fallback_col, |(_, ci)| ci)
+        .min(col_count.saturating_sub(1));
+
+    let editable = res.can_edit_cell(engine, safety, row_key, target_col_idx).is_ok();
+    let can_insert = res
+        .can_edit_target(engine, safety)
+        .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
+    let delete_allowed = match row_key {
+        RowKey::Draft(_) => res.can_edit_target(engine, safety).is_ok(),
+        RowKey::Existing(idx) => {
+            (res.staged.is_row_deleted(idx) && res.can_edit_target(engine, safety).is_ok())
+                || res.can_edit_existing_row(engine, safety, idx).is_ok()
+        }
+    };
+
+    let delete_label = match row_key {
+        RowKey::Draft(_) => "Remove Draft Row",
+        RowKey::Existing(idx) if res.staged.is_row_deleted(idx) => "Undo Row Delete",
+        RowKey::Existing(_) => "Delete Row",
+    };
+
+    let mut menu = context_menu("query-row-ctx", grid_host, Some(press)).item(
+        MenuItem::new("Edit Cell")
+            .disabled(!editable)
+            .on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
+                s.begin_cell_edit(row_key, target_col_idx, tx);
+            }),
+    );
+
+    if res
+        .edit_target()
+        .and_then(|t| t.source_column(target_col_idx))
+        .is_some_and(|c| c.nullable)
+    {
+        menu = menu.item(
+            MenuItem::new("Set Cell to NULL")
+                .disabled(!editable)
+                .on_select(move |s: &mut AppState| s.stage_cell_null(row_key, target_col_idx)),
+        );
+    }
+
+    menu = menu
+        .item(
+            MenuItem::new("Insert New Row")
+                .disabled(!can_insert)
+                .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.insert_staged_row(tx);
+                }),
+        )
+        .item(
+            MenuItem::new(delete_label)
+                .disabled(!delete_allowed)
+                .on_select(move |s: &mut AppState| s.toggle_delete_row(row_key)),
+        );
+
+    let eff_row: Vec<CellValue> = (0..col_count).map(|ci| res.effective_cell(row_key, ci)).collect();
+    let mut fk_links = Vec::new();
+    for fk in res.all_foreign_keys() {
+        let Some(comps) = res.resolve_fk_for_row(&fk, row_key) else {
+            continue;
+        };
+        fk_links.push((fk, comps));
+    }
+    if !fk_links.is_empty() {
+        menu = menu.separator();
+        for (fk, comps) in fk_links {
+            let label = if let Some(target_col) = fk.target_column()
+                && let Some(comp) = comps.first()
+            {
+                format!(
+                    "Open FK → {}.{} ({})",
+                    fk.target_table,
+                    target_col,
+                    comp.value.display_compact()
+                )
+            } else {
+                format!("Open FK → {} ({})", fk.target_table, format_fk_lookup_display(&comps))
+            };
+            menu = menu.item(MenuItem::new(label).on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
+                s.jump_to_foreign_key(fk.clone(), comps.clone(), tx);
+            }));
+        }
+    }
+
+    let (export_schema, export_table) = match res.edit_target() {
+        Some(t) => (Some(t.schema.as_str()), t.table.as_str()),
+        None => (None, "query_result"),
+    };
+    let row_slice = vec![eff_row];
+    let json_text = export_rows_for_engine(
+        engine,
+        ExportFormat::Json,
+        export_schema,
+        export_table,
+        &res.statement.columns,
+        &row_slice,
+    );
+    let insert_text = export_rows_for_engine(
+        engine,
+        ExportFormat::SqlInsert,
+        export_schema,
+        export_table,
+        &res.statement.columns,
+        &row_slice,
+    );
+
+    menu.separator()
+        .item(MenuItem::new("Copy Row as JSON").on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
+            tx.copy(json_text.clone());
+            s.set_notice("Copied row as JSON", false);
+        }))
+        .item(MenuItem::new("Copy Row as SQL INSERT").on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
+            tx.copy(insert_text.clone());
+            s.set_notice("Copied row as SQL INSERT", false);
+        }))
+        .on_close(|s: &mut AppState| {
+            if let Some(res_mut) = s
+                .active_session_mut()
+                .and_then(SessionState::active_query_tab_mut)
+                .and_then(QueryTabState::active_result_if_visible_mut)
+            {
+                res_mut.row_menu = None;
+            }
+        })
+        .build(k, layer)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
 }
 
 fn build_dml_card(res: &QueryResultTabState, k: &Kit) -> El {

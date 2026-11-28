@@ -786,6 +786,8 @@ fn explain_parser_computes_exclusive_metrics_and_skew() {
             foreign_key: None,
         }],
         rows: vec![vec![CellValue::Json(raw.to_owned())]],
+        raw_rows: Vec::new(),
+        edit_target: None,
         rows_affected: None,
         truncated: false,
         total_rows_seen: 1,
@@ -1794,6 +1796,8 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         sql: "EXPLAIN FORMAT=JSON SELECT * FROM students".to_owned(),
         columns: vec![text_col("EXPLAIN")],
         rows: vec![vec![CellValue::Text(mysql_json.to_owned())]],
+        raw_rows: Vec::new(),
+        edit_target: None,
         rows_affected: None,
         truncated: false,
         total_rows_seen: 1,
@@ -1807,6 +1811,8 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         sql: "EXPLAIN ANALYZE SELECT * FROM students".to_owned(),
         columns: vec![text_col("EXPLAIN")],
         rows: vec![vec![CellValue::Text(analyze_tree.to_owned())]],
+        raw_rows: Vec::new(),
+        edit_target: None,
         rows_affected: None,
         truncated: false,
         total_rows_seen: 1,
@@ -1831,6 +1837,8 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
             CellValue::Int(0),
             CellValue::Text("SEARCH students USING INDEX idx_gpa (gpa>?)".to_owned()),
         ]],
+        raw_rows: Vec::new(),
+        edit_target: None,
         rows_affected: None,
         truncated: false,
         total_rows_seen: 1,
@@ -1846,6 +1854,8 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         sql: "SELECT full_name FROM students".to_owned(),
         columns: vec![text_col("full_name")],
         rows: vec![vec![CellValue::Text("Troy Barnes".to_owned())]],
+        raw_rows: Vec::new(),
+        edit_target: None,
         rows_affected: None,
         truncated: false,
         total_rows_seen: 1,
@@ -7526,5 +7536,161 @@ fn fk_where_clause_prefers_lossless_raw_value_until_edited() {
     assert_eq!(
         build_fk_where_clause_for_engine(DbEngine::Sqlite, &fk, &comps_edited),
         Some("\"flag\" = 1".to_owned())
+    );
+}
+
+#[test]
+fn analyze_editable_select_sql_accepts_simple_selects_and_rejects_non_editable_shapes() {
+    use tv_core::{ProjectedSelectItem, analyze_editable_select_sql};
+
+    let star = analyze_editable_select_sql(DbEngine::Postgres, "SELECT * FROM public.students WHERE gpa > 3.0 ORDER BY id LIMIT 10;")
+        .expect("simple select star");
+    assert_eq!(star.schema.as_deref(), Some("public"));
+    assert_eq!(star.table, "students");
+    assert_eq!(star.projections, vec![ProjectedSelectItem::Wildcard]);
+
+    let aliased = analyze_editable_select_sql(
+        DbEngine::Sqlite,
+        "SELECT s.student_id, s.full_name AS display_name, UPPER(s.full_name) AS shout FROM students s WHERE s.enrolled = 1",
+    )
+    .expect("aliased select with computed column");
+    assert_eq!(aliased.schema, None);
+    assert_eq!(aliased.table, "students");
+    assert_eq!(aliased.table_alias.as_deref(), Some("s"));
+    assert_eq!(
+        aliased.projections,
+        vec![
+            ProjectedSelectItem::Column("student_id".to_owned()),
+            ProjectedSelectItem::Column("full_name".to_owned()),
+            ProjectedSelectItem::Computed,
+        ]
+    );
+
+    let qualified_star = analyze_editable_select_sql(DbEngine::Mysql, "SELECT u.* FROM `greendale`.`users` AS u")
+        .expect("qualified wildcard on alias");
+    assert_eq!(qualified_star.schema.as_deref(), Some("greendale"));
+    assert_eq!(qualified_star.table, "users");
+    assert_eq!(qualified_star.projections, vec![ProjectedSelectItem::Wildcard]);
+
+    for non_editable in [
+        "SELECT u.id, g.topic FROM students u JOIN study_groups g ON g.id = u.group_id",
+        "SELECT * FROM students, study_groups",
+        "SELECT DISTINCT full_name FROM students",
+        "SELECT group_id, COUNT(*) FROM students GROUP BY group_id",
+        "SELECT COUNT(*) FROM students",
+        "SELECT student_id, SUM(gpa) FROM students",
+        "SELECT student_id, ROW_NUMBER() OVER (ORDER BY student_id) FROM students",
+        "SELECT student_id, unnest(tags) FROM students",
+        "SELECT id FROM students UNION SELECT id FROM alumni",
+        "WITH active AS (SELECT * FROM students) SELECT * FROM active",
+        "SELECT * FROM (SELECT * FROM students) sub",
+        "INSERT INTO students (full_name) VALUES ('Troy Barnes') RETURNING *",
+        "UPDATE students SET full_name = 'Abed Nadir' WHERE id = 1 RETURNING *",
+        "DELETE FROM students WHERE id = 1 RETURNING *",
+        "SELECT 1 + 1",
+    ] {
+        assert!(
+            analyze_editable_select_sql(DbEngine::Postgres, non_editable).is_none(),
+            "expected non-editable for SQL: {non_editable}"
+        );
+    }
+}
+
+#[test]
+fn staged_changes_with_sources_maps_aliases_skips_computed_and_checks_composite_pk() {
+    use tv_core::{StagedCellValue, StagedChanges, StagingError, validate_row_editable_with_sources};
+
+    let id_col = ColumnMeta {
+        name: "student_id".to_owned(),
+        data_type: "integer".to_owned(),
+        udt_name: "int4".to_owned(),
+        nullable: false,
+        default_expr: None,
+        is_primary_key: true,
+        is_unique: false,
+        comment: None,
+        foreign_key: None,
+    };
+    let campus_col = ColumnMeta {
+        name: "campus_id".to_owned(),
+        data_type: "integer".to_owned(),
+        udt_name: "int4".to_owned(),
+        nullable: false,
+        default_expr: None,
+        is_primary_key: true,
+        is_unique: false,
+        comment: None,
+        foreign_key: None,
+    };
+    let name_col = ColumnMeta {
+        name: "full_name".to_owned(),
+        data_type: "text".to_owned(),
+        udt_name: "text".to_owned(),
+        nullable: true,
+        default_expr: None,
+        is_primary_key: false,
+        is_unique: false,
+        comment: None,
+        foreign_key: None,
+    };
+
+    // Single-PK query with aliased column + computed column (None source).
+    let table_cols = vec![id_col.clone(), name_col.clone()];
+    let sources = vec![Some(id_col.clone()), Some(name_col.clone()), None];
+    let orig_row = vec![
+        CellValue::Int(7),
+        CellValue::Text("Troy Barnes".to_owned()),
+        CellValue::Text("TROY BARNES".to_owned()),
+    ];
+    let mut staged = StagedChanges::new();
+    staged.stage_cell_edit(0, &orig_row, 1, StagedCellValue::Literal("Abed Nadir".to_owned()));
+    let draft_id = staged.stage_insert_row_with_sources(&sources);
+    staged.stage_insert_cell_edit(draft_id, 0, StagedCellValue::Literal("8".to_owned()));
+    staged.stage_insert_cell_edit(draft_id, 1, StagedCellValue::Literal("Annie Edison".to_owned()));
+
+    let sqls = staged
+        .build_statements_with_sources(DbEngine::Postgres, "public", "students", &sources, &table_cols)
+        .expect("build mapped statements");
+    assert_eq!(sqls.len(), 2);
+    assert!(sqls[0].contains("SET \"full_name\" = 'Abed Nadir'"), "sql={}", sqls[0]);
+    assert!(sqls[0].contains("\"student_id\" = 7"), "sql={}", sqls[0]);
+    assert!(!sqls[0].contains("TROY BARNES"), "computed col leaked into WHERE: {}", sqls[0]);
+    assert!(
+        sqls[1].contains("INSERT INTO \"public\".\"students\" (\"student_id\", \"full_name\") VALUES (8, 'Annie Edison')"),
+        "insert sql={}",
+        sqls[1]
+    );
+
+    let (before, after) = staged.build_diff_texts_with_sources("public", "students", &sources);
+    assert!(before.contains("full_name = 'Troy Barnes'"));
+    assert!(after.contains("full_name = 'Abed Nadir'"));
+    assert!(!before.contains("TROY BARNES"));
+
+    // Composite PK where query omitted `campus_id` must reject updates/deletes.
+    let composite_table_cols = vec![id_col.clone(), campus_col, name_col.clone()];
+    let partial_sources = vec![Some(id_col), Some(name_col)];
+    let partial_row = vec![CellValue::Int(7), CellValue::Text("Troy Barnes".to_owned())];
+    assert!(
+        validate_row_editable_with_sources(DbEngine::Postgres, &partial_sources, false, true, &partial_row, None)
+            .is_err()
+    );
+    let mut partial_staged = StagedChanges::new();
+    partial_staged.stage_cell_edit(0, &partial_row, 1, StagedCellValue::Literal("Britta Perry".to_owned()));
+    let err = partial_staged
+        .build_commit_batch_with_sources(
+            DbEngine::Postgres,
+            "public",
+            "enrollments",
+            &partial_sources,
+            &composite_table_cols,
+        )
+        .expect_err("incomplete composite PK must fail");
+    assert_eq!(
+        err,
+        StagingError::IncompletePrimaryKey {
+            schema: "public".to_owned(),
+            table: "enrollments".to_owned(),
+            missing_columns: vec!["campus_id".to_owned()],
+        }
     );
 }

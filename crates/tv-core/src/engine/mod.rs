@@ -733,12 +733,57 @@ impl DbError {
     }
 }
 
+/// Target relation metadata attached to a [`QueryStatementResult`] when the query selects rows
+/// directly from a single table or view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryEditTarget {
+    pub schema: String,
+    pub table: String,
+    pub object_kind: DbObjectKind,
+    pub transaction_support: TableTransactionSupport,
+    /// All columns of the target relation in definition order.
+    pub table_columns: Vec<ColumnMeta>,
+    /// Foreign keys declared on the target relation.
+    pub foreign_keys: Vec<ForeignKeyRef>,
+    /// Parallel to [`QueryStatementResult::columns`]: `Some(source_col)` if that result column
+    /// unambiguously maps to a real column of `schema.table`, or `None` for computed expressions,
+    /// literals, or duplicate projections of the same source column.
+    pub column_sources: Vec<Option<ColumnMeta>>,
+    /// `true` iff the target table defines a primary key and every primary key column is present
+    /// in `column_sources`.
+    pub has_all_primary_keys: bool,
+}
+
+impl QueryEditTarget {
+    /// Returns all unique foreign-key constraints declared on the target relation.
+    pub fn all_foreign_keys(&self) -> Vec<&ForeignKeyRef> {
+        collect_foreign_keys(&self.foreign_keys, &self.table_columns)
+    }
+
+    /// Returns all unique foreign-key constraints referencing `source_column`.
+    pub fn foreign_keys_for_source_column(&self, source_column: &str) -> Vec<&ForeignKeyRef> {
+        foreign_keys_for_column(&self.foreign_keys, &self.table_columns, source_column)
+    }
+
+    /// Returns whether the target relation itself defines at least one primary key column.
+    pub fn table_has_primary_key(&self) -> bool {
+        self.table_columns.iter().any(|c| c.is_primary_key)
+    }
+
+    /// Returns the backing source column for result column `col_idx`, if editable.
+    pub fn source_column(&self, col_idx: usize) -> Option<&ColumnMeta> {
+        self.column_sources.get(col_idx).and_then(Option::as_ref)
+    }
+}
+
 /// Result of executing one individual SQL statement in the SQL query editor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryStatementResult {
     pub sql: String,
     pub columns: Vec<ColumnMeta>,
     pub rows: Vec<Vec<CellValue>>,
+    pub raw_rows: Vec<Vec<RawCellValue>>,
+    pub edit_target: Option<QueryEditTarget>,
     pub rows_affected: Option<u64>,
     pub truncated: bool,
     pub total_rows_seen: usize,
@@ -749,6 +794,10 @@ pub struct QueryStatementResult {
 impl QueryStatementResult {
     pub fn is_tabular(&self) -> bool {
         !self.columns.is_empty()
+    }
+
+    pub fn raw_row(&self, idx: usize) -> Option<&[RawCellValue]> {
+        self.raw_rows.get(idx).map(Vec::as_slice)
     }
 
     pub fn summary_label(&self) -> String {

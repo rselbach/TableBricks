@@ -186,6 +186,15 @@ pub struct StagedInsertRow {
 pub enum StagingError {
     #[error("table {schema}.{table} requires a primary key to update or delete existing rows safely")]
     MissingPrimaryKey { schema: String, table: String },
+    #[error(
+        "query result for {schema}.{table} must include all primary key columns to update or delete existing rows safely (missing: {})",
+        missing_columns.join(", ")
+    )]
+    IncompletePrimaryKey {
+        schema: String,
+        table: String,
+        missing_columns: Vec<String>,
+    },
     #[error("cannot safely identify {schema}.{table} ({row_label}): primary key contains NULL")]
     NullPrimaryKey {
         schema: String,
@@ -252,27 +261,54 @@ pub fn validate_row_editable(
     row: &[CellValue],
     raw_row: Option<&[RawCellValue]>,
 ) -> Result<(), String> {
-    let pk_indices: Vec<usize> = columns
+    let sources: Vec<Option<ColumnMeta>> = columns.iter().cloned().map(Some).collect();
+    let has_pk = columns.iter().any(|c| c.is_primary_key);
+    validate_row_editable_with_sources(engine, &sources, has_pk, has_pk, row, raw_row)
+}
+
+/// Checks whether an existing query-result row (with per-column backing table sources) has all
+/// non-NULL primary key columns and bindable raw values before staging edits.
+pub fn validate_row_editable_with_sources(
+    engine: DbEngine,
+    column_sources: &[Option<ColumnMeta>],
+    has_all_primary_keys: bool,
+    table_has_primary_key: bool,
+    row: &[CellValue],
+    raw_row: Option<&[RawCellValue]>,
+) -> Result<(), String> {
+    if !table_has_primary_key {
+        return Err("Table requires a primary key to edit existing rows safely".to_owned());
+    }
+    if !has_all_primary_keys {
+        return Err("Query result must include all primary key columns to edit existing rows safely".to_owned());
+    }
+    let pk_indices: Vec<(usize, &ColumnMeta)> = column_sources
         .iter()
         .enumerate()
-        .filter_map(|(idx, col)| col.is_primary_key.then_some(idx))
+        .filter_map(|(idx, src)| src.as_ref().filter(|c| c.is_primary_key).map(|c| (idx, c)))
         .collect();
     if pk_indices.is_empty() {
         return Err("Table requires a primary key to edit existing rows safely".to_owned());
     }
-    for &idx in &pk_indices {
+    for (idx, col) in pk_indices {
         let raw_is_null = raw_row.is_some_and(|raw| raw.get(idx).is_none_or(RawCellValue::is_null));
         let display_is_null = row.get(idx).is_none_or(CellValue::is_null);
         if raw_is_null || display_is_null {
             return Err(format!(
                 "Row cannot be safely edited or deleted because primary key column '{}' is NULL",
-                columns[idx].name
+                col.name
             ));
         }
     }
     if engine == DbEngine::Sqlite
         && let Some(raw) = raw_row
-        && raw.iter().any(|cell| matches!(cell, RawCellValue::Sqlite(SqliteRawValue::NonUtf8Text(_))))
+        && column_sources.iter().enumerate().any(|(idx, src)| {
+            src.is_some()
+                && matches!(
+                    raw.get(idx),
+                    Some(RawCellValue::Sqlite(SqliteRawValue::NonUtf8Text(_)))
+                )
+        })
     {
         return Err(
             "Row contains non-UTF-8 SQLite TEXT bytes and cannot be safely edited or deleted"
@@ -374,18 +410,21 @@ impl StagedChanges {
 
     /// Appends a new blank draft row initialized from schema defaults/nullability.
     pub fn stage_insert_row(&mut self, columns: &[ColumnMeta]) -> DraftRowId {
+        let sources: Vec<Option<ColumnMeta>> = columns.iter().cloned().map(Some).collect();
+        self.stage_insert_row_with_sources(&sources)
+    }
+
+    /// Appends a new blank draft row for a query result whose columns map optionally to base-table columns.
+    pub fn stage_insert_row_with_sources(&mut self, column_sources: &[Option<ColumnMeta>]) -> DraftRowId {
         self.next_draft_id = self.next_draft_id.saturating_add(1).max(1);
         let id = DraftRowId(self.next_draft_id);
-        let values = columns
+        let values = column_sources
             .iter()
-            .map(|c| {
-                if c.default_expr.is_some() {
-                    StagedCellValue::DefaultExpr
-                } else if c.nullable {
-                    StagedCellValue::Null
-                } else {
-                    StagedCellValue::Literal(String::new())
-                }
+            .map(|src| match src {
+                None => StagedCellValue::DefaultExpr,
+                Some(c) if c.default_expr.is_some() => StagedCellValue::DefaultExpr,
+                Some(c) if c.nullable => StagedCellValue::Null,
+                Some(_) => StagedCellValue::Literal(String::new()),
             })
             .collect();
         self.inserts.push(StagedInsertRow { id, values });
@@ -469,21 +508,59 @@ impl StagedChanges {
         table: &str,
         columns: &[ColumnMeta],
     ) -> Result<StagedCommitBatch, StagingError> {
+        let sources: Vec<Option<ColumnMeta>> = columns.iter().cloned().map(Some).collect();
+        self.build_commit_batch_with_sources(engine, schema, table, &sources, columns)
+    }
+
+    /// Validates staged changes against mapped result columns (`None` for computed/uneditable columns)
+    /// and builds a bound-safe commit batch using real base-table column names.
+    pub fn build_commit_batch_with_sources(
+        &self,
+        engine: DbEngine,
+        schema: &str,
+        table: &str,
+        column_sources: &[Option<ColumnMeta>],
+        table_columns: &[ColumnMeta],
+    ) -> Result<StagedCommitBatch, StagingError> {
         if self.is_empty() {
             return Err(StagingError::EmptyChanges);
         }
 
-        let pk_indices: Vec<usize> = columns
+        let table_pk_names: Vec<&str> = table_columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.as_str())
+            .collect();
+        let pk_indices: Vec<usize> = column_sources
             .iter()
             .enumerate()
-            .filter_map(|(idx, col)| col.is_primary_key.then_some(idx))
+            .filter_map(|(idx, src)| src.as_ref().is_some_and(|c| c.is_primary_key).then_some(idx))
             .collect();
 
-        if (!self.updates.is_empty() || !self.deletes.is_empty()) && pk_indices.is_empty() {
-            return Err(StagingError::MissingPrimaryKey {
-                schema: schema.to_owned(),
-                table: table.to_owned(),
-            });
+        if !self.updates.is_empty() || !self.deletes.is_empty() {
+            if table_pk_names.is_empty() {
+                return Err(StagingError::MissingPrimaryKey {
+                    schema: schema.to_owned(),
+                    table: table.to_owned(),
+                });
+            }
+            let missing_pks: Vec<String> = table_pk_names
+                .iter()
+                .filter(|pk| {
+                    !column_sources
+                        .iter()
+                        .flatten()
+                        .any(|src| src.name == **pk)
+                })
+                .map(|s| (*s).to_owned())
+                .collect();
+            if !missing_pks.is_empty() {
+                return Err(StagingError::IncompletePrimaryKey {
+                    schema: schema.to_owned(),
+                    table: table.to_owned(),
+                    missing_columns: missing_pks,
+                });
+            }
         }
 
         let mut mutations = Vec::with_capacity(self.updates.len() + self.inserts.len() + self.deletes.len());
@@ -497,7 +574,7 @@ impl StagedChanges {
                 .edits
                 .iter()
                 .filter_map(|(&col_idx, val)| {
-                    let col = columns.get(col_idx)?;
+                    let col = column_sources.get(col_idx).and_then(Option::as_ref)?;
                     Some(StagedColumnAssignment {
                         column: col.clone(),
                         value: val.clone(),
@@ -507,14 +584,14 @@ impl StagedChanges {
             if assignments.is_empty() {
                 continue;
             }
-            let row_label = format_row_label(*row_idx, &pk_indices, columns, &upd.original_row);
-            let (pk_predicates, concurrency_predicates) = build_row_predicates(
+            let row_label = format_row_label_with_sources(*row_idx, &pk_indices, column_sources, &upd.original_row);
+            let (pk_predicates, concurrency_predicates) = build_row_predicates_with_sources(
                 engine,
                 schema,
                 table,
                 &row_label,
                 &pk_indices,
-                columns,
+                column_sources,
                 &upd.original_row,
                 upd.original_raw_row.as_deref(),
             )?;
@@ -529,7 +606,10 @@ impl StagedChanges {
         // 2. Inserts
         for draft in &self.inserts {
             let mut assignments = Vec::new();
-            for (col_idx, col) in columns.iter().enumerate() {
+            for (col_idx, src) in column_sources.iter().enumerate() {
+                let Some(col) = src.as_ref() else {
+                    continue;
+                };
                 let staged_val = draft.values.get(col_idx).unwrap_or(&StagedCellValue::DefaultExpr);
                 if matches!(staged_val, StagedCellValue::DefaultExpr) {
                     continue;
@@ -547,14 +627,14 @@ impl StagedChanges {
 
         // 3. Deletes
         for (row_idx, del) in &self.deletes {
-            let row_label = format_row_label(*row_idx, &pk_indices, columns, &del.original_row);
-            let (pk_predicates, concurrency_predicates) = build_row_predicates(
+            let row_label = format_row_label_with_sources(*row_idx, &pk_indices, column_sources, &del.original_row);
+            let (pk_predicates, concurrency_predicates) = build_row_predicates_with_sources(
                 engine,
                 schema,
                 table,
                 &row_label,
                 &pk_indices,
-                columns,
+                column_sources,
                 &del.original_row,
                 del.original_raw_row.as_deref(),
             )?;
@@ -588,6 +668,19 @@ impl StagedChanges {
             .render_sql(engine)
     }
 
+    /// Generates dialect-aware SQL statements using mapped result column sources.
+    pub fn build_statements_with_sources(
+        &self,
+        engine: DbEngine,
+        schema: &str,
+        table: &str,
+        column_sources: &[Option<ColumnMeta>],
+        table_columns: &[ColumnMeta],
+    ) -> Result<Vec<String>, StagingError> {
+        self.build_commit_batch_with_sources(engine, schema, table, column_sources, table_columns)?
+            .render_sql(engine)
+    }
+
     /// Formats all staged changes as a readable `BEGIN; ... COMMIT;` SQL script.
     pub fn build_transaction_sql(
         &self,
@@ -614,6 +707,23 @@ impl StagedChanges {
         Ok(format!("{begin}\n\n{}\n\nCOMMIT;\n", stmts.join("\n")))
     }
 
+    /// Formats all staged changes as a dialect-appropriate transaction SQL script using mapped sources.
+    pub fn build_transaction_sql_with_sources(
+        &self,
+        engine: DbEngine,
+        schema: &str,
+        table: &str,
+        column_sources: &[Option<ColumnMeta>],
+        table_columns: &[ColumnMeta],
+    ) -> Result<String, StagingError> {
+        let stmts = self.build_statements_with_sources(engine, schema, table, column_sources, table_columns)?;
+        let begin = match engine {
+            DbEngine::Mysql => "START TRANSACTION;",
+            DbEngine::Postgres | DbEngine::Sqlite => "BEGIN;",
+        };
+        Ok(format!("{begin}\n\n{}\n\nCOMMIT;\n", stmts.join("\n")))
+    }
+
     /// Builds synchronized before/after text blocks so `rune_kit::diff::FileDiff` renders row-level changes clearly.
     pub fn build_diff_texts(
         &self,
@@ -621,10 +731,22 @@ impl StagedChanges {
         table: &str,
         columns: &[ColumnMeta],
     ) -> (String, String) {
-        let pk_indices: Vec<usize> = columns
+        let sources: Vec<Option<ColumnMeta>> = columns.iter().cloned().map(Some).collect();
+        self.build_diff_texts_with_sources(schema, table, &sources)
+    }
+
+    /// Builds synchronized before/after text blocks for mapped query-result columns, showing real
+    /// base-table column names and omitting non-table computed columns.
+    pub fn build_diff_texts_with_sources(
+        &self,
+        schema: &str,
+        table: &str,
+        column_sources: &[Option<ColumnMeta>],
+    ) -> (String, String) {
+        let pk_indices: Vec<usize> = column_sources
             .iter()
             .enumerate()
-            .filter_map(|(idx, col)| col.is_primary_key.then_some(idx))
+            .filter_map(|(idx, src)| src.as_ref().is_some_and(|c| c.is_primary_key).then_some(idx))
             .collect();
 
         let mut before = String::new();
@@ -634,11 +756,14 @@ impl StagedChanges {
             if self.deletes.contains_key(row_idx) || upd.edits.is_empty() {
                 continue;
             }
-            let row_tag = format_row_label(*row_idx, &pk_indices, columns, &upd.original_row);
+            let row_tag = format_row_label_with_sources(*row_idx, &pk_indices, column_sources, &upd.original_row);
             before.push_str(&format!("-- {schema}.{table} {row_tag}\n"));
             after.push_str(&format!("-- {schema}.{table} {row_tag} [UPDATE]\n"));
 
-            for (col_idx, col) in columns.iter().enumerate() {
+            for (col_idx, src) in column_sources.iter().enumerate() {
+                let Some(col) = src.as_ref() else {
+                    continue;
+                };
                 let orig = upd.original_row.get(col_idx).unwrap_or(&CellValue::Null);
                 let orig_s = format_cell_for_diff(orig);
                 let new_s = upd
@@ -654,7 +779,10 @@ impl StagedChanges {
 
         for draft in &self.inserts {
             after.push_str(&format!("-- {schema}.{table} New Row #{} [INSERT]\n", draft.id.get()));
-            for (col_idx, col) in columns.iter().enumerate() {
+            for (col_idx, src) in column_sources.iter().enumerate() {
+                let Some(col) = src.as_ref() else {
+                    continue;
+                };
                 let val = draft.values.get(col_idx).unwrap_or(&StagedCellValue::DefaultExpr);
                 after.push_str(&format!("  {} = {}\n", col.name, val.diff_display()));
             }
@@ -662,9 +790,12 @@ impl StagedChanges {
         }
 
         for (row_idx, del) in &self.deletes {
-            let row_label = format_row_label(*row_idx, &pk_indices, columns, &del.original_row);
+            let row_label = format_row_label_with_sources(*row_idx, &pk_indices, column_sources, &del.original_row);
             before.push_str(&format!("-- {schema}.{table} {row_label} [DELETE]\n"));
-            for (col_idx, col) in columns.iter().enumerate() {
+            for (col_idx, src) in column_sources.iter().enumerate() {
+                let Some(col) = src.as_ref() else {
+                    continue;
+                };
                 let orig = del.original_row.get(col_idx).unwrap_or(&CellValue::Null);
                 before.push_str(&format!("  {} = {}\n", col.name, format_cell_for_diff(orig)));
             }
@@ -675,10 +806,10 @@ impl StagedChanges {
     }
 }
 
-fn format_row_label(
+fn format_row_label_with_sources(
     row_idx: usize,
     pk_indices: &[usize],
-    columns: &[ColumnMeta],
+    column_sources: &[Option<ColumnMeta>],
     row: &[CellValue],
 ) -> String {
     if pk_indices.is_empty() {
@@ -687,7 +818,7 @@ fn format_row_label(
     let parts: Vec<String> = pk_indices
         .iter()
         .filter_map(|&idx| {
-            let col = columns.get(idx)?;
+            let col = column_sources.get(idx).and_then(Option::as_ref)?;
             let val = row.get(idx).unwrap_or(&CellValue::Null);
             Some(format!("{}={}", col.name, val.copy_text()))
         })
@@ -696,19 +827,19 @@ fn format_row_label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_row_predicates(
+fn build_row_predicates_with_sources(
     engine: DbEngine,
     schema: &str,
     table: &str,
     row_label: &str,
     pk_indices: &[usize],
-    columns: &[ColumnMeta],
+    column_sources: &[Option<ColumnMeta>],
     row: &[CellValue],
     raw_row: Option<&[RawCellValue]>,
 ) -> Result<(Vec<StagedColumnValue>, Vec<StagedColumnValue>), StagingError> {
     let mut pk_predicates = Vec::with_capacity(pk_indices.len());
     for &idx in pk_indices {
-        let Some(col) = columns.get(idx) else {
+        let Some(col) = column_sources.get(idx).and_then(Option::as_ref) else {
             continue;
         };
         let raw = raw_row.and_then(|r| r.get(idx)).cloned();
@@ -736,8 +867,11 @@ fn build_row_predicates(
         });
     }
 
-    let mut concurrency_predicates = Vec::with_capacity(columns.len().saturating_sub(pk_indices.len()));
-    for (idx, col) in columns.iter().enumerate() {
+    let mut concurrency_predicates = Vec::with_capacity(column_sources.len().saturating_sub(pk_indices.len()));
+    for (idx, src) in column_sources.iter().enumerate() {
+        let Some(col) = src.as_ref() else {
+            continue;
+        };
         if col.is_primary_key {
             continue;
         }

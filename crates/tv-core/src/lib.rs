@@ -6,6 +6,7 @@ pub mod explain;
 pub mod export;
 pub mod history;
 pub mod ids;
+pub mod query_edit;
 pub mod safety;
 pub mod sql;
 pub mod staging;
@@ -18,9 +19,9 @@ pub use connection::{
 pub use engine::{
     CellValue, ColumnMeta, ColumnSummary, DatabaseInfo, DbError, DbObject, DbObjectKind, DbSession, ExecutedSql,
     FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, MysqlRawValue, PageRequest, PostgresRawValue,
-    QueryBatchResult, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, SortSpec, SqliteRawValue,
-    StableOrderKey, TablePage, TableStats, TableStructure, TableTransactionSupport, TransactionOutcome,
-    collect_foreign_keys, connect_session, test_connection,
+    QueryBatchResult, QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, SortSpec,
+    SqliteRawValue, StableOrderKey, TablePage, TableStats, TableStructure, TableTransactionSupport,
+    TransactionOutcome, collect_foreign_keys, connect_session, test_connection,
 };
 pub use explain::{ExplainError, ExplainNode, ExplainPlan, build_explain_sql, build_explain_sql_for_engine};
 pub use export::{
@@ -48,12 +49,14 @@ pub use sql::{
     statement_at_cursor_for_engine_with_session_mode, trim_sql_whitespace_for_engine,
     validate_mysql_single_statement_batch,
 };
+pub use query_edit::{EditableSelectInfo, ProjectedSelectItem, analyze_editable_select_sql};
 pub use staging::{
     DraftRowId, StagedCellValue, StagedChanges, StagedColumnAssignment, StagedColumnValue, StagedCommitBatch,
     StagedInsertRow, StagedMutation, StagedRowDelete, StagedRowUpdate, StagingError, build_fk_where_clause,
     build_fk_where_clause_for_engine, escape_mysql_string, escape_sql_string, format_cell_literal,
     format_fk_lookup_display, format_literal, format_mysql_string_literal, format_pg_cell_literal, format_pg_literal,
     resolve_fk_lookup_components, resolve_fk_lookup_components_with_raw, validate_row_editable,
+    validate_row_editable_with_sources,
 };
 pub use storage::{
     AppSettings, AppearancePreference, ConnectionStore, SETTINGS_SCHEMA_VERSION, SettingsStore, SortOrder, StorageError,

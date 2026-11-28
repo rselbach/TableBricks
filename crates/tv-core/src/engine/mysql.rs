@@ -17,9 +17,9 @@ use crate::connection::{ConnectionProfile, DbEngine, EnvTag, PasswordMode, Safet
 use crate::engine::{
     CellValue, ColumnMeta, ColumnSummary, DatabaseInfo, DbError, DbObject, DbObjectKind, DbSession, DecodedPageBatch,
     ExecutedSql, FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, MysqlRawValue, PageRequest, QueryBatchResult,
-    QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, StableOrderKey, TableMetaWithOrder, TablePage, TableStats,
-    TableStructure, TableTransactionSupport, TransactionOutcome, attach_foreign_keys_to_columns, decode_hex,
-    last_page_offset,
+    QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, StableOrderKey, TableMetaWithOrder,
+    TablePage, TableStats, TableStructure, TableTransactionSupport, TransactionOutcome, attach_foreign_keys_to_columns,
+    decode_hex, last_page_offset,
 };
 use crate::explain::{ExplainPlan, build_explain_sql_for_engine};
 use crate::staging::{
@@ -2328,6 +2328,8 @@ impl MysqlSession {
                                     sql: err_sql,
                                     columns: Vec::new(),
                                     rows: Vec::new(),
+                                    raw_rows: Vec::new(),
+                                    edit_target: None,
                                     rows_affected: None,
                                     truncated: false,
                                     total_rows_seen: 0,
@@ -2353,6 +2355,8 @@ impl MysqlSession {
                                 sql: stmt.to_owned(),
                                 columns: Vec::new(),
                                 rows: Vec::new(),
+                                raw_rows: Vec::new(),
+                                edit_target: None,
                                 rows_affected: None,
                                 truncated: false,
                                 total_rows_seen: 0,
@@ -2375,6 +2379,8 @@ impl MysqlSession {
                                 sql: stmt.to_owned(),
                                 columns: Vec::new(),
                                 rows: Vec::new(),
+                                raw_rows: Vec::new(),
+                                edit_target: None,
                                 rows_affected: None,
                                 truncated: false,
                                 total_rows_seen: 0,
@@ -2420,6 +2426,8 @@ impl MysqlSession {
                                 sql: stmt.to_owned(),
                                 columns: Vec::new(),
                                 rows: Vec::new(),
+                                raw_rows: Vec::new(),
+                                edit_target: None,
                                 rows_affected: None,
                                 truncated: false,
                                 total_rows_seen: 0,
@@ -2434,8 +2442,20 @@ impl MysqlSession {
                 match conn.query_iter(stmt).await {
                     Ok(mut result) => {
                         let wire_cols = result.columns().unwrap_or_else(|| Arc::from([]));
-                        let columns: Vec<ColumnMeta> = wire_cols.iter().map(column_meta_from_wire_column).collect();
+                        let wire_origins: Vec<(String, String, String)> = wire_cols
+                            .iter()
+                            .map(|c| {
+                                (
+                                    c.schema_str().into_owned(),
+                                    c.org_table_str().into_owned(),
+                                    c.org_name_str().into_owned(),
+                                )
+                            })
+                            .collect();
+                        let mut columns: Vec<ColumnMeta> =
+                            wire_cols.iter().map(column_meta_from_wire_column).collect();
                         let mut rows: Vec<Vec<CellValue>> = Vec::new();
+                        let mut raw_rows: Vec<Vec<RawCellValue>> = Vec::new();
                         let mut truncated = false;
                         let mut total_rows_seen = 0usize;
                         let mut stream_err: Option<MysqlError> = None;
@@ -2446,11 +2466,14 @@ impl MysqlSession {
                                     total_rows_seen += 1;
                                     if row_limit.is_none_or(|lim| rows.len() < lim) {
                                         let mut decoded = Vec::with_capacity(wire_cols.len());
+                                        let mut raw_decoded = Vec::with_capacity(wire_cols.len());
                                         for (idx, wire_col) in wire_cols.iter().enumerate() {
                                             let val = row.as_ref(idx).unwrap_or(&Value::NULL);
+                                            raw_decoded.push(RawCellValue::Mysql(mysql_val_to_raw(val)));
                                             decoded.push(decode_mysql_cell(val, Some(wire_col), None));
                                         }
                                         rows.push(decoded);
+                                        raw_rows.push(raw_decoded);
                                     } else {
                                         truncated = true;
                                     }
@@ -2504,6 +2527,8 @@ impl MysqlSession {
                                 sql: stmt.to_owned(),
                                 columns: Vec::new(),
                                 rows: Vec::new(),
+                                raw_rows: Vec::new(),
+                                edit_target: None,
                                 rows_affected: None,
                                 truncated: false,
                                 total_rows_seen: 0,
@@ -2534,6 +2559,13 @@ impl MysqlSession {
                             None
                         };
 
+                        let edit_target = if !columns.is_empty() && !is_cancel_pending() {
+                            self.resolve_mysql_query_edit_target(stmt, &wire_origins, &mut columns)
+                                .await
+                        } else {
+                            None
+                        };
+
                         logs.push(ExecutedSql {
                             sql: stmt.to_owned(),
                             duration_ms: elapsed_ms,
@@ -2543,6 +2575,8 @@ impl MysqlSession {
                             sql: stmt.to_owned(),
                             columns,
                             rows,
+                            raw_rows,
+                            edit_target,
                             rows_affected,
                             truncated,
                             total_rows_seen,
@@ -2599,6 +2633,8 @@ impl MysqlSession {
                             sql: stmt.to_owned(),
                             columns: Vec::new(),
                             rows: Vec::new(),
+                            raw_rows: Vec::new(),
+                            edit_target: None,
                             rows_affected: None,
                             truncated: false,
                             total_rows_seen: 0,
@@ -3782,6 +3818,102 @@ impl MysqlSession {
             tx_flag.as_deref(),
         );
         Ok((support, table_rows, Some(log)))
+    }
+
+    async fn resolve_mysql_query_edit_target(
+        &self,
+        stmt_sql: &str,
+        wire_origins: &[(String, String, String)],
+        display_columns: &mut [ColumnMeta],
+    ) -> Option<QueryEditTarget> {
+        crate::query_edit::analyze_editable_select_sql(DbEngine::Mysql, stmt_sql)?;
+        if wire_origins.len() != display_columns.len() || display_columns.is_empty() {
+            return None;
+        }
+
+        let mut single_target: Option<(String, String)> = None;
+        for (schema, org_table, org_name) in wire_origins {
+            if org_table.is_empty() || org_name.is_empty() {
+                continue;
+            }
+            let effective_schema = if schema.trim().is_empty() {
+                self.server_info.current_database.trim().to_owned()
+            } else {
+                schema.clone()
+            };
+            if effective_schema.is_empty() {
+                return None;
+            }
+            match &single_target {
+                None => single_target = Some((effective_schema, org_table.clone())),
+                Some((s, t)) if s == &effective_schema && t == org_table => {}
+                Some(_) => return None,
+            }
+        }
+        let (schema, table) = single_target?;
+
+        let mut lease = self.get_conn().await.ok()?;
+        let conn = lease.conn_mut().ok()?;
+        let info_sql = "SELECT t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
+                        FROM information_schema.TABLES t \
+                        LEFT JOIN information_schema.ENGINES e ON UPPER(e.ENGINE) = UPPER(t.ENGINE) \
+                        WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ?";
+        let info_row: Option<Row> = match conn.exec_first(info_sql, (&schema, &table)).await {
+            Ok(r) => r,
+            Err(err) if is_mysql_permission_error(&err) => {
+                let fallback = "SELECT TABLE_TYPE, ENGINE, NULL FROM information_schema.TABLES \
+                                WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+                conn.exec_first(fallback, (&schema, &table)).await.ok()?
+            }
+            Err(_) => return None,
+        };
+        drop(lease);
+
+        let info_row = info_row?;
+        let table_type = value_to_opt_string(info_row.as_ref(0).unwrap_or(&Value::NULL));
+        let engine_name = value_to_opt_string(info_row.as_ref(1).unwrap_or(&Value::NULL));
+        let tx_flag = value_to_opt_string(info_row.as_ref(2).unwrap_or(&Value::NULL));
+        let object_kind = match table_type
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("BASE TABLE") => DbObjectKind::Table,
+            Some("VIEW") => DbObjectKind::View,
+            _ => return None,
+        };
+        let transaction_support = classify_mysql_table_transaction_support(
+            table_type.as_deref(),
+            engine_name.as_deref(),
+            tx_flag.as_deref(),
+        );
+
+        let (table_columns, foreign_keys, _) = self.fetch_column_metas(&schema, &table).await.ok()?;
+        let raw_sources: Vec<Option<ColumnMeta>> = wire_origins
+            .iter()
+            .map(|(_, org_table, org_name)| {
+                if org_table.is_empty() || org_name.is_empty() {
+                    return None;
+                }
+                table_columns
+                    .iter()
+                    .find(|c| c.name == *org_name)
+                    .or_else(|| table_columns.iter().find(|c| c.name.eq_ignore_ascii_case(org_name)))
+                    .cloned()
+            })
+            .collect();
+
+        Some(crate::query_edit::finalize_query_edit_target(
+            schema,
+            table,
+            object_kind,
+            transaction_support,
+            table_columns,
+            foreign_keys,
+            raw_sources,
+            display_columns,
+        ))
     }
 }
 

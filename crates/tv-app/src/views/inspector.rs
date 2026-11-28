@@ -13,11 +13,12 @@ struct SelectedRowView {
     row_number: usize,
     row_badge: String,
     row_key: Option<RowKey>,
-    editable: bool,
+    editable_cols: Vec<bool>,
     is_draft: bool,
     is_deleted: bool,
     edited_cols: Vec<bool>,
     columns: Vec<ColumnMeta>,
+    fk_lookup_columns: Vec<ColumnMeta>,
     foreign_keys: Vec<ForeignKeyRef>,
     cells: Vec<CellValue>,
     raw_cells: Vec<Option<RawCellValue>>,
@@ -50,10 +51,11 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
                             row_number: visual_idx + 1,
                             row_badge: format!("New Row #{}", id.get()),
                             row_key: Some(rk),
-                            editable,
+                            editable_cols: vec![editable; col_len],
                             is_draft: true,
                             is_deleted: false,
                             edited_cols: vec![true; col_len],
+                            fk_lookup_columns: cols.clone(),
                             columns: cols,
                             foreign_keys,
                             cells,
@@ -77,15 +79,17 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
                             .collect();
                         let editable =
                             tab.can_edit_existing_row(session.profile.safety, idx).is_ok();
+                        let col_len = cols.len();
                         let row_num = (tab.offset + idx as i64 + 1).max(1) as usize;
                         Some(SelectedRowView {
                             row_number: row_num,
                             row_badge: format!("Row #{row_num}"),
                             row_key: Some(rk),
-                            editable,
+                            editable_cols: vec![editable; col_len],
                             is_draft: false,
                             is_deleted: tab.staged.is_row_deleted(idx),
                             edited_cols,
+                            fk_lookup_columns: cols.clone(),
                             columns: cols,
                             foreign_keys,
                             cells,
@@ -101,26 +105,81 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
             None
         }
     } else if let Some(q) = active_query {
-        q.active_result_state().and_then(|res| {
-            let idx = res.selected_row?;
-            let cells = res.statement.rows.get(idx)?;
-            let col_len = res.statement.columns.len();
-            Some(SelectedRowView {
-                row_number: idx + 1,
-                row_badge: format!("Row #{}", idx + 1),
-                row_key: None,
-                editable: false,
-                is_draft: false,
-                is_deleted: false,
-                edited_cols: vec![false; col_len],
-                columns: res.statement.columns.clone(),
-                foreign_keys: Vec::new(),
-                cells: cells.clone(),
-                raw_cells: vec![None; col_len],
-                search: q.inspector_search.clone(),
-                json_pretty: q.inspector_json_pretty,
-                clear_help: "Back to query summary",
-            })
+        let engine = session.profile.engine;
+        let safety = session.profile.safety;
+        q.active_result_if_visible().and_then(|res| {
+            let rk = res.active_row_key()?;
+            let cols = res.statement.columns.clone();
+            let col_len = cols.len();
+            let foreign_keys = res.all_foreign_keys();
+            let fk_lookup_columns: Vec<ColumnMeta> = cols
+                .iter()
+                .enumerate()
+                .map(|(ci, disp)| {
+                    res.edit_target()
+                        .and_then(|t| t.source_column(ci))
+                        .cloned()
+                        .unwrap_or_else(|| disp.clone())
+                })
+                .collect();
+            let editable_cols: Vec<bool> = (0..col_len)
+                .map(|ci| res.can_edit_cell(engine, safety, rk, ci).is_ok())
+                .collect();
+            match rk {
+                RowKey::Draft(id) => {
+                    res.staged.insert_row(id)?;
+                    let visual_idx = res.row_key_to_visual_idx(rk).unwrap_or(0);
+                    let cells: Vec<CellValue> = (0..col_len)
+                        .map(|ci| res.effective_cell(rk, ci))
+                        .collect();
+                    Some(SelectedRowView {
+                        row_number: visual_idx + 1,
+                        row_badge: format!("New Row #{}", id.get()),
+                        row_key: Some(rk),
+                        editable_cols,
+                        is_draft: true,
+                        is_deleted: false,
+                        edited_cols: vec![true; col_len],
+                        columns: cols,
+                        fk_lookup_columns,
+                        foreign_keys,
+                        cells,
+                        raw_cells: vec![None; col_len],
+                        search: q.inspector_search.clone(),
+                        json_pretty: q.inspector_json_pretty,
+                        clear_help: "Back to query summary",
+                    })
+                }
+                RowKey::Existing(idx) => {
+                    res.statement.rows.get(idx)?;
+                    let cells: Vec<CellValue> = (0..col_len)
+                        .map(|ci| res.effective_cell(rk, ci))
+                        .collect();
+                    let raw_cells: Vec<Option<RawCellValue>> = (0..col_len)
+                        .map(|ci| res.effective_raw_cell(rk, ci))
+                        .collect();
+                    let edited_cols: Vec<bool> = (0..col_len)
+                        .map(|ci| res.staged.effective_existing_cell(idx, ci).is_some())
+                        .collect();
+                    Some(SelectedRowView {
+                        row_number: idx + 1,
+                        row_badge: format!("Row #{}", idx + 1),
+                        row_key: Some(rk),
+                        editable_cols,
+                        is_draft: false,
+                        is_deleted: res.staged.is_row_deleted(idx),
+                        edited_cols,
+                        columns: cols,
+                        fk_lookup_columns,
+                        foreign_keys,
+                        cells,
+                        raw_cells,
+                        search: q.inspector_search.clone(),
+                        json_pretty: q.inspector_json_pretty,
+                        clear_help: "Back to query summary",
+                    })
+                }
+            }
         })
     } else {
         None
@@ -305,13 +364,17 @@ fn build_typed_field(
             k,
         ));
     }
+    let fk_col_name = sel
+        .fk_lookup_columns
+        .get(idx)
+        .map_or(col_meta.name.as_str(), |c| c.name.as_str());
     let resolved_fks: Vec<(&ForeignKeyRef, Vec<tv_core::FkLookupComponent>)> =
-        tv_core::engine::foreign_keys_for_column(&sel.foreign_keys, &sel.columns, &col_meta.name)
+        tv_core::engine::foreign_keys_for_column(&sel.foreign_keys, &sel.fk_lookup_columns, fk_col_name)
             .into_iter()
             .filter_map(|fk| {
                 resolve_fk_lookup_components_with_raw(
                     fk,
-                    &sel.columns,
+                    &sel.fk_lookup_columns,
                     &sel.cells,
                     Some(&sel.raw_cells),
                 )
@@ -358,7 +421,10 @@ fn build_typed_field(
         );
     }
 
-    if sel.editable && !sel.is_deleted && let Some(row_key) = sel.row_key {
+    if sel.editable_cols.get(idx).copied().unwrap_or(false)
+        && !sel.is_deleted
+        && let Some(row_key) = sel.row_key
+    {
         label_row = label_row.child(
             IconButton::new(&icons::EDIT_PENCIL)
                 .variant(IconButtonVariant::GhostMuted)
