@@ -530,8 +530,23 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         staged.stage_insert_cell_edit(draft, 6, StagedCellValue::Literal("Law".to_owned()));
         staged.stage_insert_cell_edit(draft, 10, StagedCellValue::Literal("1".to_owned()));
 
-        // Delete Jeff (row index 1 of page2, student_id = 4)
-        staged.toggle_delete_row_with_raw(100, &page2.rows[1], page2.raw_row(1));
+        // Delete Jeff (row index 1 of page2, student_id = 4); refetch page2 after DML UPDATE set enrolled = true.
+        let (fresh_page2, _) = shared
+            .fetch_table_page(&PageRequest {
+                schema: "public".to_owned(),
+                table: "students".to_owned(),
+                filter_where: None,
+                sort: Some(SortSpec {
+                    column: "student_id".to_owned(),
+                    ascending: true,
+                }),
+                limit: 2,
+                offset: 2,
+            })
+            .await
+            .expect("refetch page 2 after DML update");
+        assert_eq!(fresh_page2.rows[1][4], CellValue::Bool(true));
+        staged.toggle_delete_row_with_raw(100, &fresh_page2.rows[1], fresh_page2.raw_row(1));
         let commit_batch = staged
             .build_commit_batch(tv_core::DbEngine::Postgres, "public", "students", &page1.columns)
             .expect("build staged commit batch");
@@ -585,26 +600,32 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(after_rollback.rows[0][2], CellValue::Text("Troy 'T-Bone' Barnes".to_owned()));
 
         // 5. #5: Grid commits run on an isolated connection and do not affect an open editor tx.
-        shared
+        let (ed_tx_batch, _) = shared
             .execute_sql(
                 &[
                     "BEGIN".to_owned(),
-                    "INSERT INTO public.students (student_id, id, full_name, major) VALUES (77, '77777777-7777-7777-7777-777777777777', 'Dean Craig Pelton', 'Administration')".to_owned(),
+                    "INSERT INTO public.students (student_id, id, full_name, major) VALUES (77, '77777777-7777-7777-7777-777777777777', 'Dean Craig Pelton', 'Law')".to_owned(),
                 ],
                 None,
             )
             .await
             .expect("editor BEGIN + INSERT");
+        for r in &ed_tx_batch.results {
+            assert!(r.error.is_none(), "editor tx statement failed on {}: {:?}", r.sql, r.error);
+        }
         shared
             .execute_transaction(&[
                 "INSERT INTO public.students (student_id, id, full_name, major) VALUES (78, '78787878-7878-7878-7878-787878787878', 'Ben Chang', 'Spanish')".to_owned(),
             ])
             .await
             .expect("isolated grid transaction commit");
-        shared
+        let (ed_rb_batch, _) = shared
             .execute_sql(&["ROLLBACK".to_owned()], None)
             .await
             .expect("editor ROLLBACK only rolls back editor insert");
+        for r in &ed_rb_batch.results {
+            assert!(r.error.is_none(), "editor rollback failed on {}: {:?}", r.sql, r.error);
+        }
         let (iso_check, _) = shared
             .execute_sql(
                 &["SELECT student_id FROM public.students WHERE student_id IN (77, 78) ORDER BY student_id".to_owned()],

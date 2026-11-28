@@ -576,7 +576,23 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         staged.stage_insert_cell_edit(draft, 6, StagedCellValue::Literal("Law".to_owned()));
         staged.stage_insert_cell_edit(draft, 9, StagedCellValue::Literal("1".to_owned()));
 
-        staged.toggle_delete_row_with_raw(100, &page2.rows[1], page2.raw_row(1));
+        // Refetch page2 after the DML UPDATE set student_id = 4's enrolled = TRUE.
+        let (fresh_page2, _) = shared
+            .fetch_table_page(&PageRequest {
+                schema: db_name.clone(),
+                table: "students".to_owned(),
+                filter_where: None,
+                sort: Some(SortSpec {
+                    column: "student_id".to_owned(),
+                    ascending: true,
+                }),
+                limit: 2,
+                offset: 2,
+            })
+            .await
+            .expect("refetch page 2 after DML update");
+        assert_eq!(fresh_page2.rows[1][4], CellValue::Bool(true));
+        staged.toggle_delete_row_with_raw(100, &fresh_page2.rows[1], fresh_page2.raw_row(1));
         let commit_batch = staged
             .build_commit_batch(DbEngine::Mysql, &db_name, "students", &page1.columns)
             .expect("build staged commit batch");
@@ -630,22 +646,28 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(after_rollback.rows[0][2], CellValue::Text("Troy 'T-Bone' Barnes".to_owned()));
 
         // Persistent editor connection (#12) preserves transactions, temporary tables, and @vars.
-        shared
+        let (ed_tx_res, _) = shared
             .execute_sql(
                 &[
                     "START TRANSACTION".to_owned(),
                     format!(
-                        "INSERT INTO {fq_students} (`student_id`, `id`, `full_name`, `major`) VALUES (88, '88888888-8888-8888-8888-888888888888', 'Magnitude', 'Pop Pop')"
+                        "INSERT INTO {fq_students} (`student_id`, `id`, `full_name`, `major`) VALUES (88, '88888888-8888-8888-8888-888888888888', 'Magnitude', 'Spanish')"
                     ),
                 ],
                 None,
             )
             .await
             .expect("editor tx start");
-        shared
+        for r in &ed_tx_res.results {
+            assert!(r.error.is_none(), "editor tx statement failed on {}: {:?}", r.sql, r.error);
+        }
+        let (ed_rb_res, _) = shared
             .execute_sql(&["ROLLBACK".to_owned()], None)
             .await
             .expect("editor tx rollback across executions");
+        for r in &ed_rb_res.results {
+            assert!(r.error.is_none(), "editor rollback failed on {}: {:?}", r.sql, r.error);
+        }
         let (after_ed_rb, _) = shared
             .execute_sql(
                 &[format!("SELECT COUNT(*) FROM {fq_students} WHERE `student_id` = 88")],

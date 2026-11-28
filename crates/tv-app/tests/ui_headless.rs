@@ -2599,6 +2599,35 @@ fn launcher_new_connection_respects_and_reconciles_filters() {
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type MockFkPeekOverride = (Vec<ColumnMeta>, Option<Vec<CellValue>>);
 
+struct TestGate {
+    open: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl TestGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.open.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct MockSession {
     engine: DbEngine,
     server_info: ServerInfo,
@@ -2615,7 +2644,7 @@ struct MockSession {
     fail_next_pre_dispatch: AtomicBool,
     fail_with_auth_on_disconnect: AtomicBool,
     ping_delay: Mutex<Duration>,
-    pre_dispatch_delay: Mutex<Duration>,
+    pre_dispatch_gate: Mutex<Option<Arc<TestGate>>>,
     sql_delay_once: Mutex<Option<Duration>>,
     page_delay_once: Mutex<Option<Duration>>,
     objects_delay_once: Mutex<Option<Duration>>,
@@ -2672,7 +2701,7 @@ impl MockSession {
             fail_next_pre_dispatch: AtomicBool::new(false),
             fail_with_auth_on_disconnect: AtomicBool::new(false),
             ping_delay: Mutex::new(Duration::ZERO),
-            pre_dispatch_delay: Mutex::new(Duration::ZERO),
+            pre_dispatch_gate: Mutex::new(None),
             sql_delay_once: Mutex::new(None),
             page_delay_once: Mutex::new(None),
             objects_delay_once: Mutex::new(None),
@@ -2741,8 +2770,10 @@ impl MockSession {
         *self.ping_delay.lock().expect("ping_delay lock") = delay;
     }
 
-    fn set_pre_dispatch_delay(&self, delay: Duration) {
-        *self.pre_dispatch_delay.lock().expect("pre_dispatch_delay lock") = delay;
+    fn hold_next_pre_dispatch(&self) -> Arc<TestGate> {
+        let gate = TestGate::new();
+        *self.pre_dispatch_gate.lock().expect("pre_dispatch_gate lock") = Some(Arc::clone(&gate));
+        gate
     }
 
     fn set_sql_delay_once(&self, delay: Duration) {
@@ -3705,9 +3736,9 @@ impl DbSession for MockSession {
     {
         Box::pin(async move {
             self.pre_dispatch_entries.fetch_add(1, Ordering::AcqRel);
-            let delay = *self.pre_dispatch_delay.lock().expect("pre_dispatch_delay lock");
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+            let gate = self.pre_dispatch_gate.lock().expect("pre_dispatch_gate lock").take();
+            if let Some(gate) = gate {
+                gate.wait().await;
             }
             if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                 return Err(DbError::Cancelled);
@@ -4084,6 +4115,8 @@ struct MockCluster {
     mysql_quote_mode: Mutex<Option<MysqlQuoteMode>>,
     sessions: Mutex<Vec<Arc<MockSession>>>,
     connect_delay: Duration,
+    connect_started: AtomicUsize,
+    connect_gate: Mutex<Option<Arc<TestGate>>>,
 }
 
 impl MockCluster {
@@ -4096,7 +4129,15 @@ impl MockCluster {
             mysql_quote_mode: Mutex::new(None),
             sessions: Mutex::new(Vec::new()),
             connect_delay,
+            connect_started: AtomicUsize::new(0),
+            connect_gate: Mutex::new(None),
         })
+    }
+
+    fn hold_next_connect(&self) -> Arc<TestGate> {
+        let gate = TestGate::new();
+        *self.connect_gate.lock().expect("connect_gate lock") = Some(Arc::clone(&gate));
+        gate
     }
 
     fn connector(self: &Arc<Self>) -> SessionConnector {
@@ -4106,6 +4147,11 @@ impl MockCluster {
             let engine = profile.engine;
             let host = profile.host.clone();
             Box::pin(async move {
+                cluster.connect_started.fetch_add(1, Ordering::AcqRel);
+                let gate = cluster.connect_gate.lock().expect("connect_gate lock").take();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
                 if !cluster.connect_delay.is_zero() {
                     tokio::time::sleep(cluster.connect_delay).await;
                 }
@@ -4720,7 +4766,7 @@ fn superseded_write_does_not_execute_on_switched_database_or_disconnect_it() {
 
 #[test]
 fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
-    let cluster = MockCluster::new(Duration::from_millis(120));
+    let cluster = MockCluster::new(Duration::ZERO);
     let mut rt = worker_runtime(&cluster);
     rt.frame(0.0);
 
@@ -4764,6 +4810,8 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
     });
 
     cluster.latest_session().set_disconnected(true);
+    let connects_started = cluster.connect_started.load(Ordering::Acquire);
+    let reconnect_gate = cluster.hold_next_connect();
     rt.update(|s, _| {
         let q = s
             .active_session_mut()
@@ -4772,8 +4820,9 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
         q.editor = rune::TextEdit::new("SELECT 42;");
         assert!(s.run_active_query(true));
     });
-    std::thread::sleep(Duration::from_millis(20));
-    rt.frame(0.02);
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        cluster.connect_started.load(Ordering::Acquire) > connects_started
+    });
 
     rt.update(|s, _| {
         assert!(s.cancel_active_query());
@@ -4784,6 +4833,7 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
             .and_then(|s| s.active_query_tab())
             .is_some_and(|q| !q.running && q.batch_cancelled)
     });
+    reconnect_gate.release();
 
     let settle_until = Instant::now() + Duration::from_millis(160);
     while Instant::now() < settle_until {
@@ -4808,7 +4858,7 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
 
     let active_sess = cluster.latest_session();
     let connects_before_c_query = cluster.connect_count();
-    active_sess.set_pre_dispatch_delay(Duration::from_millis(120));
+    let pre_gate = active_sess.hold_next_pre_dispatch();
     let mut cancelled_req_id = None;
     rt.update(|s, _| {
         let q = s
@@ -4830,12 +4880,15 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
     rt.update(|s, _| {
         assert!(s.cancel_active_query());
     });
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        !active_sess.cancelled_keys().is_empty()
+    });
+    pre_gate.release();
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
             .active_session()
             .and_then(|s| s.active_query_tab())
             .is_some_and(|q| !q.running && q.batch_cancelled)
-            && !active_sess.cancelled_keys().is_empty()
     });
 
     let settle_part_c = Instant::now() + Duration::from_millis(150);
@@ -5154,7 +5207,7 @@ fn cancel_after_database_switch_targets_executing_session_only() {
     rt.frame(0.05);
 
     let sess_a = cluster.latest_session();
-    sess_a.set_pre_dispatch_delay(Duration::from_millis(250));
+    let pre_gate = sess_a.hold_next_pre_dispatch();
     let mut query_req_id = None;
     rt.update(|s, _| {
         let q = s
@@ -5189,12 +5242,15 @@ fn cancel_after_database_switch_targets_executing_session_only() {
     rt.update(|s, _| {
         assert!(s.cancel_active_query());
     });
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        !sess_a.cancelled_keys().is_empty()
+    });
+    pre_gate.release();
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
             .active_session()
             .and_then(|s| s.active_query_tab())
             .is_some_and(|q| !q.running && q.batch_cancelled)
-            && !sess_a.cancelled_keys().is_empty()
     });
 
     let settle_until = Instant::now() + Duration::from_millis(120);
@@ -5325,7 +5381,7 @@ fn queued_db_b_success_preserved_when_db_c_fails() {
 
 #[test]
 fn background_disconnect_of_db_a_does_not_drop_in_flight_switch_to_db_b() {
-    let cluster = MockCluster::new(Duration::from_millis(140));
+    let cluster = MockCluster::new(Duration::ZERO);
     let mut rt = worker_runtime(&cluster);
     rt.frame(0.0);
 
@@ -5341,9 +5397,9 @@ fn background_disconnect_of_db_a_does_not_drop_in_flight_switch_to_db_b() {
     rt.frame(0.05);
 
     let sess_a = cluster.latest_session();
-    sess_a.set_pre_dispatch_delay(Duration::from_millis(40));
     sess_a.set_fail_next_sql(true);
 
+    let db_b_gate = cluster.hold_next_connect();
     rt.update(|s, tx| {
         let q = s
             .active_session_mut()
@@ -5354,7 +5410,7 @@ fn background_disconnect_of_db_a_does_not_drop_in_flight_switch_to_db_b() {
         s.select_database("greendale_idp_dev".to_owned(), tx);
     });
 
-    // DB A's mid-flight disconnect reaches the UI before DB B's 140ms connect finishes.
+    // DB A's mid-flight disconnect reaches the UI before DB B's connect finishes.
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.find("stage-disconnected").is_some()
             && rt
@@ -5362,6 +5418,7 @@ fn background_disconnect_of_db_a_does_not_drop_in_flight_switch_to_db_b() {
                 .active_session()
                 .is_some_and(|s| s.pending_db_switch_req.is_some())
     });
+    db_b_gate.release();
 
     // DB B's switch still completes cleanly and transitions the session back to Connected on B.
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
@@ -6367,11 +6424,11 @@ fn mysql_stale_query_completion_after_db_switch_does_not_overwrite_quote_mode() 
         .expect("query tab");
 
     // Hold DB A's execution so we can complete a DB switch while it is still in flight.
-    cluster
+    let pre_gate = cluster
         .sessions
         .lock()
         .expect("sessions lock")[0]
-        .set_pre_dispatch_delay(Duration::from_millis(120));
+        .hold_next_pre_dispatch();
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tab = sess
@@ -6404,6 +6461,7 @@ fn mysql_stale_query_completion_after_db_switch_does_not_overwrite_quote_mode() 
         rt.state.active_session().expect("session").mysql_quote_mode(),
         Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES)
     );
+    pre_gate.release();
 
     // Wait for DB A's in-flight query to finish; its stale QueryCompleted must not overwrite DB B's mode.
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
@@ -7005,15 +7063,30 @@ fn postgres_600_set_config_history_indicator_cached_and_records_history() {
         tab.editor.focus = 0;
     });
 
-    let render_start = std::time::Instant::now();
+    rt.frame(0.05);
+    assert!(has_text(&rt, "History On"));
+    let computes_after_first = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_query_tab()
+        .expect("query tab")
+        .history_indicator_compute_count();
+    assert!(computes_after_first > 0);
     for _ in 0..3 {
         rt.frame(0.05);
         assert!(has_text(&rt, "History On"));
     }
-    assert!(
-        render_start.elapsed() < Duration::from_millis(500),
-        "cached 600-statement History On frames took {:?}",
-        render_start.elapsed()
+    let computes_after_cached = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_query_tab()
+        .expect("query tab")
+        .history_indicator_compute_count();
+    assert_eq!(
+        computes_after_cached, computes_after_first,
+        "repeated History On frames must hit the indicator cache"
     );
 
     rt.update(|s, _| {
@@ -7037,6 +7110,13 @@ fn postgres_600_set_config_history_indicator_cached_and_records_history() {
     }
 
     // Moving cursor or editing buffer invalidates the indicator cache cleanly.
+    let computes_before_mixed = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_query_tab()
+        .expect("query tab")
+        .history_indicator_compute_count();
     let mixed_sql = "SELECT 1;\nSELECT set_config('greendale.password', 'greendale-placeholder', false);";
     let secret_caret = mixed_sql.find("set_config").expect("set_config offset");
     rt.update(|s, _| {
@@ -7051,6 +7131,14 @@ fn postgres_600_set_config_history_indicator_cached_and_records_history() {
     });
     rt.frame(0.05);
     assert!(has_text(&rt, "History: Current Only"));
+    let computes_after_mixed = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_query_tab()
+        .expect("query tab")
+        .history_indicator_compute_count();
+    assert!(computes_after_mixed > computes_before_mixed);
 
     rt.update(|s, _| {
         let tab = s
@@ -7063,6 +7151,14 @@ fn postgres_600_set_config_history_indicator_cached_and_records_history() {
     });
     rt.frame(0.05);
     assert!(has_text(&rt, "History Skipped"));
+    let computes_after_caret = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_query_tab()
+        .expect("query tab")
+        .history_indicator_compute_count();
+    assert!(computes_after_caret > computes_after_mixed);
 }
 
 #[test]
@@ -8339,7 +8435,8 @@ fn postgres_aux_errors_staged_commit_and_concurrent_tabs_keep_mode_in_sync() {
     ));
 
     let pre_entries = mock_sess.pre_dispatch_entries.load(Ordering::Acquire);
-    mock_sess.set_pre_dispatch_delay(Duration::from_millis(120));
+    let cancel_count_before = mock_sess.cancelled_keys().len();
+    let pre_gate = mock_sess.hold_next_pre_dispatch();
     rt.update(|s, tx| {
         s.record_query_history = true;
         s.activate_tab(query_tab_a, tx);
@@ -8359,7 +8456,10 @@ fn postgres_aux_errors_staged_commit_and_concurrent_tabs_keep_mode_in_sync() {
         s.activate_tab(query_tab_a, tx);
         assert!(s.cancel_active_query());
     });
-    mock_sess.set_pre_dispatch_delay(Duration::ZERO);
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        mock_sess.cancelled_keys().len() > cancel_count_before
+    });
+    pre_gate.release();
     rt.update(|s, tx| {
         s.activate_tab(query_tab_b, tx);
         let tab = s

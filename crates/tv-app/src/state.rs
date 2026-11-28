@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1045,6 +1045,7 @@ pub struct QueryTabState {
     pub inspector_search: TextEdit,
     pub inspector_json_pretty: bool,
     history_indicator_cache: RefCell<Option<HistoryIndicatorCache>>,
+    history_indicator_computes: Cell<usize>,
 }
 
 impl QueryTabState {
@@ -1084,6 +1085,7 @@ impl QueryTabState {
             inspector_search: TextEdit::new(""),
             inspector_json_pretty: true,
             history_indicator_cache: RefCell::new(None),
+            history_indicator_computes: Cell::new(0),
         }
     }
 
@@ -1108,6 +1110,11 @@ impl QueryTabState {
 
     pub fn effective_record_history(&self, global_enabled: bool) -> bool {
         self.record_history_override.unwrap_or(global_enabled)
+    }
+
+    #[doc(hidden)]
+    pub fn history_indicator_compute_count(&self) -> usize {
+        self.history_indicator_computes.get()
     }
 
     pub fn history_indicator_exclusions(
@@ -1148,6 +1155,8 @@ impl QueryTabState {
                 return entry.current_excluded;
             }
         }
+        self.history_indicator_computes
+            .set(self.history_indicator_computes.get() + 1);
         let computed = statements_for_current(&self.editor, engine, sql_mode.clone()).is_some_and(
             |(stmts, executed_sql_text)| {
                 batch_sets_credentials_with_session_mode(engine, &stmts, &executed_sql_text, sql_mode.clone())
@@ -1201,6 +1210,8 @@ impl QueryTabState {
                 return cached;
             }
         }
+        self.history_indicator_computes
+            .set(self.history_indicator_computes.get() + 1);
         let computed = statements_for_all(&self.editor.text, engine, sql_mode.clone()).is_some_and(
             |(stmts, executed_sql_text)| {
                 batch_sets_credentials_with_session_mode(engine, &stmts, &executed_sql_text, sql_mode.clone())
