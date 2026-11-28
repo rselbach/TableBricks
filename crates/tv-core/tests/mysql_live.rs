@@ -701,17 +701,45 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         );
 
         // Cancelling a running editor query retains the persistent connection and its temp table / @var state.
-        let shared = Arc::new(shared);
-        let cancel_target = Arc::clone(&shared);
-        let cancel_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            cancel_target.cancel_running_query().await
-        });
-        let (cancelled_batch, _) = shared
-            .execute_sql(&["SELECT SLEEP(5)".to_owned()], None)
+        let (observer2, _) = MysqlSession::connect(&admin, password.as_deref(), None)
             .await
+            .expect("connect observer MySQL session for persistent cancel");
+        let cancel_tag2 = format!("tv_mysql_persist_cancel_{}", Uuid::new_v4().simple());
+        let slow_sql2 = format!("SELECT 1 AS `{cancel_tag2}` WHERE SLEEP(5) = 0");
+        let runner2 = Arc::clone(&shared);
+        let query_handle2 = tokio::spawn(async move { runner2.execute_sql(&[slow_sql2], None).await });
+
+        let poll_sql2 = format!(
+            "SELECT COUNT(*) FROM information_schema.processlist WHERE ID <> CONNECTION_ID() AND COMMAND = 'Query' AND INFO LIKE '%{cancel_tag2}%'"
+        );
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut active2 = false;
+        while Instant::now() < deadline2 {
+            if let Ok((poll_batch, _)) = observer2.execute_sql(std::slice::from_ref(&poll_sql2), None).await
+                && let Some(CellValue::Int(count)) = poll_batch
+                    .results
+                    .first()
+                    .and_then(|r| r.rows.first())
+                    .and_then(|row| row.first())
+                && *count >= 1
+            {
+                active2 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            active2,
+            "timed out waiting for tagged MySQL query `{cancel_tag2}` to become active"
+        );
+        drop(observer2);
+
+        let cancel_res2 = shared.cancel_running_query().await;
+        let (cancelled_batch, _) = query_handle2
+            .await
+            .expect("join cancel query task")
             .expect("cancelled SLEEP returns batch");
-        cancel_task.await.expect("join cancel").expect("cancel ok");
+        assert!(cancel_res2.is_ok(), "cancel call failed: {cancel_res2:?}");
         assert!(cancelled_batch.cancelled);
 
         let (after_cancel_state, _) = shared
