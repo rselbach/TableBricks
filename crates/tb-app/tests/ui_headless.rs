@@ -11406,3 +11406,16 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
             .is_some_and(|n| n.is_error && n.message.contains("single base table"))
     );
 }
+
+#[test]
+fn launcher_renders_decoded_app_icon_in_light_and_dark_scenes() {
+    let (w, h) = tb_app::icons::app_icon().size();
+    assert!(w > 0 && h > w);
+    assert_eq!(h, 152);
+
+    for (scene, dark) in [("launcher-light", false), ("launcher-dark", true)] {
+        let mut rt = sample_runtime(dark);
+        apply_scene(&mut rt, scene);
+        assert!(rt.find("launcher-logo").is_some(), "{scene} failed to mount launcher-logo");
+    }
+}

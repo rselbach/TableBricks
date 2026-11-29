@@ -1,4 +1,6 @@
-use rune::Icon;
+use std::sync::{Arc, OnceLock};
+
+use rune::{Icon, Image, ImageCache, Pixels};
 use tb_core::DbEngine;
 
 /// Returns the original monochrome symbol representing `engine` (elephant, dolphin, or feather).
@@ -37,6 +39,22 @@ pub static LOGO: Icon = Icon {
     view: 24.0,
     body: r#"<rect x="2.5" y="3.5" width="19" height="17" rx="3" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M2.5 8.5H21.5M9 8.5V20.5M15.5 8.5V20.5M2.5 14.5H21.5" stroke="currentColor" stroke-width="1.4"/>"#,
 };
+
+/// Transparent TableBricks 3D app icon artwork embedded in the binary.
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+
+/// Returns the decoded, linear-premultiplied mipmapped [`Pixels`] for the TableBricks app icon.
+pub fn app_icon() -> &'static Pixels {
+    static APP_ICON: OnceLock<Image> = OnceLock::new();
+    APP_ICON
+        .get_or_init(|| {
+            let cache = ImageCache::new(Arc::new(|| {}));
+            let image = cache.load_scaled(APP_ICON_PNG, 38.0, 4.0);
+            let _decoded = image.wait();
+            image
+        })
+        .pixels()
+}
 
 pub static DATABASE: Icon = Icon {
     name: "tb-database",

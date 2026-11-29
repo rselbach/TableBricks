@@ -1,4 +1,4 @@
-use rune::{Cx, El, Key, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Cx, El, Key, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, MenuItem, Select,
     SelectAppearance, TextInput, context_menu,
@@ -39,13 +39,9 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
         .gap(10.0)
         .center_y()
         .child(
-            el().key("launcher-logo-box")
-                .size(36.0, 36.0)
-                .radius(k.radius.md)
-                .fill(c.layer_02)
-                .border(0.5, c.border_base)
-                .center()
-                .child(icon(&icons::LOGO, 20.0).color(c.text_accent)),
+            el().key("launcher-logo")
+                .h(38.0)
+                .pixels_fit(icons::app_icon(), SurfaceFit::Fit),
         )
         .child(
             col().key("launcher-title-col")
