@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Local;
-use rune::{ColorScheme, FileDialogOptions, PointerPress, TextEdit, Tx};
+use rune::{ColorScheme, FileDialogOptions, KeyEvent, PointerPress, PopupMenuRequest, TextEdit, Tx};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::shell::TabDragState;
 use rune_kit::{PaneState, SortDir, TableState};
@@ -505,6 +505,56 @@ pub enum OverlayState {
     Export(Box<ExportModalState>),
     DeleteConfirm(ConnectionId),
     Settings,
+    About,
+}
+
+/// Deferred edit key queued by the in-window menu bar so focus returns to the prior control first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingMenuKey {
+    pub event: KeyEvent,
+    pub ready: bool,
+}
+
+/// Interactive state for the in-window application menu bar shown on Linux and Windows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuBarState {
+    pub open_menu: Option<usize>,
+    pub open_submenu: Option<&'static str>,
+    pub restore_focus: Option<String>,
+    pub pending_key: Option<PendingMenuKey>,
+}
+
+impl MenuBarState {
+    pub fn close(&mut self) {
+        self.open_menu = None;
+        self.open_submenu = None;
+    }
+
+    pub fn open(&mut self, index: usize, tx: &Tx) {
+        if self.open_menu.is_none() {
+            self.restore_focus = tx.focused().map(str::to_owned);
+        }
+        self.open_menu = Some(index);
+        self.open_submenu = None;
+    }
+
+    pub fn close_and_restore_focus(&mut self, tx: &mut Tx) {
+        self.close();
+        if let Some(key) = self.restore_focus.take() {
+            tx.focus(key, false);
+        }
+    }
+
+    pub fn queue_edit_key(&mut self, event: KeyEvent, tx: &mut Tx) {
+        self.close();
+        if let Some(key) = self.restore_focus.take() {
+            tx.focus(key, false);
+            self.pending_key = Some(PendingMenuKey { event, ready: false });
+            tx.wake_after(Duration::ZERO);
+        } else {
+            tx.send_key(event);
+        }
+    }
 }
 
 pub const CONSOLE_DEFAULT_HEIGHT: f32 = 184.0;
@@ -2024,6 +2074,8 @@ pub struct AppState {
     pub sessions: HashMap<SessionId, SessionState>,
     pub screen: Screen,
     pub overlay: OverlayState,
+    pub menu_bar: MenuBarState,
+    pub popup_menu: Option<PopupMenuRequest>,
     pub appearance: ColorScheme,
     pub record_query_history: bool,
     pub settings_save_error: Option<String>,
@@ -2125,6 +2177,8 @@ impl AppState {
             sessions: HashMap::new(),
             screen: Screen::Launcher,
             overlay: OverlayState::None,
+            menu_bar: MenuBarState::default(),
+            popup_menu: None,
             appearance: ColorScheme::System,
             record_query_history: true,
             settings_save_error: None,
@@ -7596,10 +7650,21 @@ impl AppState {
     pub fn open_settings(&mut self) {
         self.launcher_context_menu = None;
         self.sort_dropdown_open = false;
+        self.menu_bar.close();
         if let Some(session) = self.active_session_mut() {
             session.schema_dropdown_open = false;
         }
         self.overlay = OverlayState::Settings;
+    }
+
+    pub fn open_about(&mut self) {
+        self.launcher_context_menu = None;
+        self.sort_dropdown_open = false;
+        self.menu_bar.close();
+        if let Some(session) = self.active_session_mut() {
+            session.schema_dropdown_open = false;
+        }
+        self.overlay = OverlayState::About;
     }
 
     pub fn set_automatic_update_checks(&mut self, enabled: bool) {
@@ -7830,8 +7895,25 @@ impl AppState {
         }
     }
 
+    fn tick_pending_menu_key(&mut self, tx: &mut Tx) -> bool {
+        let Some(pending) = self.menu_bar.pending_key.as_mut() else {
+            return false;
+        };
+        if !pending.ready {
+            pending.ready = true;
+            tx.wake_after(Duration::ZERO);
+            return false;
+        }
+        if let Some(pending) = self.menu_bar.pending_key.take() {
+            tx.send_key(pending.event);
+            return true;
+        }
+        false
+    }
+
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.apply_worker_events(tx);
+        changed |= self.tick_pending_menu_key(tx);
         changed |= self.tick_status_notice(now, tx);
         changed
     }

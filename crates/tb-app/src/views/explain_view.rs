@@ -4,6 +4,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Spinne
 use tb_core::explain::{ExplainNode, ExplainPlan};
 
 use crate::icons;
+use crate::platform::{self, Action};
 use crate::state::QueryTabState;
 use crate::views::pill_badge;
 
@@ -54,7 +55,10 @@ pub fn build_explain_pane(tab: &QueryTabState, supports_analyze: bool, k: &Kit) 
             .gap(8.0)
             .child(text("No execution plan captured yet").font(k.ty.body_medium).color(c.text_base))
             .child(
-                text("Click Explain (⇧⌘E) to inspect the query plan.")
+                text(format!(
+                    "Click Explain ({}) to inspect the query plan.",
+                    platform::shortcut_label(Action::ExplainQuery)
+                ))
                     .font(k.ty.ui_compact)
                     .color(c.text_muted),
             );

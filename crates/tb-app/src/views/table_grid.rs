@@ -1769,7 +1769,7 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Mini)
                     .label("Export data")
-                    .help("Export table page (⌘E)")
+                    .help("Export table page")
                     .shortcut("mod+e")
                     .disabled(!can_export)
                     .on_press_tx(|s: &mut AppState, tx: &mut Tx| {

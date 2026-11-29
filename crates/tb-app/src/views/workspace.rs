@@ -408,14 +408,14 @@ fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<
             ConnectionState::Disconnected { reason } => {
                 sb = sb.child(sidebar_message(
                     reason.as_deref().unwrap_or("Database is disconnected"),
-                    Some(("Reconnect", |s: &mut AppState, tx: &mut Tx| s.reconnect_active(tx))),
+                    Some(("Reconnect".to_owned(), |s: &mut AppState, tx: &mut Tx| s.reconnect_active(tx))),
                     k,
                 ));
             }
             ConnectionState::Failed(err) => {
                 sb = sb.child(sidebar_message(
                     err,
-                    Some(("Reconnect", |s: &mut AppState, tx: &mut Tx| s.reconnect_active(tx))),
+                    Some(("Reconnect".to_owned(), |s: &mut AppState, tx: &mut Tx| s.reconnect_active(tx))),
                     k,
                 ));
             }
@@ -437,9 +437,10 @@ fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<
             }
             ConnectionState::Connected(data) => {
                 if data.active_database.is_none() {
+                    let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
                     sb = sb.child(sidebar_message(
-                        "No database selected, press ⌘K to select a database",
-                        Some(("Open Database…", |s: &mut AppState, tx: &mut Tx| {
+                        &format!("No database selected, press {db_key} to select a database"),
+                        Some(("Open Database…".to_owned(), |s: &mut AppState, tx: &mut Tx| {
                             s.open_picker(PickerKind::Database, tx);
                         })),
                         k,
@@ -522,13 +523,20 @@ fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<
                 .collect();
             let total = matches.len();
             if matches.is_empty() {
+                let new_query_key = platform::shortcut_label(Action::NewQueryTab);
+                let save_key = platform::shortcut_label(Action::SaveQuery);
+                let empty_msg = if session.saved_queries.is_empty() {
+                    format!(
+                        "No saved queries yet. Open a SQL tab ({new_query_key}) and press {save_key} to save."
+                    )
+                } else {
+                    "No saved queries match your search.".to_owned()
+                };
                 sb = sb.child(sidebar_message(
-                    if session.saved_queries.is_empty() {
-                        "No saved queries yet. Open a SQL tab (⌘T) and press ⌘S to save."
-                    } else {
-                        "No saved queries match your search."
-                    },
-                    Some(("New SQL Query (⌘T)", |s, tx| s.open_new_query_tab(tx))),
+                    &empty_msg,
+                    Some((format!("New SQL Query ({new_query_key})"), |s, tx| {
+                        s.open_new_query_tab(tx)
+                    })),
                     k,
                 ));
             } else {
@@ -617,7 +625,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<
     sb.build(k)
 }
 
-type SidebarCta = (&'static str, fn(&mut AppState, &mut Tx));
+type SidebarCta = (String, fn(&mut AppState, &mut Tx));
 
 fn sidebar_message(msg: &str, cta: Option<SidebarCta>, k: &Kit) -> El {
     let mut box_el = col()
@@ -628,7 +636,7 @@ fn sidebar_message(msg: &str, cta: Option<SidebarCta>, k: &Kit) -> El {
         .gap(12.0)
         .child(text(msg).font(k.ty.ui).color(k.c.text_muted).wrap().w_full());
     if let Some((label, handler)) = cta {
-        box_el = box_el.child(empty_cta(label, k, false, handler));
+        box_el = box_el.child(empty_cta(&label, k, false, handler));
     }
     box_el
 }
@@ -877,19 +885,27 @@ fn build_stage(
                     .child(tab_bar)
                     .child(body);
             }
+            let jump_key = platform::shortcut_label(Action::QuickJumpObject);
+            let new_query_key = platform::shortcut_label(Action::NewQueryTab);
+            let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
             let mut actions = row()
                 .gap(8.0)
                 .pt(4.0)
-                .child(empty_cta("Jump to Object (⌘P)", k, true, |s, tx| {
+                .child(empty_cta(&format!("Jump to Object ({jump_key})"), k, true, |s, tx| {
                     s.open_picker(PickerKind::QuickJump, tx);
                 }))
-                .child(empty_cta("New SQL Query (⌘T)", k, false, |s, tx| {
+                .child(empty_cta(&format!("New SQL Query ({new_query_key})"), k, false, |s, tx| {
                     s.open_new_query_tab(tx);
                 }));
             if session.profile.engine.supports_multi_database() {
-                actions = actions.child(empty_cta("Switch Database (⌘K)", k, false, |s, tx| {
-                    s.open_picker(PickerKind::Database, tx);
-                }));
+                actions = actions.child(empty_cta(
+                    &format!("Switch Database ({db_key})"),
+                    k,
+                    false,
+                    |s, tx| {
+                        s.open_picker(PickerKind::Database, tx);
+                    },
+                ));
             }
             col()
                 .key("stage-ready")
@@ -902,9 +918,11 @@ fn build_stage(
                 .child(icon(&icons::LOGO, 38.0).color(c.icon_faint))
                 .child(text(format!("{active_db} ready")).font(k.ty.body_medium).color(c.text_base))
                 .child(
-                    text("Select a table or view in the sidebar, or press ⌘P to jump directly.")
-                        .font(k.ty.ui)
-                        .color(c.text_muted),
+                    text(format!(
+                        "Select a table or view in the sidebar, or press {jump_key} to jump directly."
+                    ))
+                    .font(k.ty.ui)
+                    .color(c.text_muted),
                 )
                 .child(actions)
         }
@@ -913,6 +931,7 @@ fn build_stage(
 
 fn build_no_db_stage(data: &ConnectedData, k: &Kit) -> El {
     let c = &k.c;
+    let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
     let mut quick_dbs = row().gap(8.0).flex_wrap().center();
     for db in data.databases.iter().take(6) {
         let name = db.name.clone();
@@ -941,11 +960,11 @@ fn build_no_db_stage(data: &ConnectedData, k: &Kit) -> El {
                 .color(c.text_base),
         )
         .child(
-            text("Choose a database to inspect schemas and tables (⌘K).")
+            text(format!("Choose a database to inspect schemas and tables ({db_key})."))
                 .font(k.ty.ui)
                 .color(c.text_muted),
         )
-        .child(empty_cta("Open Database (⌘K)", k, true, |s, tx| {
+        .child(empty_cta(&format!("Open Database ({db_key})"), k, true, |s, tx| {
             s.open_picker(PickerKind::Database, tx);
         }))
         .child(quick_dbs)

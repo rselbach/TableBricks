@@ -5,6 +5,7 @@ use rune_kit::{
 };
 use tb_core::{AccentColor, ConnectionId, DbEngine, EnvTag, PasswordMode, SafetyPolicy, SslMode};
 
+use crate::platform::{self, Action};
 use crate::state::{AppState, ConnectionFormState, ImportUrlState, OpenFormSelect, OverlayState, PasswordPromptState, TestStatus};
 use crate::theme;
 
@@ -256,7 +257,10 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                         .control(
                             TextInput::new(&form.database)
                                 .label("Database")
-                                .placeholder("Optional (pick with ⌘K)")
+                                .placeholder(format!(
+                                    "Optional (pick with {})",
+                                    platform::shortcut_label(Action::OpenDatabasePicker)
+                                ))
                                 .width(None)
                                 .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.database))
                                 .build(k),
@@ -535,7 +539,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 s.dismiss_connection_form();
                 return true;
             }
-            if ev.key == Key::Enter && ev.mods.cmd {
+            if ev.key == Key::Enter && platform::is_primary_mod(ev.mods) && !ev.mods.shift {
                 s.save_connection_form(true, tx);
                 return true;
             }

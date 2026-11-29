@@ -3,6 +3,7 @@ pub mod explain_view;
 pub mod export_modal;
 pub mod inspector;
 pub mod launcher;
+pub mod menu_bar;
 pub mod pickers;
 pub mod query_editor;
 pub mod safety_modal;
@@ -13,8 +14,8 @@ pub mod table_scroll;
 pub mod update_card;
 pub mod workspace;
 
-use rune::{Cx, El, ColorScheme, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Toast, ToastRegion};
+use rune::{ColorScheme, Cx, El, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, Toast, ToastRegion};
 
 use crate::platform;
 use crate::state::{AppState, OverlayState, Screen};
@@ -41,13 +42,33 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
     };
 
-    let base = col()
+    let mut base = col()
         .key("tb-app-base")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .on_key_preview(platform::handle_global_key)
-        .child(screen_el);
+        .on_key_preview(platform::handle_global_key);
+
+    if platform::show_in_window_menu_bar() {
+        base = base.child(menu_bar::build(s, &k, &mut layer));
+    }
+
+    let base = base.child(
+        el().key("tb-screen-slot")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(screen_el),
+    );
+
+    if let Some(req) = &s.popup_menu {
+        let _ = Menu::from_popup_menu("tb-popup-fallback", req, |s: &mut AppState, picked, tx: &mut Tx| {
+            s.popup_menu = None;
+            tx.resolve_popup_menu(picked);
+        })
+        .build(&k, &mut layer);
+    }
 
     match &s.overlay {
         OverlayState::None => {}
@@ -77,6 +98,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         OverlayState::Settings => {
             settings_modal::build_settings_modal(s, &k, &mut layer);
+        }
+        OverlayState::About => {
+            menu_bar::build_about_modal(s, &k, &mut layer);
         }
     }
 

@@ -12,7 +12,7 @@ use tb_core::{
 };
 
 use crate::icons;
-use crate::platform;
+use crate::platform::{self, Action};
 use crate::state::{
     AppState, OverlayState, QUERY_LIMIT_OPTIONS, QueryResultTabState, QueryTabState, RowKey, SaveQueryModalState,
     SessionState,
@@ -311,7 +311,14 @@ fn build_editor_pane(tab: &QueryTabState, editor_h: f32, k: &Kit) -> El {
         .min_h((editor_h - 22.0).max(80.0))
         .color(c.text_base)
         .caret(c.text_accent, c.text_accent.alpha(0.24))
-        .placeholder("-- Write SQL here (⌘↩ Run Current, ⇧⌘↩ Run All)", c.text_faint)
+        .placeholder(
+            format!(
+                "-- Write SQL here ({} Run Current, {} Run All)",
+                platform::shortcut_label(Action::RunCurrentQuery),
+                platform::shortcut_label(Action::RunAllQueries),
+            ),
+            c.text_faint,
+        )
         .decorations(spans)
         .line_home_end(true)
         .reveal_caret_on_focus(true)
@@ -450,9 +457,13 @@ fn build_results_pane(
             .padding(24.0)
             .child(text("No results yet").font(k.ty.body_medium).color(c.text_base))
             .child(
-                text("Press ⌘↩ to execute the current statement, or ⇧⌘↩ to run all statements.")
-                    .font(k.ty.ui_compact)
-                    .color(c.text_muted),
+                text(format!(
+                    "Press {} to execute the current statement, or {} to run all statements.",
+                    platform::shortcut_label(Action::RunCurrentQuery),
+                    platform::shortcut_label(Action::RunAllQueries),
+                ))
+                .font(k.ty.ui_compact)
+                .color(c.text_muted),
             )
     };
 

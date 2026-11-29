@@ -41,6 +41,10 @@ pub fn run() {
     let base = App::new(spec)
         .color_scheme(initial_scheme)
         .standard_menus()
+        .on_popup_menu(|s: &mut AppState, req, _| {
+            s.menu_bar.close();
+            s.popup_menu = Some(req);
+        })
         .on_quit(|s: &mut AppState, _| s.install_update_on_quit());
 
     let initial_menu_ctx = platform::MenuContext::for_launcher(initial_scheme);

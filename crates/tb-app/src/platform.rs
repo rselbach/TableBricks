@@ -1,9 +1,9 @@
-use rune::{ColorScheme, Key, KeyEvent, Label, MenuItem, Mods, Shortcut, Tx};
+use rune::{ColorScheme, Key, KeyEvent, KeyPlatform, Keybind, Label, MenuItem, Mods, Shortcut, Tx};
 use tb_update::UpdateStatus;
 
 use crate::state::{AppState, OverlayState, PickerKind, Screen};
 
-/// Logical user actions triggered by shortcuts, native menus, or toolbar controls.
+/// Logical user actions triggered by shortcuts, native menus, in-window menus, or toolbar controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     NewConnection,
@@ -27,7 +27,14 @@ pub enum Action {
     ReloadActiveTab,
     CloseActiveTab,
     CloseWindow,
+    Quit,
+    EditUndo,
+    EditRedo,
+    EditCut,
+    EditCopy,
+    EditPaste,
     EditDelete,
+    EditSelectAll,
     PrevTab,
     NextTab,
     FocusFilter,
@@ -36,13 +43,30 @@ pub enum Action {
     ShowLauncher,
     CheckForUpdates,
     OpenSettings,
+    ShowAbout,
     SetColorScheme(ColorScheme),
     ToggleFullScreen,
     OpenExternalUrl(&'static str),
     DismissOverlay,
 }
 
-/// Snapshot of state flags reflected in native menu checked and enabled states.
+/// Top-level menus and their Alt-key mnemonics for the in-window menu bar on Linux and Windows.
+pub const MENU_BAR_MENUS: &[(&str, char)] = &[
+    ("File", 'f'),
+    ("Edit", 'e'),
+    ("View", 'v'),
+    ("Connection", 'c'),
+    ("Query", 'q'),
+    ("Go", 'g'),
+    ("Help", 'h'),
+];
+
+/// Returns whether TableBricks renders an in-window menu bar (Linux/Windows; macOS uses AppKit).
+pub const fn show_in_window_menu_bar() -> bool {
+    !cfg!(target_os = "macos")
+}
+
+/// Snapshot of state flags reflected in native and in-window menu checked and enabled states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuContext {
     pub appearance: ColorScheme,
@@ -93,11 +117,18 @@ impl MenuContext {
 }
 
 /// Returns whether the platform primary shortcut modifier (`Cmd` on macOS, `Ctrl` elsewhere) is pressed.
+///
+/// Note: Rune sets `mods.cmd` alongside `mods.ctrl` off macOS (and alongside `mods.logo` on macOS),
+/// so checking `mods.ctrl && !mods.cmd` would always fail on Linux and Windows.
 pub const fn is_primary_mod(mods: Mods) -> bool {
-    if cfg!(target_os = "macos") {
-        mods.cmd && !mods.ctrl
-    } else {
-        mods.ctrl && !mods.cmd
+    is_primary_mod_on(mods, KeyPlatform::current())
+}
+
+/// [`is_primary_mod`] evaluated for a specific [`KeyPlatform`].
+pub const fn is_primary_mod_on(mods: Mods, platform: KeyPlatform) -> bool {
+    match platform {
+        KeyPlatform::Mac => mods.cmd && !mods.ctrl && !mods.alt,
+        KeyPlatform::Linux | KeyPlatform::Windows => (mods.ctrl || mods.cmd) && !mods.logo && !mods.alt,
     }
 }
 
@@ -106,154 +137,245 @@ pub const fn primary_prefix() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
 }
 
-const fn has_extra_ctrl(mods: Mods) -> bool {
-    cfg!(target_os = "macos") && mods.ctrl
-}
-
-fn is_primary_enter(ev: &KeyEvent) -> bool {
-    if ev.key != Key::Enter || ev.mods.alt || has_extra_ctrl(ev.mods) {
-        return false;
-    }
-    if cfg!(target_os = "macos") {
-        ev.mods.cmd && !ev.mods.ctrl
-    } else {
-        ev.mods.ctrl && !ev.mods.cmd
+const fn primary_mods(shift: bool) -> Mods {
+    Mods {
+        shift,
+        cmd: true,
+        alt: false,
+        ctrl: !cfg!(target_os = "macos"),
+        logo: cfg!(target_os = "macos"),
     }
 }
 
-/// Translates a `KeyEvent` into a TableBricks [`Action`].
+/// Returns the synthetic [`KeyEvent`] that drives a standard text-editing menu action.
+pub fn edit_key_event(action: Action) -> Option<KeyEvent> {
+    match action {
+        Action::EditUndo => Some(KeyEvent {
+            key: Key::Command('z'),
+            mods: primary_mods(false),
+        }),
+        Action::EditRedo => Some(KeyEvent {
+            key: Key::Command('z'),
+            mods: primary_mods(true),
+        }),
+        Action::EditCut => Some(KeyEvent {
+            key: Key::Command('x'),
+            mods: primary_mods(false),
+        }),
+        Action::EditCopy => Some(KeyEvent {
+            key: Key::Command('c'),
+            mods: primary_mods(false),
+        }),
+        Action::EditPaste => Some(KeyEvent {
+            key: Key::Command('v'),
+            mods: primary_mods(false),
+        }),
+        Action::EditDelete => Some(KeyEvent {
+            key: Key::Delete,
+            mods: Mods::default(),
+        }),
+        Action::EditSelectAll => Some(KeyEvent {
+            key: Key::Command('a'),
+            mods: primary_mods(false),
+        }),
+        _ => None,
+    }
+}
+
+/// Canonical cross-platform keybindings for an [`Action`].
+///
+/// The first chord for each platform is the primary shortcut displayed in menus, tooltips, and hints.
+pub fn keybind_for_action(action: Action) -> Option<Keybind> {
+    let kb = match action {
+        Action::DismissOverlay => Keybind::new("escape"),
+        Action::RunCurrentQuery => Keybind::new("mod+enter"),
+        Action::RunAllQueries => Keybind::new("mod+shift+enter"),
+        Action::NewQueryTab => Keybind::new("mod+t"),
+        Action::SaveQuery => Keybind::new("mod+s"),
+        Action::ExplainQuery => Keybind::new("mod+shift+e"),
+        Action::ExportData => Keybind::new("mod+e"),
+        Action::OpenConnectionSwitcher => Keybind::new("mod+shift+k"),
+        Action::OpenDatabasePicker => Keybind::new("mod+k"),
+        Action::QuickJumpObject => Keybind::new("mod+p"),
+        Action::Reconnect => Keybind::new("mod+shift+r"),
+        Action::ReloadActiveTab => Keybind::new("mod+alt+r")
+            .on(KeyPlatform::Linux, "mod+alt+r, ctrl+f5, shift+f5")
+            .on(KeyPlatform::Windows, "mod+alt+r, ctrl+f5, shift+f5"),
+        Action::ReloadWorkspace => Keybind::new("mod+r")
+            .on(KeyPlatform::Linux, "mod+r, f5")
+            .on(KeyPlatform::Windows, "mod+r, f5"),
+        Action::CloseWindow => Keybind::new("mod+shift+w"),
+        Action::CloseActiveTab => Keybind::new("mod+w")
+            .on(KeyPlatform::Linux, "mod+w, ctrl+f4")
+            .on(KeyPlatform::Windows, "mod+w, ctrl+f4"),
+        Action::Quit => Keybind::new("none")
+            .on(KeyPlatform::Linux, "mod+q")
+            .on(KeyPlatform::Windows, "ctrl+q"),
+        Action::PrevTab => Keybind::new("mod+shift+bracketleft")
+            .on(
+                KeyPlatform::Linux,
+                "ctrl+pageup, ctrl+shift+tab, mod+shift+bracketleft",
+            )
+            .on(
+                KeyPlatform::Windows,
+                "ctrl+pageup, ctrl+shift+tab, mod+shift+bracketleft",
+            ),
+        Action::NextTab => Keybind::new("mod+shift+bracketright")
+            .on(
+                KeyPlatform::Linux,
+                "ctrl+pagedown, ctrl+tab, mod+shift+bracketright",
+            )
+            .on(
+                KeyPlatform::Windows,
+                "ctrl+pagedown, ctrl+tab, mod+shift+bracketright",
+            ),
+        Action::ToggleFullScreen => Keybind::new("ctrl+mod+f")
+            .on(KeyPlatform::Linux, "f11")
+            .on(KeyPlatform::Windows, "f11"),
+        Action::FormatSql => Keybind::new("mod+shift+f"),
+        Action::FocusFilter => Keybind::new("mod+f"),
+        Action::Disconnect => Keybind::new("mod+alt+period"),
+        Action::CancelQuery => Keybind::new("mod+period")
+            .on(KeyPlatform::Linux, "mod+period, shift+escape, ctrl+pause")
+            .on(KeyPlatform::Windows, "mod+period, shift+escape, ctrl+pause"),
+        Action::NewConnection => Keybind::new("mod+n"),
+        Action::ImportUrl => Keybind::new("mod+i"),
+        Action::ToggleSidebar => Keybind::new("mod+1, mod+shift+b")
+            .on(KeyPlatform::Linux, "mod+1, mod+shift+b, mod+b")
+            .on(KeyPlatform::Windows, "mod+1, mod+shift+b, mod+b"),
+        Action::ToggleConsole => Keybind::new("mod+2"),
+        Action::ToggleInspector => Keybind::new("mod+3"),
+        Action::OpenSettings => Keybind::new("mod+comma"),
+        Action::EditUndo => Keybind::new("mod+z"),
+        Action::EditRedo => Keybind::new("mod+shift+z"),
+        Action::EditCut => Keybind::new("mod+x"),
+        Action::EditCopy => Keybind::new("mod+c"),
+        Action::EditPaste => Keybind::new("mod+v"),
+        Action::EditDelete => Keybind::new("delete"),
+        Action::EditSelectAll => Keybind::new("mod+a"),
+        Action::EditActiveConnection
+        | Action::ShowLauncher
+        | Action::CheckForUpdates
+        | Action::ShowAbout
+        | Action::SetColorScheme(_)
+        | Action::OpenExternalUrl(_) => return None,
+    };
+    Some(kb)
+}
+
+/// Human-readable primary shortcut label for `action` on the current platform (e.g. `"⌘K"` or `"Ctrl+K"`).
+pub fn shortcut_label(action: Action) -> String {
+    shortcut_label_on(action, KeyPlatform::current())
+}
+
+/// Human-readable primary shortcut label for `action` on `platform`.
+pub fn shortcut_label_on(action: Action, platform: KeyPlatform) -> String {
+    keybind_for_action(action)
+        .map(|kb| kb.label_on(platform))
+        .unwrap_or_default()
+}
+
+/// Canonical primary accelerator string for `action` on the current platform (for `Button::shortcut` / `MenuItem`).
+pub fn shortcut_spec(action: Action) -> Option<String> {
+    shortcut_spec_on(action, KeyPlatform::current())
+}
+
+/// Canonical primary accelerator string for `action` on `platform`.
+pub fn shortcut_spec_on(action: Action, platform: KeyPlatform) -> Option<String> {
+    keybind_for_action(action)
+        .and_then(|kb| kb.chords_on(platform).first().map(ToString::to_string))
+}
+
+/// Actions dispatched globally from `on_key_preview` / `AppSpec::on_key` (ordered most-specific first).
+const GLOBAL_SHORTCUT_ACTIONS: &[Action] = &[
+    Action::DismissOverlay,
+    Action::RunAllQueries,
+    Action::RunCurrentQuery,
+    Action::NewQueryTab,
+    Action::SaveQuery,
+    Action::ExplainQuery,
+    Action::ExportData,
+    Action::OpenConnectionSwitcher,
+    Action::OpenDatabasePicker,
+    Action::QuickJumpObject,
+    Action::Reconnect,
+    Action::ReloadActiveTab,
+    Action::ReloadWorkspace,
+    Action::CloseWindow,
+    Action::CloseActiveTab,
+    Action::Quit,
+    Action::PrevTab,
+    Action::NextTab,
+    Action::ToggleFullScreen,
+    Action::FormatSql,
+    Action::FocusFilter,
+    Action::Disconnect,
+    Action::CancelQuery,
+    Action::NewConnection,
+    Action::ImportUrl,
+    Action::ToggleSidebar,
+    Action::ToggleConsole,
+    Action::ToggleInspector,
+    Action::OpenSettings,
+];
+
+/// Translates a `KeyEvent` into a TableBricks [`Action`] on the current platform.
 pub fn action_for_key(ev: &KeyEvent) -> Option<Action> {
-    if ev.key == Key::Escape {
-        return Some(Action::DismissOverlay);
-    }
-    if is_primary_enter(ev) {
-        return Some(if ev.mods.shift {
-            Action::RunAllQueries
-        } else {
-            Action::RunCurrentQuery
-        });
-    }
-    if ev.is_command('t') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::NewQueryTab);
-    }
-    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::SaveQuery);
-    }
-    if ev.is_command('e') {
-        if !has_extra_ctrl(ev.mods) {
-            if ev.mods.shift && !ev.mods.alt {
-                return Some(Action::ExplainQuery);
-            }
-            if !ev.mods.shift && !ev.mods.alt {
-                return Some(Action::ExportData);
-            }
+    action_for_key_on(ev, KeyPlatform::current())
+}
+
+/// Translates a `KeyEvent` into a TableBricks [`Action`] using `platform`'s shortcut map.
+pub fn action_for_key_on(ev: &KeyEvent, platform: KeyPlatform) -> Option<Action> {
+    for &action in GLOBAL_SHORTCUT_ACTIONS {
+        if let Some(kb) = keybind_for_action(action)
+            && kb.matches_on(ev, platform)
+        {
+            return Some(action);
         }
-        return None;
-    }
-    if ev.is_command('k') {
-        if has_extra_ctrl(ev.mods) {
-            return None;
-        }
-        return Some(if ev.mods.shift {
-            Action::OpenConnectionSwitcher
-        } else if !ev.mods.alt && !ev.mods.ctrl {
-            Action::OpenDatabasePicker
-        } else {
-            return None;
-        });
-    }
-    if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::QuickJumpObject);
-    }
-    if ev.is_command('r') {
-        if !has_extra_ctrl(ev.mods) {
-            if ev.mods.shift && !ev.mods.alt {
-                return Some(Action::Reconnect);
-            }
-            if ev.mods.alt && !ev.mods.shift {
-                return Some(Action::ReloadActiveTab);
-            }
-            if !ev.mods.shift && !ev.mods.alt {
-                return Some(Action::ReloadWorkspace);
-            }
-        }
-        return None;
-    }
-    if ev.is_command('w') && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(if ev.mods.shift {
-            Action::CloseWindow
-        } else {
-            Action::CloseActiveTab
-        });
-    }
-    if (ev.is_command('[') || ev.is_command('{'))
-        && ev.mods.shift
-        && !ev.mods.alt
-        && !has_extra_ctrl(ev.mods)
-    {
-        return Some(Action::PrevTab);
-    }
-    if (ev.is_command(']') || ev.is_command('}'))
-        && ev.mods.shift
-        && !ev.mods.alt
-        && !has_extra_ctrl(ev.mods)
-    {
-        return Some(Action::NextTab);
-    }
-    if ev.is_command('f') {
-        if cfg!(target_os = "macos") && ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt {
-            return Some(Action::ToggleFullScreen);
-        }
-        if !has_extra_ctrl(ev.mods) {
-            if ev.mods.shift && !ev.mods.alt {
-                return Some(Action::FormatSql);
-            }
-            if !ev.mods.shift && !ev.mods.alt {
-                return Some(Action::FocusFilter);
-            }
-        }
-        return None;
-    }
-    if ev.is_command('.') {
-        if has_extra_ctrl(ev.mods) {
-            return None;
-        }
-        if ev.mods.alt {
-            return Some(Action::Disconnect);
-        }
-        if !ev.mods.shift && !ev.mods.ctrl {
-            return Some(Action::CancelQuery);
-        }
-        return None;
-    }
-    if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::NewConnection);
-    }
-    if ev.is_command('i') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::ImportUrl);
-    }
-    if ev.is_command('1') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::ToggleSidebar);
-    }
-    if ev.is_command('b') && ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::ToggleSidebar);
-    }
-    if ev.is_command('2') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::ToggleConsole);
-    }
-    if ev.is_command('3') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::ToggleInspector);
-    }
-    if ev.is_command(',') && !ev.mods.shift && !ev.mods.alt && !has_extra_ctrl(ev.mods) {
-        return Some(Action::OpenSettings);
     }
     None
+}
+
+/// Layout-aware [`action_for_key`] using `tx.key_base()` and `tx.physical_key()`.
+pub fn action_for_key_tx(ev: &KeyEvent, tx: &Tx) -> Option<Action> {
+    let platform = KeyPlatform::current();
+    for &action in GLOBAL_SHORTCUT_ACTIONS {
+        if let Some(kb) = keybind_for_action(action)
+            && kb.matches_tx_on(ev, tx, platform)
+        {
+            return Some(action);
+        }
+    }
+    None
+}
+
+/// Matches an `Alt+<letter>` menu bar mnemonic on Linux/Windows.
+pub fn menu_bar_mnemonic_for_key(ev: &KeyEvent) -> Option<usize> {
+    if !show_in_window_menu_bar() {
+        return None;
+    }
+    if !ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || ev.mods.shift || ev.mods.logo {
+        return None;
+    }
+    let Key::Text(text) = &ev.key else {
+        return None;
+    };
+    let mut chars = text.chars();
+    let ch = chars.next()?.to_ascii_lowercase();
+    if chars.next().is_some() {
+        return None;
+    }
+    MENU_BAR_MENUS.iter().position(|(_, mnemonic)| *mnemonic == ch)
 }
 
 /// Executes a logical action against [`AppState`]. Returns `true` if handled/consumed.
 pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     match action {
         Action::DismissOverlay => {
+            if s.menu_bar.open_menu.is_some() {
+                s.menu_bar.close_and_restore_focus(tx);
+                return true;
+            }
             if !matches!(s.overlay, OverlayState::None) {
                 s.overlay = OverlayState::None;
                 return true;
@@ -420,12 +542,23 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             tx.close_window();
             true
         }
-        Action::EditDelete => {
-            tx.send_key(KeyEvent {
-                key: Key::Delete,
-                mods: Mods::default(),
-            });
+        Action::Quit => {
+            tx.quit();
             true
+        }
+        Action::EditUndo
+        | Action::EditRedo
+        | Action::EditCut
+        | Action::EditCopy
+        | Action::EditPaste
+        | Action::EditDelete
+        | Action::EditSelectAll => {
+            if let Some(ev) = edit_key_event(action) {
+                tx.send_key(ev);
+                true
+            } else {
+                false
+            }
         }
         Action::PrevTab => s.cycle_tab(-1, tx),
         Action::NextTab => s.cycle_tab(1, tx),
@@ -470,6 +603,10 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             s.open_settings();
             true
         }
+        Action::ShowAbout => {
+            s.open_about();
+            true
+        }
         Action::SetColorScheme(scheme) => {
             s.set_appearance(scheme, tx);
             true
@@ -487,12 +624,71 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     }
 }
 
+/// Dispatches an action triggered from the in-window menu bar, closing the dropdown and
+/// restoring focus before delivering Edit commands to the previously focused control.
+pub fn dispatch_menu_bar_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
+    if let Some(ev) = edit_key_event(action) {
+        s.menu_bar.queue_edit_key(ev, tx);
+        return true;
+    }
+    s.menu_bar.close();
+    s.menu_bar.restore_focus = None;
+    dispatch_action(s, action, tx)
+}
+
 /// Global keyboard handler shared between root `on_key_preview` and `AppSpec::on_key`.
 pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if !matches!(s.overlay, OverlayState::None) {
+    let plain = ev.mods == Mods::default();
+
+    // When an in-window menu bar dropdown is open, handle menu bar navigation & mnemonics.
+    if let Some(open_idx) = s.menu_bar.open_menu {
+        if let Some(idx) = menu_bar_mnemonic_for_key(ev) {
+            s.menu_bar.open(idx, tx);
+            return true;
+        }
+        if plain && ev.key == Key::Function(10) {
+            s.menu_bar.close_and_restore_focus(tx);
+            return true;
+        }
+        if plain && s.menu_bar.open_submenu.is_none() {
+            let count = MENU_BAR_MENUS.len();
+            if ev.key == Key::Right {
+                s.menu_bar.open((open_idx + 1) % count, tx);
+                return true;
+            }
+            if ev.key == Key::Left {
+                s.menu_bar.open((open_idx + count - 1) % count, tx);
+                return true;
+            }
+        }
+        if matches!(action_for_key_tx(ev, tx), Some(Action::Quit)) {
+            s.menu_bar.close();
+            return dispatch_action(s, Action::Quit, tx);
+        }
         return false;
     }
-    if let Some(action) = action_for_key(ev) {
+
+    // Even when a modal overlay is open, allow the platform Quit chord (Ctrl+Q on Linux).
+    if !matches!(s.overlay, OverlayState::None) {
+        if matches!(action_for_key_tx(ev, tx), Some(Action::Quit)) {
+            return dispatch_action(s, Action::Quit, tx);
+        }
+        return false;
+    }
+
+    // In-window menu bar activation (F10 and Alt+<mnemonic>) on Linux/Windows.
+    if show_in_window_menu_bar() {
+        if plain && ev.key == Key::Function(10) {
+            s.menu_bar.open(0, tx);
+            return true;
+        }
+        if let Some(idx) = menu_bar_mnemonic_for_key(ev) {
+            s.menu_bar.open(idx, tx);
+            return true;
+        }
+    }
+
+    if let Some(action) = action_for_key_tx(ev, tx) {
         return dispatch_action(s, action, tx);
     }
     false
@@ -510,20 +706,22 @@ pub fn configure_labels() {
     });
 }
 
-fn shortcut(spec: &str) -> Option<Shortcut> {
-    spec.parse::<Shortcut>().ok()
+fn shortcut(spec: &str, platform: KeyPlatform) -> Option<Shortcut> {
+    Shortcut::parse_on(spec, platform).ok()
 }
 
 #[derive(Clone, Debug)]
-enum MenuNode {
+pub(crate) enum MenuNode {
     Action {
         id: &'static str,
         title: &'static str,
         menu: Option<&'static str>,
         after: Option<&'static str>,
-        chord: Option<&'static str>,
+        chord: Option<String>,
+        shortcut_text: Option<String>,
         action: Action,
         enabled: bool,
+        checkable: bool,
         checked: bool,
     },
     Separator {
@@ -546,8 +744,10 @@ impl MenuNode {
             menu: None,
             after: None,
             chord: None,
+            shortcut_text: None,
             action,
             enabled: true,
+            checkable: false,
             checked: false,
         }
     }
@@ -590,9 +790,17 @@ impl MenuNode {
         self
     }
 
-    const fn chord(mut self, spec: &'static str) -> Self {
-        if let Self::Action { chord, .. } = &mut self {
-            *chord = Some(spec);
+    fn with_action_shortcut(mut self, platform: KeyPlatform) -> Self {
+        if let Self::Action {
+            action,
+            chord,
+            shortcut_text,
+            ..
+        } = &mut self
+        {
+            *chord = shortcut_spec_on(*action, platform);
+            let label = shortcut_label_on(*action, platform);
+            *shortcut_text = (!label.is_empty()).then_some(label);
         }
         self
     }
@@ -605,13 +813,17 @@ impl MenuNode {
     }
 
     const fn checked(mut self, value: bool) -> Self {
-        if let Self::Action { checked, .. } = &mut self {
+        if let Self::Action {
+            checkable, checked, ..
+        } = &mut self
+        {
+            *checkable = true;
             *checked = value;
         }
         self
     }
 
-    fn into_menu_item(self) -> MenuItem<AppState> {
+    fn into_menu_item(self, platform: KeyPlatform) -> MenuItem<AppState> {
         match self {
             Self::Action {
                 id,
@@ -622,6 +834,7 @@ impl MenuNode {
                 action,
                 enabled,
                 checked,
+                ..
             } => {
                 let mut item = MenuItem::with_action(title, move |s: &mut AppState, tx: &mut Tx| {
                     dispatch_action(s, action, tx);
@@ -637,7 +850,7 @@ impl MenuNode {
                 }
                 if let Some(spec) = chord {
                     item = item.keys_first();
-                    if let Some(sc) = shortcut(spec) {
+                    if let Some(sc) = shortcut(&spec, platform) {
                         item = item.key_equivalent(sc);
                     }
                 }
@@ -659,8 +872,13 @@ impl MenuNode {
                 menu,
                 children,
             } => {
-                let mut item =
-                    MenuItem::submenu(title, children.into_iter().map(Self::into_menu_item)).id(id);
+                let mut item = MenuItem::submenu(
+                    title,
+                    children
+                        .into_iter()
+                        .map(|child| child.into_menu_item(platform)),
+                )
+                .id(id);
                 if let Some(m) = menu {
                     item = item.menu(m);
                 }
@@ -670,77 +888,131 @@ impl MenuNode {
     }
 }
 
-fn app_menu(ctx: MenuContext) -> Vec<MenuNode> {
+fn app_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
+    if platform != KeyPlatform::Mac {
+        return Vec::new();
+    }
     vec![
         MenuNode::item("App/CheckForUpdates", "Check for Updates…", Action::CheckForUpdates)
             .enabled(ctx.can_check_updates),
         MenuNode::sep(),
-        MenuNode::item("App/Settings", "Settings…", Action::OpenSettings).chord("mod+comma"),
+        MenuNode::item("App/Settings", "Settings…", Action::OpenSettings).with_action_shortcut(platform),
     ]
 }
 
-fn file_menu() -> Vec<MenuNode> {
-    vec![
+fn file_menu(platform: KeyPlatform) -> Vec<MenuNode> {
+    let mut items = vec![
         MenuNode::item("File/NewConnection", "New Connection…", Action::NewConnection)
             .in_menu("File")
-            .chord("mod+n"),
+            .with_action_shortcut(platform),
         MenuNode::item("File/ImportUrl", "Import URL…", Action::ImportUrl)
             .in_menu("File")
-            .chord("mod+i"),
+            .with_action_shortcut(platform),
         MenuNode::item("File/NewQuery", "New SQL Query", Action::NewQueryTab)
             .in_menu("File")
-            .chord("mod+t"),
+            .with_action_shortcut(platform),
         MenuNode::sep().in_menu("File"),
         MenuNode::item("File/Save", "Save / Review Changes…", Action::SaveQuery)
             .in_menu("File")
-            .chord("mod+s"),
+            .with_action_shortcut(platform),
         MenuNode::item("File/Export", "Export Data…", Action::ExportData)
             .in_menu("File")
-            .chord("mod+e"),
-        MenuNode::sep().in_menu("File"),
+            .with_action_shortcut(platform),
+    ];
+    if platform != KeyPlatform::Mac {
+        items.push(MenuNode::sep().in_menu("File"));
+        items.push(
+            MenuNode::item("File/Settings", "Settings…", Action::OpenSettings)
+                .in_menu("File")
+                .with_action_shortcut(platform),
+        );
+    }
+    items.push(MenuNode::sep().in_menu("File"));
+    items.push(
         MenuNode::item("File/CloseTab", "Close Tab", Action::CloseActiveTab)
             .in_menu("File")
-            .chord("mod+w"),
+            .with_action_shortcut(platform),
+    );
+    items.push(
         MenuNode::item("File/CloseWindow", "Close Window", Action::CloseWindow)
             .in_menu("File")
-            .chord("mod+shift+w"),
-    ]
+            .with_action_shortcut(platform),
+    );
+    if platform != KeyPlatform::Mac {
+        items.push(
+            MenuNode::item("File/Quit", "Quit", Action::Quit)
+                .in_menu("File")
+                .with_action_shortcut(platform),
+        );
+    }
+    items
 }
 
-fn edit_menu() -> Vec<MenuNode> {
-    vec![
-        MenuNode::item("Edit/Delete", "Delete", Action::EditDelete)
-            .in_menu("Edit")
-            .after("paste:"),
-        MenuNode::sep().in_menu("Edit").after("selectAll:"),
-        MenuNode::item("Edit/Filter", "Filter Table…", Action::FocusFilter)
-            .in_menu("Edit")
-            .after("selectAll:")
-            .chord("mod+f"),
-    ]
+fn edit_menu(platform: KeyPlatform) -> Vec<MenuNode> {
+    if platform == KeyPlatform::Mac {
+        vec![
+            MenuNode::item("Edit/Delete", "Delete", Action::EditDelete)
+                .in_menu("Edit")
+                .after("paste:"),
+            MenuNode::sep().in_menu("Edit").after("selectAll:"),
+            MenuNode::item("Edit/Filter", "Filter Table…", Action::FocusFilter)
+                .in_menu("Edit")
+                .after("selectAll:")
+                .with_action_shortcut(platform),
+        ]
+    } else {
+        vec![
+            MenuNode::item("Edit/Undo", "Undo", Action::EditUndo)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::item("Edit/Redo", "Redo", Action::EditRedo)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::sep().in_menu("Edit"),
+            MenuNode::item("Edit/Cut", "Cut", Action::EditCut)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::item("Edit/Copy", "Copy", Action::EditCopy)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::item("Edit/Paste", "Paste", Action::EditPaste)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::item("Edit/Delete", "Delete", Action::EditDelete)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::item("Edit/SelectAll", "Select All", Action::EditSelectAll)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+            MenuNode::sep().in_menu("Edit"),
+            MenuNode::item("Edit/Filter", "Filter Table…", Action::FocusFilter)
+                .in_menu("Edit")
+                .with_action_shortcut(platform),
+        ]
+    }
 }
 
-fn view_menu(ctx: MenuContext) -> Vec<MenuNode> {
+fn view_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     vec![
         MenuNode::item("View/ToggleSidebar", "Toggle Sidebar", Action::ToggleSidebar)
             .in_menu("View")
-            .chord("mod+1")
+            .with_action_shortcut(platform)
             .checked(ctx.in_workspace && ctx.sidebar_open),
         MenuNode::item("View/ToggleConsole", "Toggle Console Log", Action::ToggleConsole)
             .in_menu("View")
-            .chord("mod+2")
+            .with_action_shortcut(platform)
             .checked(ctx.in_workspace && ctx.console_open),
         MenuNode::item("View/ToggleInspector", "Toggle Inspector", Action::ToggleInspector)
             .in_menu("View")
-            .chord("mod+3")
+            .with_action_shortcut(platform)
             .checked(ctx.in_workspace && ctx.inspector_open),
         MenuNode::sep().in_menu("View"),
         MenuNode::item("View/ReloadWorkspace", "Reload Workspace", Action::ReloadWorkspace)
             .in_menu("View")
-            .chord("mod+r"),
+            .with_action_shortcut(platform),
         MenuNode::item("View/ReloadTab", "Reload Current Tab", Action::ReloadActiveTab)
             .in_menu("View")
-            .chord("mod+alt+r"),
+            .with_action_shortcut(platform),
         MenuNode::sep().in_menu("View"),
         MenuNode::submenu(
             "View/Appearance",
@@ -770,11 +1042,11 @@ fn view_menu(ctx: MenuContext) -> Vec<MenuNode> {
         MenuNode::sep().in_menu("View"),
         MenuNode::item("View/ToggleFullScreen", "Toggle Full Screen", Action::ToggleFullScreen)
             .in_menu("View")
-            .chord("ctrl+mod+f"),
+            .with_action_shortcut(platform),
     ]
 }
 
-fn connection_menu(ctx: MenuContext) -> Vec<MenuNode> {
+fn connection_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     vec![
         MenuNode::item("Connection/Edit", "Edit Connection…", Action::EditActiveConnection)
             .in_menu("Connection")
@@ -782,60 +1054,60 @@ fn connection_menu(ctx: MenuContext) -> Vec<MenuNode> {
         MenuNode::sep().in_menu("Connection"),
         MenuNode::item("Connection/Reconnect", "Reconnect", Action::Reconnect)
             .in_menu("Connection")
-            .chord("mod+shift+r"),
+            .with_action_shortcut(platform),
         MenuNode::item("Connection/Disconnect", "Disconnect", Action::Disconnect)
             .in_menu("Connection")
-            .chord("mod+alt+period"),
+            .with_action_shortcut(platform),
     ]
 }
 
-fn query_menu() -> Vec<MenuNode> {
+fn query_menu(platform: KeyPlatform) -> Vec<MenuNode> {
     vec![
         MenuNode::item("Query/RunCurrent", "Run Current Query", Action::RunCurrentQuery)
             .in_menu("Query")
-            .chord("mod+enter"),
+            .with_action_shortcut(platform),
         MenuNode::item("Query/RunAll", "Run All Queries", Action::RunAllQueries)
             .in_menu("Query")
-            .chord("mod+shift+enter"),
+            .with_action_shortcut(platform),
         MenuNode::item("Query/Explain", "Explain Current Query", Action::ExplainQuery)
             .in_menu("Query")
-            .chord("mod+shift+e"),
+            .with_action_shortcut(platform),
         MenuNode::item("Query/Cancel", "Cancel Running Query", Action::CancelQuery)
             .in_menu("Query")
-            .chord("mod+period"),
+            .with_action_shortcut(platform),
         MenuNode::sep().in_menu("Query"),
         MenuNode::item("Query/Format", "Format SQL", Action::FormatSql)
             .in_menu("Query")
-            .chord("mod+shift+f"),
+            .with_action_shortcut(platform),
     ]
 }
 
-fn go_menu(ctx: MenuContext) -> Vec<MenuNode> {
+fn go_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     vec![
         MenuNode::item("Go/Launcher", "Connection Launcher", Action::ShowLauncher)
             .in_menu("Go")
             .enabled(ctx.in_workspace),
         MenuNode::item("Go/OpenConnection", "Open Connection…", Action::OpenConnectionSwitcher)
             .in_menu("Go")
-            .chord("mod+shift+k"),
+            .with_action_shortcut(platform),
         MenuNode::item("Go/OpenDatabase", "Open Database…", Action::OpenDatabasePicker)
             .in_menu("Go")
-            .chord("mod+k"),
+            .with_action_shortcut(platform),
         MenuNode::item("Go/JumpToTable", "Jump to Table…", Action::QuickJumpObject)
             .in_menu("Go")
-            .chord("mod+p"),
+            .with_action_shortcut(platform),
         MenuNode::sep().in_menu("Go"),
         MenuNode::item("Go/PreviousTab", "Previous Tab", Action::PrevTab)
             .in_menu("Go")
-            .chord("mod+shift+bracketleft"),
+            .with_action_shortcut(platform),
         MenuNode::item("Go/NextTab", "Next Tab", Action::NextTab)
             .in_menu("Go")
-            .chord("mod+shift+bracketright"),
+            .with_action_shortcut(platform),
     ]
 }
 
-fn help_menu() -> Vec<MenuNode> {
-    vec![
+fn help_menu(platform: KeyPlatform) -> Vec<MenuNode> {
+    let mut items = vec![
         MenuNode::item(
             "Help/GitHub",
             "TableBricks on GitHub",
@@ -855,31 +1127,52 @@ fn help_menu() -> Vec<MenuNode> {
             Action::OpenExternalUrl("https://github.com/rselbach/TableBricks/issues/new"),
         )
         .in_menu("Help"),
-    ]
+    ];
+    if platform != KeyPlatform::Mac {
+        items.push(MenuNode::sep().in_menu("Help"));
+        items.push(MenuNode::item("Help/About", "About TableBricks", Action::ShowAbout).in_menu("Help"));
+    }
+    items
 }
 
-fn menu_specs(ctx: MenuContext) -> Vec<MenuNode> {
+fn menu_specs_for(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     [
-        app_menu(ctx),
-        file_menu(),
-        edit_menu(),
-        view_menu(ctx),
-        connection_menu(ctx),
-        query_menu(),
-        go_menu(ctx),
-        help_menu(),
+        app_menu(ctx, platform),
+        file_menu(platform),
+        edit_menu(platform),
+        view_menu(ctx, platform),
+        connection_menu(ctx, platform),
+        query_menu(platform),
+        go_menu(ctx, platform),
+        help_menu(platform),
     ]
     .into_iter()
     .flatten()
     .collect()
 }
 
-/// Builds native macOS menu items (`App`, `File`, `Edit`, `View`, `Connection`, `Query`, `Go`, `Help`)
-/// keeping AppKit's standard About, Hide, Services, Quit, Edit, and Window items intact.
+/// Returns the menu entries for a single top-level menu in the in-window menu bar.
+pub(crate) fn menu_bar_entries(ctx: MenuContext, title: &str) -> Vec<MenuNode> {
+    let platform = KeyPlatform::current();
+    match title {
+        "File" => file_menu(platform),
+        "Edit" => edit_menu(platform),
+        "View" => view_menu(ctx, platform),
+        "Connection" => connection_menu(ctx, platform),
+        "Query" => query_menu(platform),
+        "Go" => go_menu(ctx, platform),
+        "Help" => help_menu(platform),
+        _ => Vec::new(),
+    }
+}
+
+/// Builds native menu items (`App`, `File`, `Edit`, `View`, `Connection`, `Query`, `Go`, `Help`)
+/// keeping AppKit's standard About, Hide, Services, Quit, Edit, and Window items intact on macOS.
 pub fn native_menu_items(ctx: MenuContext) -> Vec<MenuItem<AppState>> {
-    menu_specs(ctx)
+    let platform = KeyPlatform::current();
+    menu_specs_for(ctx, platform)
         .into_iter()
-        .map(MenuNode::into_menu_item)
+        .map(|node| node.into_menu_item(platform))
         .collect()
 }
 
@@ -930,9 +1223,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn menu_specs_have_unique_ids_valid_distinct_chords_and_valid_structure() {
-        let specs = menu_specs(MenuContext::for_launcher(ColorScheme::Dark));
+    fn assert_menu_invariants(platform: KeyPlatform) {
+        let specs = menu_specs_for(MenuContext::for_launcher(ColorScheme::Dark), platform);
         let mut flat = Vec::new();
         collect_nodes(&specs, &mut flat, false);
 
@@ -953,7 +1245,7 @@ mod tests {
                 } => {
                     assert!(!id.trim().is_empty(), "menu item id must not be empty");
                     assert!(!title.trim().is_empty(), "menu item title must not be empty");
-                    assert!(ids.insert(*id), "duplicate menu item id: {id}");
+                    assert!(ids.insert(*id), "duplicate menu item id: {id} ({platform:?})");
                     if nested {
                         assert!(menu.is_none(), "nested item {id} must not set menu");
                         assert!(after.is_none(), "nested item {id} must not set after");
@@ -967,12 +1259,11 @@ mod tests {
                             *enabled,
                             "menu item {id} has key_equivalent {spec} and must stay enabled"
                         );
-                        let parsed = spec
-                            .parse::<Shortcut>()
-                            .unwrap_or_else(|e| panic!("invalid shortcut {spec} on {id}: {e}"));
+                        let parsed = Shortcut::parse_on(spec, platform)
+                            .unwrap_or_else(|e| panic!("invalid shortcut {spec} on {id} ({platform:?}): {e}"));
                         assert!(
                             chords.insert(parsed.to_string()),
-                            "duplicate shortcut {spec} ({parsed}) on {id}"
+                            "duplicate shortcut {spec} ({parsed}) on {id} ({platform:?})"
                         );
                     }
                 }
@@ -1007,15 +1298,49 @@ mod tests {
         );
         assert!(!top_menus.contains(&"Theme"));
 
+        assert!(flat.iter().any(|(node, nested)| match node {
+            MenuNode::Submenu {
+                id: "View/Appearance",
+                menu: Some("View"),
+                children,
+                ..
+            } if !nested => {
+                let child_ids: Vec<&str> = children
+                    .iter()
+                    .filter_map(|c| match c {
+                        MenuNode::Action { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                child_ids
+                    == [
+                        "View/Appearance/System",
+                        "View/Appearance/Light",
+                        "View/Appearance/Dark",
+                    ]
+            }
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn menu_specs_have_unique_ids_valid_distinct_chords_and_valid_structure() {
+        assert_menu_invariants(KeyPlatform::Mac);
+        assert_menu_invariants(KeyPlatform::Linux);
+
+        // macOS keeps AppKit's standard About panel and anchors Edit items onto AppKit's Edit menu.
+        let mac_specs = menu_specs_for(MenuContext::for_launcher(ColorScheme::Dark), KeyPlatform::Mac);
+        let mut mac_flat = Vec::new();
+        collect_nodes(&mac_specs, &mut mac_flat, false);
+
         assert!(
-            !flat.iter().any(|(node, _)| matches!(
+            !mac_flat.iter().any(|(node, _)| matches!(
                 node,
                 MenuNode::Action { id, title, .. } if *id == "tb-about" || title.contains("About")
             )),
-            "custom About item must stay absent so AppKit's standard About panel remains active"
+            "custom About item must stay absent on macOS so AppKit's standard About panel remains active"
         );
-
-        assert!(flat.iter().any(|(node, nested)| matches!(
+        assert!(mac_flat.iter().any(|(node, nested)| matches!(
             node,
             MenuNode::Action {
                 id: "Edit/Delete",
@@ -1024,8 +1349,7 @@ mod tests {
                 ..
             } if !nested
         )));
-
-        let edit_nodes: Vec<&MenuNode> = flat
+        let edit_nodes: Vec<&MenuNode> = mac_flat
             .iter()
             .filter_map(|(node, nested)| {
                 if *nested {
@@ -1061,114 +1385,199 @@ mod tests {
             "Edit/Filter should be immediately preceded by a separator after selectAll:"
         );
 
-        assert!(flat.iter().any(|(node, nested)| match node {
-            MenuNode::Submenu {
-                id: "View/Appearance",
-                menu: Some("View"),
-                children,
-                ..
-            } if !nested => {
-                let child_ids: Vec<&str> = children
-                    .iter()
-                    .filter_map(|c| match c {
-                        MenuNode::Action { id, .. } => Some(*id),
-                        _ => None,
-                    })
-                    .collect();
-                child_ids
-                    == [
-                        "View/Appearance/System",
-                        "View/Appearance/Light",
-                        "View/Appearance/Dark",
-                    ]
-            }
-            _ => false,
-        }));
+        // Linux exposes Settings + Quit in File, standard Edit items, F11 fullscreen, Ctrl+PageUp/Down tabs, and Help > About.
+        let linux_specs = menu_specs_for(MenuContext::for_launcher(ColorScheme::Dark), KeyPlatform::Linux);
+        let mut linux_flat = Vec::new();
+        collect_nodes(&linux_specs, &mut linux_flat, false);
+        let has_linux_item = |target_id: &str, expected_shortcut: Option<&str>| {
+            linux_flat.iter().any(|(node, _)| matches!(
+                node,
+                MenuNode::Action { id, shortcut_text, .. }
+                    if *id == target_id && shortcut_text.as_deref() == expected_shortcut
+            ))
+        };
+        assert!(has_linux_item("File/Settings", Some("Ctrl+,")));
+        assert!(has_linux_item("File/Quit", Some("Ctrl+Q")));
+        assert!(has_linux_item("Edit/Undo", Some("Ctrl+Z")));
+        assert!(has_linux_item("Edit/Redo", Some("Ctrl+Shift+Z")));
+        assert!(has_linux_item("Edit/Cut", Some("Ctrl+X")));
+        assert!(has_linux_item("Edit/Copy", Some("Ctrl+C")));
+        assert!(has_linux_item("Edit/Paste", Some("Ctrl+V")));
+        assert!(has_linux_item("Edit/Delete", Some("Delete")));
+        assert!(has_linux_item("Edit/SelectAll", Some("Ctrl+A")));
+        assert!(has_linux_item("View/ToggleFullScreen", Some("F11")));
+        assert!(has_linux_item("Go/PreviousTab", Some("Ctrl+Page Up")));
+        assert!(has_linux_item("Go/NextTab", Some("Ctrl+Page Down")));
+        assert!(has_linux_item("Help/About", None));
+        assert!(
+            !linux_flat
+                .iter()
+                .any(|(node, nested)| !*nested && matches!(node, MenuNode::Action { menu: None, .. })),
+            "Linux menu bar must not contain unparented macOS App-menu items"
+        );
     }
 
     #[test]
-    fn action_for_key_maps_window_and_fullscreen_chords_without_extra_ctrl_bleed() {
-        let cmd = Mods {
+    fn action_for_key_maps_macos_and_linux_chords_cleanly() {
+        let bare_cmd = Mods {
             cmd: true,
             ..Mods::default()
         };
-        let cmd_shift = Mods {
+        let bare_cmd_shift = Mods {
             cmd: true,
             shift: true,
             ..Mods::default()
         };
-        let ctrl_cmd = Mods {
+        let linux_ctrl = Mods {
             cmd: true,
             ctrl: true,
             ..Mods::default()
         };
+        let linux_ctrl_shift = Mods {
+            cmd: true,
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+        let linux_ctrl_alt = Mods {
+            cmd: true,
+            ctrl: true,
+            alt: true,
+            ..Mods::default()
+        };
 
+        // Shared bare-cmd synthetic chords work on both platforms.
+        for platform in [KeyPlatform::Mac, KeyPlatform::Linux] {
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: bare_cmd }, platform),
+                Some(Action::CloseActiveTab)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: bare_cmd_shift }, platform),
+                Some(Action::CloseWindow)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('f'), mods: bare_cmd }, platform),
+                Some(Action::FocusFilter)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('f'), mods: bare_cmd_shift }, platform),
+                Some(Action::FormatSql)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('['), mods: bare_cmd_shift }, platform),
+                Some(Action::PrevTab)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command(']'), mods: bare_cmd_shift }, platform),
+                Some(Action::NextTab)
+            );
+        }
+
+        // Real Linux winit events set both `cmd` and `ctrl`.
+        assert!(is_primary_mod_on(linux_ctrl, KeyPlatform::Linux));
+        assert!(!is_primary_mod_on(
+            Mods { logo: true, ..Mods::default() },
+            KeyPlatform::Linux
+        ));
         assert_eq!(
-            action_for_key(&KeyEvent {
-                key: Key::Command('w'),
-                mods: cmd,
-            }),
-            Some(Action::CloseActiveTab)
+            action_for_key_on(&KeyEvent { key: Key::Enter, mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::RunCurrentQuery)
         );
         assert_eq!(
-            action_for_key(&KeyEvent {
-                key: Key::Command('w'),
-                mods: cmd_shift,
-            }),
-            Some(Action::CloseWindow)
+            action_for_key_on(&KeyEvent { key: Key::Enter, mods: linux_ctrl_shift }, KeyPlatform::Linux),
+            Some(Action::RunAllQueries)
         );
         assert_eq!(
-            action_for_key(&KeyEvent {
-                key: Key::Command('f'),
-                mods: cmd,
-            }),
-            Some(Action::FocusFilter)
+            action_for_key_on(&KeyEvent { key: Key::Command('k'), mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::OpenDatabasePicker)
         );
         assert_eq!(
-            action_for_key(&KeyEvent {
-                key: Key::Command('f'),
-                mods: cmd_shift,
-            }),
-            Some(Action::FormatSql)
+            action_for_key_on(&KeyEvent { key: Key::Command('k'), mods: linux_ctrl_shift }, KeyPlatform::Linux),
+            Some(Action::OpenConnectionSwitcher)
         );
         assert_eq!(
-            action_for_key(&KeyEvent {
-                key: Key::Command('['),
-                mods: cmd_shift,
-            }),
+            action_for_key_on(&KeyEvent { key: Key::Command('.'), mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::CancelQuery)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('.'), mods: linux_ctrl_alt }, KeyPlatform::Linux),
+            Some(Action::Disconnect)
+        );
+        assert_eq!(
+            action_for_key_on(
+                &KeyEvent { key: Key::Escape, mods: Mods { shift: true, ..Mods::default() } },
+                KeyPlatform::Linux,
+            ),
+            Some(Action::CancelQuery)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Function(11), mods: Mods::default() }, KeyPlatform::Linux),
+            Some(Action::ToggleFullScreen)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('q'), mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::PageUp, mods: linux_ctrl }, KeyPlatform::Linux),
             Some(Action::PrevTab)
         );
         assert_eq!(
-            action_for_key(&KeyEvent {
-                key: Key::Command(']'),
-                mods: cmd_shift,
-            }),
+            action_for_key_on(&KeyEvent { key: Key::PageDown, mods: linux_ctrl }, KeyPlatform::Linux),
             Some(Action::NextTab)
         );
-
-        if cfg!(target_os = "macos") {
-            assert_eq!(
-                action_for_key(&KeyEvent {
-                    key: Key::Command('f'),
-                    mods: ctrl_cmd,
-                }),
-                Some(Action::ToggleFullScreen)
-            );
-            assert_eq!(
-                action_for_key(&KeyEvent {
-                    key: Key::Command('t'),
-                    mods: ctrl_cmd,
-                }),
-                None
-            );
-            assert_eq!(
-                action_for_key(&KeyEvent {
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Tab, mods: linux_ctrl_shift }, KeyPlatform::Linux),
+            Some(Action::PrevTab)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Tab, mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::NextTab)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Function(5), mods: Mods::default() }, KeyPlatform::Linux),
+            Some(Action::ReloadWorkspace)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Function(4), mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::CloseActiveTab)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('b'), mods: linux_ctrl }, KeyPlatform::Linux),
+            Some(Action::ToggleSidebar)
+        );
+        // Super+Ctrl+W must not bleed into CloseActiveTab on Linux.
+        assert_eq!(
+            action_for_key_on(
+                &KeyEvent {
                     key: Key::Command('w'),
-                    mods: ctrl_cmd,
-                }),
-                None
-            );
-        }
+                    mods: Mods { cmd: true, ctrl: true, logo: true, ..Mods::default() },
+                },
+                KeyPlatform::Linux,
+            ),
+            None
+        );
+
+        // macOS-specific Ctrl+Cmd+F fullscreen and no Ctrl bleed on macOS.
+        let mac_ctrl_cmd = Mods {
+            cmd: true,
+            logo: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('f'), mods: mac_ctrl_cmd }, KeyPlatform::Mac),
+            Some(Action::ToggleFullScreen)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('t'), mods: mac_ctrl_cmd }, KeyPlatform::Mac),
+            None
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: mac_ctrl_cmd }, KeyPlatform::Mac),
+            None
+        );
     }
 
     #[test]
@@ -1227,31 +1636,38 @@ mod tests {
         s.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::Check);
         assert!(MenuContext::from_state(&s).can_check_updates);
 
-        // Ensure menu_specs reflects workspace flags dynamically.
-        let specs = menu_specs(ws_ctx);
-        let mut flat = Vec::new();
-        collect_nodes(&specs, &mut flat, false);
-        let find_item = |target_id: &str| {
-            flat.iter()
-                .find_map(|(node, _)| match node {
-                    MenuNode::Action {
-                        id,
-                        enabled,
-                        checked,
-                        ..
-                    } if *id == target_id => Some((*enabled, *checked)),
-                    _ => None,
-                })
-                .expect("menu item should exist")
-        };
-        assert_eq!(find_item("App/CheckForUpdates"), (true, false));
-        assert_eq!(find_item("View/ToggleSidebar"), (true, true));
-        assert_eq!(find_item("View/ToggleConsole"), (true, true));
-        assert_eq!(find_item("View/ToggleInspector"), (true, false));
-        assert_eq!(find_item("View/Appearance/Light"), (true, true));
-        assert_eq!(find_item("View/Appearance/Dark"), (true, false));
-        assert_eq!(find_item("Connection/Edit"), (true, false));
-        assert_eq!(find_item("Go/Launcher"), (true, false));
+        // Ensure menu_specs_for reflects workspace flags dynamically on both macOS and Linux.
+        for platform in [KeyPlatform::Mac, KeyPlatform::Linux] {
+            let specs = menu_specs_for(ws_ctx, platform);
+            let mut flat = Vec::new();
+            collect_nodes(&specs, &mut flat, false);
+            let find_item = |target_id: &str| {
+                flat.iter()
+                    .find_map(|(node, _)| match node {
+                        MenuNode::Action {
+                            id,
+                            enabled,
+                            checked,
+                            ..
+                        } if *id == target_id => Some((*enabled, *checked)),
+                        _ => None,
+                    })
+                    .expect("menu item should exist")
+            };
+            if platform == KeyPlatform::Mac {
+                assert_eq!(find_item("App/CheckForUpdates"), (true, false));
+            } else {
+                assert_eq!(find_item("File/Settings"), (true, false));
+                assert_eq!(find_item("File/Quit"), (true, false));
+            }
+            assert_eq!(find_item("View/ToggleSidebar"), (true, true));
+            assert_eq!(find_item("View/ToggleConsole"), (true, true));
+            assert_eq!(find_item("View/ToggleInspector"), (true, false));
+            assert_eq!(find_item("View/Appearance/Light"), (true, true));
+            assert_eq!(find_item("View/Appearance/Dark"), (true, false));
+            assert_eq!(find_item("Connection/Edit"), (true, false));
+            assert_eq!(find_item("Go/Launcher"), (true, false));
+        }
     }
 
     #[test]
