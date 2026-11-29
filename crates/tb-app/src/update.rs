@@ -24,7 +24,10 @@ impl Default for UpdateUiState {
     fn default() -> Self {
         Self {
             snapshot: UpdateSnapshot::default(),
-            running_version: env!("CARGO_PKG_VERSION").to_owned(),
+            running_version: option_env!("TABLEBRICKS_VERSION")
+                .filter(|v| !v.is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_owned(),
             notes_expanded: false,
             manual_check_pending: false,
             dismissed_os_warning: false,

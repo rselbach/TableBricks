@@ -33,6 +33,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      linux_pkg_version: ${{ steps.resolve.outputs.linux_pkg_version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
     steps:
       - name: Checkout
@@ -61,17 +62,30 @@ jobs:
           fi
 
           prerelease="false"
+          linux_pkg_version="${version}"
           if [[ "${version}" == *-* ]]; then
             prerelease="true"
+            base="${version%%-*}"
+            pre="${version#*-}"
+            pre="${pre//-/.}"
+            linux_pkg_version="${base}~${pre}"
           fi
 
           {
             echo "version=${version}"
+            echo "linux_pkg_version=${linux_pkg_version}"
             echo "prerelease=${prerelease}"
           } >>"${GITHUB_OUTPUT}"
 
       - name: Lint release scripts
-        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh
+        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh scripts/package-linux.sh
+
+      - name: Validate Linux desktop and AppStream metadata
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+          desktop-file-validate packaging/linux/com.rselbach.tablebricks.desktop
+          appstreamcli validate --no-net packaging/linux/com.rselbach.tablebricks.metainfo.xml
 
       - name: Check feed verification script
         run: python3 -m py_compile scripts/verify-published-feeds.py
@@ -270,27 +284,103 @@ jobs:
             security delete-keychain "${SIGNING_KEYCHAIN_PATH}" || true
           fi
 
+  build-linux:
+    name: Build Linux DEB and RPM (${{ matrix.arch }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            rpm_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            rpm_arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm dpkg-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-release-rust-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and package DEB and RPM
+        run: |
+          scripts/package-linux.sh \
+            --version "${{ needs.check.outputs.version }}" \
+            --release 1
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tablebricks-linux-${{ matrix.arch }}
+          path: |
+            build/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb
+            build/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb.sha256
+            build/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm
+            build/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm.sha256
+          retention-days: 7
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [check, build-macos]
+    needs: [check, build-macos, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download release artifacts
+      - name: Download macOS release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: tablebricks-macos-arm64
           path: release
 
+      - name: Download Linux amd64 release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tablebricks-linux-amd64
+          path: release
+
+      - name: Download Linux arm64 release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tablebricks-linux-arm64
+          path: release
+
       - name: Verify checksums
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          LINUX_PKG_VERSION: ${{ needs.check.outputs.linux_pkg_version }}
         run: |
           (
             cd release
-            sha256sum -c "TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip.sha256"
-            sha256sum -c "TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg.sha256"
+            sha256sum -c "TableBricks-${VERSION}-macos-arm64.zip.sha256"
+            sha256sum -c "TableBricks-${VERSION}-macos-arm64.dmg.sha256"
+            sha256sum -c "tablebricks_${LINUX_PKG_VERSION}_amd64.deb.sha256"
+            sha256sum -c "tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm.sha256"
+            sha256sum -c "tablebricks_${LINUX_PKG_VERSION}_arm64.deb.sha256"
+            sha256sum -c "tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm.sha256"
           )
 
       - name: Create GitHub Release
@@ -305,6 +395,14 @@ jobs:
             release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip.sha256
             release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg
             release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg.sha256
+            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_amd64.deb
+            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_amd64.deb.sha256
+            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.x86_64.rpm
+            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.x86_64.rpm.sha256
+            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_arm64.deb
+            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_arm64.deb.sha256
+            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.aarch64.rpm
+            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.aarch64.rpm.sha256
 
   update-feed:
     name: Sign and verify update feed

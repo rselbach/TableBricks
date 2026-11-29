@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.rselbach.tablebricks</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>TableBricks</name>
+  <summary>Native SQL client for PostgreSQL, MySQL, and SQLite</summary>
+  <description>
+    <p>
+      TableBricks is a fast, native desktop SQL client for inspecting schemas,
+      browsing and editing table data, and running queries against PostgreSQL,
+      MySQL, and SQLite databases.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.rselbach.tablebricks.desktop</launchable>
+  <url type="homepage">https://github.com/rselbach/TableBricks</url>
+  <url type="bugtracker">https://github.com/rselbach/TableBricks/issues</url>
+  <developer id="com.rselbach">
+    <name>Roberto Selbach</name>
+  </developer>
+  <categories>
+    <category>Development</category>
+    <category>Database</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>

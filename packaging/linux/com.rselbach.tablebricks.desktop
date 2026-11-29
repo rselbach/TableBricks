@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TableBricks
+GenericName=SQL Client
+Comment=Native SQL client for PostgreSQL, MySQL, and SQLite
+Exec=/usr/bin/tablebricks
+Icon=com.rselbach.tablebricks
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;database;postgres;postgresql;mysql;sqlite;query;
+StartupNotify=true
+StartupWMClass=com.rselbach.tablebricks

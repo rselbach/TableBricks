@@ -25,7 +25,14 @@ jobs:
           persist-credentials: false
 
       - name: Lint release scripts
-        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh
+        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh scripts/package-linux.sh
+
+      - name: Validate Linux desktop and AppStream metadata
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+          desktop-file-validate packaging/linux/com.rselbach.tablebricks.desktop
+          appstreamcli validate --no-net packaging/linux/com.rselbach.tablebricks.metainfo.xml
 
       - name: Verify feed scripts
         run: |
@@ -75,6 +82,34 @@ jobs:
         with:
           shared-key: ci-macos-rust
           env-vars: MACOSX_DEPLOYMENT_TARGET
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Lint and test
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
+  test-linux:
+    name: Clippy and test workspace (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-linux-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lint and test

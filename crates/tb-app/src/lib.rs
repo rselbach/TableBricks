@@ -36,6 +36,7 @@ pub fn run() {
         .map(|settings| state::appearance_from_pref(settings.appearance))
         .unwrap_or(ColorScheme::System);
 
+    rune::set_app_id("com.rselbach.tablebricks");
     platform::configure_labels();
 
     let base = App::new(spec)
