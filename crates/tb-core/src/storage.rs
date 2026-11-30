@@ -182,6 +182,8 @@ pub struct AppSettings {
     pub appearance: AppearancePreference,
     #[serde(default = "default_record_query_history")]
     pub record_query_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_rail_width: Option<u16>,
 }
 
 const fn default_settings_version() -> u32 {
@@ -198,6 +200,7 @@ impl Default for AppSettings {
             version: SETTINGS_SCHEMA_VERSION,
             appearance: AppearancePreference::System,
             record_query_history: true,
+            session_rail_width: None,
         }
     }
 }

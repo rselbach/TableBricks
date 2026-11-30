@@ -12,7 +12,8 @@ use tb_app::platform::{Action, dispatch_action};
 use tb_app::scenes::{reset_to_sample_state, sample_store_data};
 use tb_app::state::{
     AppState, CONSOLE_DEFAULT_HEIGHT, CONSOLE_MIN_HEIGHT, CONSOLE_MIN_STAGE_HEIGHT, ConnectionState,
-    ConsoleLogEntry, OverlayState, PickerKind, RowKey, Screen, SessionState, SidebarTab, TableViewMode,
+    ConsoleLogEntry, OverlayState, PickerKind, RowKey, SESSION_RAIL_DEFAULT_WIDTH, SESSION_RAIL_MAX_WIDTH,
+    SESSION_RAIL_MIN_WIDTH, Screen, SessionState, SidebarTab, TableViewMode,
 };
 use tb_app::views;
 use tb_app::worker::{CredentialBackend, SessionConnector, WorkerBridge, WorkerCmd};
@@ -11618,7 +11619,7 @@ fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_
 }
 
 #[test]
-fn multi_session_rail_click_conduit_hover_close_dirty_guard_and_shortcuts() {
+fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-multi-session-dark");
     rt.frame(0.0);
@@ -11632,9 +11633,76 @@ fn multi_session_rail_click_conduit_hover_close_dirty_guard_and_shortcuts() {
     assert_eq!(rt.state.screen, Screen::Workspace(sid1));
     assert!(rt.find("session-rail").is_some());
     assert!(
-        rt.find("session-rail-conduit").is_some(),
-        "L-conduit must mount after layout pass"
+        rt.find("session-rail-conduit").is_none(),
+        "vertical top-to-bottom conduit line must not render"
     );
+    assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_DEFAULT_WIDTH);
+    assert_eq!(rt.state.session_rail_width, SESSION_RAIL_DEFAULT_WIDTH);
+
+    // Drag right-edge grip wider by +80pt to reveal full database names.
+    let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx + 80.0, gy);
+    rt.pointer_up(gx + 80.0, gy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.session_rail_width, 240.0);
+    assert_eq!(element_rect(&rt, "session-rail")[2], 240.0);
+
+    // Drag left past min width: clamps to compact mode (72pt) and still reveals close on hover.
+    let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 250.0, gy);
+    rt.pointer_up(gx - 250.0, gy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.session_rail_width, SESSION_RAIL_MIN_WIDTH);
+    assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_MIN_WIDTH);
+
+    let (cx_item, cy_item) = rt.find("session-rail/item/2").expect("compact session 2 item");
+    rt.pointer_move(cx_item, cy_item);
+    rt.frame(0.0);
+    rt.frame(0.3);
+    assert!(
+        rt.presented("session-rail/close/2").expect("compact close 2 visible").1 > 0.9,
+        "close button should still reveal cleanly in compact mode"
+    );
+    rt.pointer_leave();
+    rt.frame(0.0);
+    rt.frame(0.3);
+    assert!(
+        rt.presented("session-rail/close/2").expect("close 2 faded out").1 < 0.01,
+        "close button should fade back out once pointer leaves"
+    );
+
+    // Drag far right: clamps to max width (300pt).
+    let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx + 500.0, gy);
+    rt.pointer_up(gx + 500.0, gy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.session_rail_width, SESSION_RAIL_MAX_WIDTH);
+    assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_MAX_WIDTH);
+
+    // Pressing Escape mid-drag cancels and restores previous rail width.
+    let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 100.0, gy);
+    rt.frame(0.0);
+    assert_ne!(rt.state.session_rail_width, SESSION_RAIL_MAX_WIDTH);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.pointer_up(gx - 100.0, gy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.session_rail_width, SESSION_RAIL_MAX_WIDTH);
+
+    // Double-clicking the resize grip resets to default expanded width.
+    let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.05);
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.session_rail_width, SESSION_RAIL_DEFAULT_WIDTH);
+    assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_DEFAULT_WIDTH);
 
     // Resize active sidebar pane and click Session 3 in rail: pane width and open state must sync.
     rt.update(|s, _| {

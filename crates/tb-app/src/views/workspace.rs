@@ -32,8 +32,10 @@ pub fn build(
 
     let sid = session.id;
     let show_rail = s.sessions.len() > 1;
+    let window_w = cx.window_layout("workspace-root").map_or(1280.0, |r| r[2]);
+    let rail_w = s.clamped_session_rail_width(window_w);
     let split_inset = if show_rail {
-        (cx.titlebar_inset() - session_rail::RAIL_WIDTH).max(0.0)
+        (cx.titlebar_inset() - rail_w).max(0.0)
     } else {
         cx.titlebar_inset()
     };
@@ -66,7 +68,7 @@ pub fn build(
         .build(k);
 
     let body = if show_rail {
-        let rail = session_rail::build(s, sid, k, cx, layer);
+        let rail = session_rail::build(s, sid, rail_w, window_w, k, cx, layer);
         row()
             .key("workspace-shell-row")
             .w_full()

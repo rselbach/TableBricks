@@ -37,6 +37,11 @@ pub const STATUS_NOTICE_DURATION_SECS: f64 = 4.0;
 pub const STATUS_NOTICE_ERROR_DURATION_SECS: f64 = 6.0;
 pub const STATUS_NOTICE_LEAVE_GRACE_SECS: f64 = 1.5;
 
+pub const SESSION_RAIL_MIN_WIDTH: f32 = 72.0;
+pub const SESSION_RAIL_DEFAULT_WIDTH: f32 = 160.0;
+pub const SESSION_RAIL_MAX_WIDTH: f32 = 300.0;
+pub const SESSION_RAIL_EXPANDED_THRESHOLD: f32 = 118.0;
+
 /// Countdown state for the transient status toast banner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatusNoticeTimer {
@@ -2136,6 +2141,8 @@ pub struct AppState {
     pub pending_credential_deletes: HashSet<ConnectionId>,
     pub sessions: HashMap<SessionId, SessionState>,
     pub session_order: Vec<SessionId>,
+    pub session_rail_width: f32,
+    pub session_rail_drag_saved_width: Option<f32>,
     pub rail_hovered_session: Option<SessionId>,
     pub rail_context_menu: Option<(SessionId, PointerPress)>,
     pub screen: Screen,
@@ -2243,6 +2250,8 @@ impl AppState {
             pending_credential_deletes: HashSet::new(),
             sessions: HashMap::new(),
             session_order: Vec::new(),
+            session_rail_width: SESSION_RAIL_DEFAULT_WIDTH,
+            session_rail_drag_saved_width: None,
             rail_hovered_session: None,
             rail_context_menu: None,
             screen: Screen::Launcher,
@@ -2595,6 +2604,72 @@ impl AppState {
     pub fn reset_console_height(&mut self, id: SessionId) {
         if let Some(session) = self.sessions.get_mut(&id) {
             session.reset_console_height();
+        }
+    }
+
+    pub fn session_rail_max_width(window_w: f32) -> f32 {
+        if window_w.is_finite() && window_w > 0.0 {
+            (window_w * 0.35)
+                .floor()
+                .clamp(SESSION_RAIL_MIN_WIDTH, SESSION_RAIL_MAX_WIDTH)
+        } else {
+            SESSION_RAIL_MAX_WIDTH
+        }
+    }
+
+    pub fn clamped_session_rail_width(&self, window_w: f32) -> f32 {
+        let max_w = Self::session_rail_max_width(window_w);
+        if self.session_rail_width.is_finite() {
+            self.session_rail_width
+                .round()
+                .clamp(SESSION_RAIL_MIN_WIDTH, max_w)
+        } else {
+            SESSION_RAIL_DEFAULT_WIDTH.clamp(SESSION_RAIL_MIN_WIDTH, max_w)
+        }
+    }
+
+    pub fn begin_session_rail_drag(&mut self) {
+        self.session_rail_drag_saved_width = Some(self.session_rail_width);
+        self.rail_hovered_session = None;
+    }
+
+    pub fn cancel_session_rail_drag(&mut self) {
+        if let Some(saved) = self.session_rail_drag_saved_width.take() {
+            self.session_rail_width = saved;
+        }
+    }
+
+    pub fn finish_session_rail_drag(&mut self) {
+        let saved = self.session_rail_drag_saved_width.take();
+        if saved.is_none_or(|prev| (prev - self.session_rail_width).abs() > f32::EPSILON)
+            && self.settings_save_error.is_none()
+        {
+            self.persist_settings();
+        }
+    }
+
+    pub fn set_session_rail_width(&mut self, width: f32, window_w: f32) {
+        if width.is_finite() {
+            let max_w = Self::session_rail_max_width(window_w);
+            self.session_rail_width = width.round().clamp(SESSION_RAIL_MIN_WIDTH, max_w);
+        }
+    }
+
+    pub fn step_session_rail_width(&mut self, delta: f32, window_w: f32) {
+        if delta.is_finite() {
+            let next = self.clamped_session_rail_width(window_w) + delta;
+            self.set_session_rail_width(next, window_w);
+            if self.settings_save_error.is_none() {
+                self.persist_settings();
+            }
+        }
+    }
+
+    pub fn reset_session_rail_width(&mut self) {
+        self.session_rail_width = SESSION_RAIL_DEFAULT_WIDTH;
+        self.session_rail_drag_saved_width = None;
+        if self.settings_save_error.is_none() {
+            self.persist_settings();
         }
     }
 
@@ -8201,6 +8276,10 @@ impl AppState {
             Ok(settings) => {
                 self.appearance = appearance_from_pref(settings.appearance);
                 self.record_query_history = settings.record_query_history;
+                if let Some(width) = settings.session_rail_width {
+                    self.session_rail_width =
+                        f32::from(width).clamp(SESSION_RAIL_MIN_WIDTH, SESSION_RAIL_MAX_WIDTH);
+                }
                 self.settings_save_error = None;
             }
             Err(err) => {
@@ -8229,6 +8308,11 @@ impl AppState {
         let settings = AppSettings {
             appearance: pref_from_appearance(self.appearance),
             record_query_history: self.record_query_history,
+            session_rail_width: Some(
+                self.session_rail_width
+                    .round()
+                    .clamp(SESSION_RAIL_MIN_WIDTH, SESSION_RAIL_MAX_WIDTH) as u16,
+            ),
             ..AppSettings::default()
         };
         match store.save(&settings) {

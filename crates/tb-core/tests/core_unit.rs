@@ -206,6 +206,7 @@ fn settings_store_roundtrip_and_missing_file_defaults() {
     assert_eq!(initial, AppSettings::default());
     assert_eq!(initial.appearance, AppearancePreference::System);
     assert!(initial.record_query_history);
+    assert_eq!(initial.session_rail_width, None);
 
     for appearance in [
         AppearancePreference::Light,
@@ -215,6 +216,7 @@ fn settings_store_roundtrip_and_missing_file_defaults() {
         let settings = AppSettings {
             appearance,
             record_query_history: false,
+            session_rail_width: Some(210),
             ..AppSettings::default()
         };
         store.save(&settings).expect("atomic save succeeds");
@@ -226,12 +228,14 @@ fn settings_store_roundtrip_and_missing_file_defaults() {
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid settings json");
     assert_eq!(parsed["appearance"], "system");
     assert_eq!(parsed["record_query_history"], false);
+    assert_eq!(parsed["session_rail_width"], 210);
 
-    // Legacy settings.json without `record_query_history` must default to enabled.
+    // Legacy settings.json without `record_query_history` or `session_rail_width` must load defaults.
     atomic_write_bytes(store.path(), br#"{"version":1,"appearance":"dark"}"#).expect("write legacy settings");
     let legacy = store.load().expect("load legacy settings");
     assert_eq!(legacy.appearance, AppearancePreference::Dark);
     assert!(legacy.record_query_history);
+    assert_eq!(legacy.session_rail_width, None);
 }
 
 #[test]
