@@ -449,3 +449,40 @@ fn macos_info_plist_contains_native_about_panel_metadata() {
         assert!(!value.is_empty(), "empty Info.plist value for {key}");
     }
 }
+
+#[test]
+fn macos_info_plist_disables_rune_concurrent_symbol_prewarm() {
+    // Workaround for an upstream Rune bug (`rune::platform::macos::launch::begin` spawning
+    // `NSImage.imageWithSystemSymbolName:` on a background thread concurrently with
+    // `NSApplication.sharedApplication`), which causes macOS WindowServer/Dock to flag
+    // TableBricks as "Application Not Responding" even while the app runs normally.
+    let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/macos/Info.plist");
+    let contents = fs::read_to_string(&plist_path).expect("read Info.plist");
+
+    let env_idx = contents
+        .find("<key>LSEnvironment</key>")
+        .expect("missing LSEnvironment in Info.plist");
+    let after_env = &contents[env_idx..];
+    let dict_start = after_env
+        .find("<dict>")
+        .expect("missing <dict> for LSEnvironment")
+        + "<dict>".len();
+    let dict_end = after_env[dict_start..]
+        .find("</dict>")
+        .expect("unterminated <dict> for LSEnvironment");
+    let env_dict = &after_env[dict_start..dict_start + dict_end];
+
+    let key_tag = "<key>RUNE_LAUNCH_PLAIN</key>";
+    let key_idx = env_dict
+        .find(key_tag)
+        .expect("missing RUNE_LAUNCH_PLAIN in LSEnvironment");
+    let rest = &env_dict[key_idx + key_tag.len()..];
+    let start = rest
+        .find("<string>")
+        .expect("missing <string> value for RUNE_LAUNCH_PLAIN")
+        + "<string>".len();
+    let end = rest[start..]
+        .find("</string>")
+        .expect("unterminated <string> value for RUNE_LAUNCH_PLAIN");
+    assert_eq!(rest[start..start + end].trim(), "1");
+}
