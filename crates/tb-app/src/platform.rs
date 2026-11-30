@@ -1634,23 +1634,25 @@ mod tests {
         );
 
         let mac_cmd_alt = Mods {
-            cmd: true,
+            cmd: cfg!(target_os = "macos"),
             logo: true,
             alt: true,
             ..Mods::default()
         };
-        assert_eq!(
-            action_for_key_on(&KeyEvent { key: Key::Command('['), mods: mac_cmd_alt }, KeyPlatform::Mac),
-            Some(Action::PrevSession)
-        );
-        assert_eq!(
-            action_for_key_on(&KeyEvent { key: Key::Command(']'), mods: mac_cmd_alt }, KeyPlatform::Mac),
-            Some(Action::NextSession)
-        );
-        assert_eq!(
-            action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: mac_cmd_alt }, KeyPlatform::Mac),
-            Some(Action::CloseSession)
-        );
+        for (mods, platform) in [(mac_cmd_alt, KeyPlatform::Mac), (linux_ctrl_alt, KeyPlatform::Linux)] {
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('['), mods }, platform),
+                Some(Action::PrevSession)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command(']'), mods }, platform),
+                Some(Action::NextSession)
+            );
+            assert_eq!(
+                action_for_key_on(&KeyEvent { key: Key::Command('w'), mods }, platform),
+                Some(Action::CloseSession)
+            );
+        }
     }
 
     #[test]
