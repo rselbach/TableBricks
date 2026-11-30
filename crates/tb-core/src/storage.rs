@@ -4,6 +4,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use chrono::Utc;
 use directories::ProjectDirs;
@@ -15,6 +16,152 @@ use crate::ids::ConnectionId;
 
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+const APP_QUALIFIER: &str = "com";
+const APP_ORGANIZATION: &str = "rselbach";
+const APP_NAME: &str = "tablebricks";
+
+pub(crate) fn project_dirs() -> Option<ProjectDirs> {
+    ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)
+}
+
+fn legacy_project_dirs() -> Option<ProjectDirs> {
+    ProjectDirs::from("dev", "tablebricks", "TableBricks")
+}
+
+/// Returns the platform configuration directory (`com.rselbach.tablebricks` on macOS).
+pub fn config_dir() -> Option<PathBuf> {
+    project_dirs().map(|d| d.config_dir().to_path_buf())
+}
+
+/// Returns the platform local data directory (`com.rselbach.tablebricks` on macOS).
+pub fn data_local_dir() -> Option<PathBuf> {
+    project_dirs().map(|d| d.data_local_dir().to_path_buf())
+}
+
+/// Migrates configuration and local data from the legacy `dev.tablebricks.TableBricks`
+/// directories to `com.rselbach.tablebricks` once per process without overwriting newer files.
+pub fn migrate_legacy_storage() {
+    static MIGRATED: Once = Once::new();
+    MIGRATED.call_once(|| {
+        let (Some(legacy), Some(current)) = (legacy_project_dirs(), project_dirs()) else {
+            return;
+        };
+        migrate_legacy_dir(legacy.config_dir(), current.config_dir());
+        if legacy.data_local_dir() != legacy.config_dir()
+            || current.data_local_dir() != current.config_dir()
+        {
+            migrate_legacy_dir(legacy.data_local_dir(), current.data_local_dir());
+        }
+    });
+}
+
+fn path_exists_or_symlink(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn migrate_legacy_dir(legacy: &Path, target: &Path) {
+    if legacy == target {
+        return;
+    }
+    let Ok(legacy_meta) = fs::symlink_metadata(legacy) else {
+        return;
+    };
+    let legacy_is_symlink = legacy_meta.file_type().is_symlink();
+    if !legacy_meta.is_dir() && !legacy_is_symlink {
+        return;
+    }
+
+    match fs::symlink_metadata(target) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
+            if fs::rename(legacy, target).is_ok() {
+                return;
+            }
+        }
+        Err(_) => return,
+        Ok(_) => {}
+    }
+
+    if legacy_is_symlink {
+        return;
+    }
+
+    if fs::metadata(target).is_ok_and(|m| m.is_dir()) {
+        merge_legacy_entries(legacy, target);
+        drop(fs::remove_dir(legacy));
+    }
+}
+
+fn merge_legacy_entries(legacy: &Path, target: &Path) {
+    let Ok(entries) = fs::read_dir(legacy) else {
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        if file_name == "history.db-wal" || file_name == "history.db-shm" {
+            continue;
+        }
+        if file_name == "history.db" {
+            migrate_sqlite_group(legacy, target);
+            continue;
+        }
+        let legacy_path = entry.path();
+        let target_path = target.join(&file_name);
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if !path_exists_or_symlink(&target_path) {
+                drop(fs::rename(&legacy_path, &target_path));
+            } else if fs::metadata(&target_path).is_ok_and(|m| m.is_dir()) {
+                merge_legacy_entries(&legacy_path, &target_path);
+                drop(fs::remove_dir(&legacy_path));
+            }
+        } else if !path_exists_or_symlink(&target_path) {
+            drop(fs::rename(&legacy_path, &target_path));
+        }
+    }
+}
+
+fn migrate_sqlite_group(legacy: &Path, target: &Path) {
+    const DB_FILES: [&str; 3] = ["history.db", "history.db-wal", "history.db-shm"];
+    if DB_FILES.iter().any(|name| path_exists_or_symlink(&target.join(name))) {
+        return;
+    }
+    let legacy_db = legacy.join("history.db");
+    let target_db = target.join("history.db");
+    if fs::rename(&legacy_db, &target_db).is_err() {
+        return;
+    }
+    let legacy_wal = legacy.join("history.db-wal");
+    let target_wal = target.join("history.db-wal");
+    let moved_wal = if path_exists_or_symlink(&legacy_wal) {
+        if fs::rename(&legacy_wal, &target_wal).is_err() {
+            drop(fs::rename(&target_db, &legacy_db));
+            return;
+        }
+        true
+    } else {
+        false
+    };
+    let legacy_shm = legacy.join("history.db-shm");
+    let target_shm = target.join("history.db-shm");
+    if path_exists_or_symlink(&legacy_shm) && fs::rename(&legacy_shm, &target_shm).is_err() {
+        if moved_wal {
+            drop(fs::rename(&target_wal, &legacy_wal));
+        }
+        drop(fs::rename(&target_db, &legacy_db));
+    }
+}
 
 /// Persisted theme appearance preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -189,8 +336,7 @@ pub struct ConnectionStore {
 impl ConnectionStore {
     /// Resolves the platform configuration file path (`connections.json`).
     pub fn default_path() -> Result<PathBuf, StorageError> {
-        let dirs = ProjectDirs::from("dev", "tablebricks", "TableBricks").ok_or(StorageError::NoConfigDir)?;
-        Ok(dirs.config_dir().join("connections.json"))
+        Ok(config_dir().ok_or(StorageError::NoConfigDir)?.join("connections.json"))
     }
 
     /// Opens a store backed by the given path (used for custom paths and isolated tests).
@@ -290,8 +436,7 @@ pub struct SettingsStore {
 impl SettingsStore {
     /// Resolves the platform settings file path (`settings.json`).
     pub fn default_path() -> Result<PathBuf, StorageError> {
-        let dirs = ProjectDirs::from("dev", "tablebricks", "TableBricks").ok_or(StorageError::NoConfigDir)?;
-        Ok(dirs.config_dir().join("settings.json"))
+        Ok(config_dir().ok_or(StorageError::NoConfigDir)?.join("settings.json"))
     }
 
     /// Opens a store backed by the given path (used for custom paths and isolated tests).
@@ -573,4 +718,183 @@ pub enum StorageError {
     Parse(String),
     #[error("failed to serialize connections data: {0}")]
     Serialize(String),
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_dirs_match_bundle_id_convention() {
+        let cfg = config_dir().expect("config_dir");
+        let data = data_local_dir().expect("data_local_dir");
+        #[cfg(target_os = "macos")]
+        {
+            let suffix = Path::new("Library/Application Support/com.rselbach.tablebricks");
+            assert!(cfg.ends_with(suffix), "unexpected macOS config_dir: {}", cfg.display());
+            assert!(data.ends_with(suffix), "unexpected macOS data_local_dir: {}", data.display());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(cfg.ends_with("tablebricks"), "unexpected Linux config_dir: {}", cfg.display());
+            assert!(data.ends_with("tablebricks"), "unexpected Linux data_local_dir: {}", data.display());
+        }
+    }
+
+    #[test]
+    fn migrate_legacy_dir_moves_full_directory_when_target_missing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let legacy = root.path().join("dev.tablebricks.TableBricks");
+        let target = root.path().join("nested/com.rselbach.tablebricks");
+        fs::create_dir_all(legacy.join("updates")).expect("create legacy updates");
+        fs::write(legacy.join("connections.json"), b"{}").expect("write connections");
+        fs::write(legacy.join("settings.json"), b"{}").expect("write settings");
+        fs::write(legacy.join("history.db"), b"sqlite-main").expect("write db");
+        fs::write(legacy.join("history.db-wal"), b"sqlite-wal").expect("write wal");
+        fs::write(legacy.join("history.db-shm"), b"sqlite-shm").expect("write shm");
+        fs::write(legacy.join("updates/updater.json"), b"{}").expect("write updater");
+
+        migrate_legacy_dir(&legacy, &target);
+
+        assert!(!legacy.exists(), "legacy directory should be moved away");
+        assert!(target.join("connections.json").is_file());
+        assert!(target.join("settings.json").is_file());
+        assert_eq!(fs::read(target.join("history.db")).expect("db"), b"sqlite-main");
+        assert_eq!(fs::read(target.join("history.db-wal")).expect("wal"), b"sqlite-wal");
+        assert_eq!(fs::read(target.join("history.db-shm")).expect("shm"), b"sqlite-shm");
+        assert!(target.join("updates/updater.json").is_file());
+    }
+
+    #[test]
+    fn migrate_legacy_dir_merges_without_overwriting_existing_files_or_splitting_wal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let legacy = root.path().join("dev.tablebricks.TableBricks");
+        let target = root.path().join("com.rselbach.tablebricks");
+        fs::create_dir_all(legacy.join("updates")).expect("create legacy updates");
+        fs::create_dir_all(&target).expect("create target");
+
+        fs::write(legacy.join("settings.json"), b"old-settings").expect("write legacy settings");
+        fs::write(legacy.join("connections.json"), b"legacy-connections").expect("write legacy connections");
+        fs::write(legacy.join("updates/updater.json"), b"legacy-updater").expect("write legacy updater");
+        fs::write(legacy.join("history.db-wal"), b"old-wal").expect("write orphan wal");
+        fs::write(legacy.join("history.db-shm"), b"old-shm").expect("write orphan shm");
+
+        fs::write(target.join("settings.json"), b"new-settings").expect("write target settings");
+        fs::write(target.join("history.db"), b"new-db").expect("write target db");
+
+        migrate_legacy_dir(&legacy, &target);
+
+        assert_eq!(
+            fs::read(target.join("settings.json")).expect("read target settings"),
+            b"new-settings"
+        );
+        assert_eq!(
+            fs::read(target.join("connections.json")).expect("read migrated connections"),
+            b"legacy-connections"
+        );
+        assert_eq!(
+            fs::read(target.join("updates/updater.json")).expect("read migrated updater"),
+            b"legacy-updater"
+        );
+        assert!(
+            legacy.join("settings.json").is_file(),
+            "conflicting legacy file should remain untouched"
+        );
+        assert!(!target.join("history.db-wal").exists(), "legacy WAL must not attach to target db");
+        assert!(!target.join("history.db-shm").exists(), "legacy SHM must not attach to target db");
+        assert!(legacy.join("history.db-wal").is_file());
+        assert!(legacy.join("history.db-shm").is_file());
+
+        // Also test when legacy has all three SQLite files and target already has history.db.
+        let legacy2 = root.path().join("legacy2");
+        let target2 = root.path().join("target2");
+        fs::create_dir_all(&legacy2).expect("legacy2");
+        fs::create_dir_all(&target2).expect("target2");
+        fs::write(legacy2.join("history.db"), b"old-db").expect("old-db");
+        fs::write(legacy2.join("history.db-wal"), b"old-wal").expect("old-wal");
+        fs::write(legacy2.join("history.db-shm"), b"old-shm").expect("old-shm");
+        fs::write(target2.join("history.db"), b"new-db").expect("new-db");
+
+        migrate_legacy_dir(&legacy2, &target2);
+
+        assert_eq!(fs::read(target2.join("history.db")).expect("target2 db"), b"new-db");
+        assert!(!target2.join("history.db-wal").exists());
+        assert!(!target2.join("history.db-shm").exists());
+        assert!(legacy2.join("history.db").is_file());
+        assert!(legacy2.join("history.db-wal").is_file());
+        assert!(legacy2.join("history.db-shm").is_file());
+
+        // When target has no history.db files, all three move together.
+        let legacy3 = root.path().join("legacy3");
+        let target3 = root.path().join("target3");
+        fs::create_dir_all(&legacy3).expect("legacy3");
+        fs::create_dir_all(&target3).expect("target3");
+        fs::write(legacy3.join("history.db"), b"db3").expect("db3");
+        fs::write(legacy3.join("history.db-wal"), b"wal3").expect("wal3");
+        fs::write(legacy3.join("history.db-shm"), b"shm3").expect("shm3");
+
+        migrate_legacy_dir(&legacy3, &target3);
+
+        assert_eq!(fs::read(target3.join("history.db")).expect("target3 db"), b"db3");
+        assert_eq!(fs::read(target3.join("history.db-wal")).expect("target3 wal"), b"wal3");
+        assert_eq!(fs::read(target3.join("history.db-shm")).expect("target3 shm"), b"shm3");
+        assert!(!legacy3.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_legacy_dir_handles_symlinks_safely() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let external = root.path().join("dotfiles-config");
+        fs::create_dir_all(&external).expect("create external");
+        fs::write(external.join("settings.json"), b"external").expect("write external settings");
+
+        // When target is missing, symlinked legacy dir is renamed to target.
+        let legacy_absent = root.path().join("legacy-symlink-absent");
+        let target_absent = root.path().join("target-symlink-absent");
+        symlink(&external, &legacy_absent).expect("create symlink");
+        migrate_legacy_dir(&legacy_absent, &target_absent);
+
+        assert!(!path_exists_or_symlink(&legacy_absent));
+        assert!(
+            fs::symlink_metadata(&target_absent)
+                .expect("target symlink meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(target_absent.join("settings.json")).expect("read through symlink"),
+            b"external"
+        );
+
+        // When target already exists, symlinked legacy dir and its external target are left untouched.
+        let legacy_present = root.path().join("legacy-symlink-present");
+        let target_present = root.path().join("target-symlink-present");
+        fs::create_dir_all(&target_present).expect("create target_present");
+        symlink(&external, &legacy_present).expect("create second symlink");
+        migrate_legacy_dir(&legacy_present, &target_present);
+
+        assert!(path_exists_or_symlink(&legacy_present));
+        assert!(external.join("settings.json").is_file());
+        assert!(!target_present.join("settings.json").exists());
+    }
+
+    #[test]
+    fn migrate_legacy_dir_noops_when_same_or_missing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("same");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("settings.json"), b"keep").expect("write settings");
+
+        migrate_legacy_dir(&dir, &dir);
+        assert_eq!(fs::read(dir.join("settings.json")).expect("read"), b"keep");
+
+        let missing = root.path().join("missing");
+        let target = root.path().join("unused-target");
+        migrate_legacy_dir(&missing, &target);
+        assert!(!target.exists());
+    }
 }

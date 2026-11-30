@@ -15,6 +15,8 @@ use crate::state::AppState;
 
 /// Launches the TableBricks desktop or headless Rune runtime.
 pub fn run() {
+    tb_core::migrate_legacy_storage();
+
     let spec = AppSpec::<AppState> {
         min_size: Some((860.0, 560.0)),
         scenes: scenes::SCENES,

@@ -11419,3 +11419,105 @@ fn launcher_renders_decoded_app_icon_in_light_and_dark_scenes() {
         assert!(rt.find("launcher-logo").is_some(), "{scene} failed to mount launcher-logo");
     }
 }
+
+#[test]
+fn legacy_keychain_service_reads_migrates_on_save_and_deletes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_path = dir.path().join("connections.json");
+    let store = ConnectionStore::at(store_path.clone());
+
+    let greendale = ConnectionProfile::new_postgres("greendale_legacy_pg", "greendale.local", "troy_barnes");
+    let pierce = ConnectionProfile::new_postgres("pierce_legacy_pg", "hawthorne.local", "pierce_hawthorne");
+    let greendale_id = greendale.id;
+    let pierce_id = pierce.id;
+    let greendale_service = greendale.credential_service();
+    let greendale_legacy = greendale.legacy_credential_service();
+    let pierce_legacy = pierce.legacy_credential_service();
+
+    let initial_store = StoreData {
+        connections: vec![greendale, pierce],
+        ..StoreData::default()
+    };
+    store.save(&initial_store).expect("seed store");
+
+    let cluster = MockCluster::new(Duration::ZERO);
+    cluster.set_expected_password(Some("human_beings"));
+    let cred_backend = Arc::new(MockCredentialBackend::new());
+    cred_backend.secrets.lock().expect("secrets").insert(
+        greendale_legacy.clone(),
+        ("troy_barnes".to_owned(), "human_beings".to_owned()),
+    );
+    cred_backend.secrets.lock().expect("secrets").insert(
+        pierce_legacy.clone(),
+        ("pierce_hawthorne".to_owned(), "streets_ahead".to_owned()),
+    );
+    let cred_trait: Arc<dyn CredentialBackend> = cred_backend.clone();
+
+    let mut state = AppState::init_in_memory(initial_store);
+    state.persist_enabled = true;
+    state.store_path = store_path;
+    state.appearance = ColorScheme::Dark;
+    state.worker = Some(
+        WorkerBridge::spawn_with_connector_and_credentials(cluster.connector(), cred_trait)
+            .expect("spawn worker"),
+    );
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.on_key = Some(tb_app::platform::handle_global_key);
+    rt.poll = Some(AppState::poll);
+
+    // 1. Connecting with a password stored only under the legacy service succeeds.
+    rt.update(|s, tx| s.start_or_focus_connection(greendale_id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .is_some_and(|sess| matches!(sess.status, ConnectionState::Connected(_)))
+    });
+
+    // 2. Opening Edit Connection loads the legacy password, and saving migrates it to the bundle-ID service.
+    rt.update(|s, tx| s.open_edit_connection_form(greendale_id, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        matches!(
+            &rt.state.overlay,
+            OverlayState::ConnectionForm(form) if !form.loading_credential
+        )
+    });
+    if let OverlayState::ConnectionForm(ref form) = rt.state.overlay {
+        assert_eq!(form.password.text, "human_beings");
+    } else {
+        panic!("expected ConnectionForm overlay");
+    }
+
+    rt.update(|s, tx| s.save_connection_form(false, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.pending_profile_save.is_none() && matches!(rt.state.overlay, OverlayState::None)
+    });
+    {
+        let secrets = cred_backend.secrets.lock().expect("secrets");
+        assert_eq!(
+            secrets.get(&greendale_service).map(|(a, s)| (a.as_str(), s.as_str())),
+            Some(("troy_barnes", "human_beings"))
+        );
+        assert!(
+            !secrets.contains_key(&greendale_legacy),
+            "saving should remove migrated legacy keychain entry"
+        );
+    }
+
+    // 3. Deleting a profile whose password exists only under the legacy service removes that legacy entry.
+    rt.update(|s, _| {
+        s.open_delete_confirm(pierce_id);
+        s.delete_connection(pierce_id);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.pending_profile_delete.is_none()
+            && !rt.state.connections.iter().any(|c| c.id == pierce_id)
+    });
+    assert!(
+        !cred_backend
+            .secrets
+            .lock()
+            .expect("secrets")
+            .contains_key(&pierce_legacy),
+        "deleting profile should remove legacy keychain entry"
+    );
+}

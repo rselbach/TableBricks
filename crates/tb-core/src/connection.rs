@@ -7,6 +7,16 @@ use url::Url;
 
 use crate::ids::ConnectionId;
 
+pub const CREDENTIAL_SERVICE_PREFIX: &str = "com.rselbach.tablebricks.connection.";
+pub const LEGACY_CREDENTIAL_SERVICE_PREFIX: &str = "dev.tablebricks.connection.";
+
+/// Returns the legacy keychain service identifier if `service` uses [`CREDENTIAL_SERVICE_PREFIX`].
+pub fn legacy_credential_service_for(service: &str) -> Option<String> {
+    service
+        .strip_prefix(CREDENTIAL_SERVICE_PREFIX)
+        .map(|suffix| format!("{LEGACY_CREDENTIAL_SERVICE_PREFIX}{suffix}"))
+}
+
 /// Supported relational database engine backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -439,7 +449,12 @@ impl ConnectionProfile {
 
     /// Returns the OS credential service identifier for this profile's password.
     pub fn credential_service(&self) -> String {
-        format!("dev.tablebricks.connection.{}", self.id)
+        format!("{CREDENTIAL_SERVICE_PREFIX}{}", self.id)
+    }
+
+    /// Returns the legacy OS credential service identifier for pre-v0.5.6 profiles.
+    pub fn legacy_credential_service(&self) -> String {
+        format!("{LEGACY_CREDENTIAL_SERVICE_PREFIX}{}", self.id)
     }
 
     /// Returns `true` when changing from `self` to `other` changes the database target,
@@ -1024,5 +1039,16 @@ mod tests {
             empty_sqlite.validate(),
             Err(ValidationError::EmptyField("database file path"))
         );
+    }
+
+    #[test]
+    fn credential_service_uses_bundle_id_and_maps_legacy() {
+        let profile = ConnectionProfile::new_postgres("Greendale", "localhost", "troy_barnes");
+        let service = profile.credential_service();
+        let legacy = profile.legacy_credential_service();
+        assert_eq!(service, format!("com.rselbach.tablebricks.connection.{}", profile.id));
+        assert_eq!(legacy, format!("dev.tablebricks.connection.{}", profile.id));
+        assert_eq!(legacy_credential_service_for(&service), Some(legacy));
+        assert_eq!(legacy_credential_service_for("tablebricks.connection.greendale-fifo"), None);
     }
 }

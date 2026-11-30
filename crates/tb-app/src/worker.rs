@@ -491,12 +491,20 @@ impl CredentialRunner {
                 let backend_ref = Arc::clone(&backend);
                 match next_task {
                     CredentialTask::Read { service, reply } => {
-                        let res =
-                            tokio::task::spawn_blocking(move || backend_ref.read(&service))
-                                .await
-                                .unwrap_or_else(|e| {
-                                    Err(format!("credential read task panicked: {e}"))
-                                });
+                        let res = tokio::task::spawn_blocking(move || {
+                            match backend_ref.read(&service) {
+                                Ok(None) => {
+                                    if let Some(legacy) = tb_core::legacy_credential_service_for(&service) {
+                                        backend_ref.read(&legacy)
+                                    } else {
+                                        Ok(None)
+                                    }
+                                }
+                                other => other,
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("credential read task panicked: {e}")));
                         drop(reply.send(res));
                     }
                     CredentialTask::Write {
@@ -506,19 +514,26 @@ impl CredentialRunner {
                         reply,
                     } => {
                         let res = tokio::task::spawn_blocking(move || {
-                            backend_ref.write(&service, &account, &secret)
+                            backend_ref.write(&service, &account, &secret)?;
+                            if let Some(legacy) = tb_core::legacy_credential_service_for(&service) {
+                                drop(backend_ref.delete(&legacy));
+                            }
+                            Ok(())
                         })
                         .await
                         .unwrap_or_else(|e| Err(format!("credential write task panicked: {e}")));
                         drop(reply.send(res));
                     }
                     CredentialTask::Delete { service, reply } => {
-                        let res =
-                            tokio::task::spawn_blocking(move || backend_ref.delete(&service))
-                                .await
-                                .unwrap_or_else(|e| {
-                                    Err(format!("credential delete task panicked: {e}"))
-                                });
+                        let res = tokio::task::spawn_blocking(move || {
+                            backend_ref.delete(&service)?;
+                            if let Some(legacy) = tb_core::legacy_credential_service_for(&service) {
+                                backend_ref.delete(&legacy)?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("credential delete task panicked: {e}")));
                         drop(reply.send(res));
                     }
                 }

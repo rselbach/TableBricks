@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
-use directories::ProjectDirs;
 use rune::Waker;
 use tb_update::feed::Origins;
 use tb_update::{
@@ -199,8 +198,7 @@ fn update_state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TABLEBRICKS_DATA_DIR") {
         return Some(PathBuf::from(dir).join("updates"));
     }
-    let dirs = ProjectDirs::from("dev", "tablebricks", "TableBricks")?;
-    Some(dirs.data_local_dir().join("updates"))
+    tb_core::data_local_dir().map(|dir| dir.join("updates"))
 }
 
 /// Returns whether a status transition after a manual check settled into an actionable notice.

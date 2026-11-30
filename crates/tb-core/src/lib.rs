@@ -13,8 +13,8 @@ pub mod staging;
 pub mod storage;
 
 pub use connection::{
-    AccentColor, ConnectionProfile, DbEngine, EnvTag, PasswordMode, SafetyPolicy, SslConfig, SslMode, UrlParseError,
-    ValidationError,
+    AccentColor, CREDENTIAL_SERVICE_PREFIX, ConnectionProfile, DbEngine, EnvTag, LEGACY_CREDENTIAL_SERVICE_PREFIX,
+    PasswordMode, SafetyPolicy, SslConfig, SslMode, UrlParseError, ValidationError, legacy_credential_service_for,
 };
 pub use engine::{
     CellValue, ColumnMeta, ColumnSummary, DatabaseInfo, DbError, DbObject, DbObjectKind, DbSession, ExecutedSql,
@@ -60,5 +60,5 @@ pub use staging::{
 };
 pub use storage::{
     AppSettings, AppearancePreference, ConnectionStore, SETTINGS_SCHEMA_VERSION, SettingsStore, SortOrder, StorageError,
-    StoreData, atomic_write_bytes,
+    StoreData, atomic_write_bytes, config_dir, data_local_dir, migrate_legacy_storage,
 };

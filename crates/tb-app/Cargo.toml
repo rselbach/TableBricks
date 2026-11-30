@@ -9,7 +9,6 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
-directories.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
 tokio.workspace = true

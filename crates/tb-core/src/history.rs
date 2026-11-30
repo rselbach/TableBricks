@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, TimeZone, Utc};
-use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
@@ -73,10 +72,11 @@ pub struct QueryStore {
 }
 
 impl QueryStore {
-    /// Resolves the default platform path (`history.db` under `ProjectDirs::data_local_dir()`).
+    /// Resolves the default platform path (`history.db` under `storage::data_local_dir()`).
     pub fn default_path() -> Result<PathBuf, QueryStoreError> {
-        let dirs = ProjectDirs::from("dev", "tablebricks", "TableBricks").ok_or(QueryStoreError::NoDataDir)?;
-        Ok(dirs.data_local_dir().join("history.db"))
+        Ok(crate::storage::data_local_dir()
+            .ok_or(QueryStoreError::NoDataDir)?
+            .join("history.db"))
     }
 
     /// Opens or creates the default SQLite `QueryStore` on disk.

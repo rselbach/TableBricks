@@ -2116,6 +2116,7 @@ pub const fn pref_from_appearance(scheme: ColorScheme) -> AppearancePreference {
 impl AppState {
     /// Creates application state loaded from the default platform store (or memory fallback).
     pub fn init_default() -> Self {
+        tb_core::migrate_legacy_storage();
         let (store_path, persist_enabled, store_result) = match ConnectionStore::open_default() {
             Ok(store) => {
                 let path = store.path().to_path_buf();
