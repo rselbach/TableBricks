@@ -1428,19 +1428,21 @@ mod tests {
             shift: true,
             ..Mods::default()
         };
+        // On Linux builds Rune mirrors `ctrl` into `cmd`, whereas on macOS builds `cmd` mirrors
+        // `logo` (⌘), so setting both `cmd` and `ctrl` on a macOS host means Super+Ctrl.
         let linux_ctrl = Mods {
-            cmd: true,
+            cmd: !cfg!(target_os = "macos"),
             ctrl: true,
             ..Mods::default()
         };
         let linux_ctrl_shift = Mods {
-            cmd: true,
+            cmd: !cfg!(target_os = "macos"),
             ctrl: true,
             shift: true,
             ..Mods::default()
         };
         let linux_ctrl_alt = Mods {
-            cmd: true,
+            cmd: !cfg!(target_os = "macos"),
             ctrl: true,
             alt: true,
             ..Mods::default()
@@ -1475,6 +1477,10 @@ mod tests {
         }
 
         // Real Linux winit events set both `cmd` and `ctrl`.
+        assert!(is_primary_mod_on(
+            Mods { cmd: true, ctrl: true, ..Mods::default() },
+            KeyPlatform::Linux
+        ));
         assert!(is_primary_mod_on(linux_ctrl, KeyPlatform::Linux));
         assert!(!is_primary_mod_on(
             Mods { logo: true, ..Mods::default() },

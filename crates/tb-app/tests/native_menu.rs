@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::Path;
 
-use rune::{App, AppSpec, ColorScheme, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+#[cfg(not(target_os = "macos"))]
+use rune::{Key, KeyEvent, Mods};
+use rune::{App, AppSpec, ColorScheme, Env, Runtime, TextEdit};
 use tb_app::platform::{self, Action, MenuContext, dispatch_action};
 use tb_app::scenes::sample_store_data;
 use tb_app::state::{AppState, ConnectionState, Screen, SessionState};
