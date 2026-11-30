@@ -7,7 +7,7 @@ use tb_core::{ConnectionProfile, DbEngine, EnvTag, SafetyPolicy, SortOrder};
 
 use crate::icons;
 use crate::platform::{self, Action};
-use crate::state::{AppState, Screen};
+use crate::state::AppState;
 use crate::theme;
 use crate::views::{empty_cta, pill_badge, update_card};
 
@@ -107,11 +107,19 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
                     .px(8.0)
                     .pt(6.0),
             );
-        let mut sessions: Vec<_> = s.sessions.values().collect();
-        sessions.sort_by_key(|sess| sess.id);
-        for sess in sessions {
-            let sid = sess.id;
+        for sid in s.ordered_session_ids() {
+            let Some(sess) = s.sessions.get(&sid) else {
+                continue;
+            };
             let env_pal = theme::env_colors(sess.profile.env, sess.profile.color, k.dark);
+            let sibling_count = s.sessions_for_connection(sess.profile.id).len();
+            let display = match sess
+                .current_database_name()
+                .filter(|db| !db.is_empty() && (sibling_count > 1 || *db != sess.profile.name))
+            {
+                Some(db) => format!("{} · {db}", sess.profile.name),
+                None => sess.profile.name.clone(),
+            };
             sessions_section = sessions_section.child(
                 row()
                     .key(format!("launcher/session/{}", sid.get()))
@@ -125,12 +133,11 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
                     .press(c.pressed)
                     .focusable(true)
                     .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                        s.screen = Screen::Workspace(sid);
-                        s.sync_window_title(tx);
+                        s.switch_to_session(sid, tx);
                     })
                     .child(el().size(7.0, 7.0).radius(3.5).fill(env_pal.dot))
                     .child(
-                        text(&sess.profile.name)
+                        text(display)
                             .font(k.ty.ui_compact)
                             .color(c.text_base)
                             .grow(1.0)
@@ -454,7 +461,8 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
     let c = &k.c;
     let id = profile.id;
     let selected = s.launcher_selected == Some(id);
-    let active_sid = s.find_session_for_connection(id);
+    let open_count = s.sessions_for_connection(id).len();
+    let is_open = open_count > 0;
     let env_pal = theme::env_colors(profile.env, profile.color, k.dark);
 
     let engine_emblem = el()
@@ -498,13 +506,18 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
         ));
     }
 
-    if active_sid.is_some() {
+    if is_open {
+        let open_label = if open_count == 1 {
+            "Open".to_owned()
+        } else {
+            format!("{open_count} open")
+        };
         top_line = top_line.child(
             row()
                 .gap(4.0)
                 .center_y()
                 .child(el().size(6.0, 6.0).radius(3.0).fill(c.success.icon))
-                .child(text("Open").font(k.ty.small_medium).color(c.success.fg)),
+                .child(text(open_label).font(k.ty.small_medium).color(c.success.fg)),
         );
     }
 
@@ -522,7 +535,7 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
         .child(top_line)
         .child(text(subtitle).font(k.ty.caption()).color(c.text_muted).truncate());
 
-    let connect_label = if active_sid.is_some() { "Resume" } else { "Connect" };
+    let connect_label = if is_open { "Resume" } else { "Connect" };
     let row_actions = row()
         .gap(6.0)
         .center_y()
@@ -535,7 +548,7 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
         )
         .child(
             Button::new(connect_label)
-                .variant(if active_sid.is_some() {
+                .variant(if is_open {
                     ButtonVariant::Contrast
                 } else {
                     ButtonVariant::Outline

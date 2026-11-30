@@ -11521,3 +11521,441 @@ fn legacy_keychain_service_reads_migrates_on_save_and_deletes() {
         "deleting profile should remove legacy keychain entry"
     );
 }
+
+#[test]
+fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_in_place() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+
+    // 1. Single open session auto-hides the outer rail.
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert!(
+        rt.find("session-rail").is_none(),
+        "session-rail must auto-hide when only one session is open"
+    );
+    let conn_id = rt.state.active_session().expect("session").profile.id;
+    let sid1 = tb_core::SessionId::new(1);
+
+    // 2. Cmd+K opens a sibling DB in a new sidebar tab grouped in the same server pod.
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.overlay,
+        OverlayState::Picker(ref p) if p.kind == PickerKind::Database
+    ));
+    rt.key(KeyEvent::from(Key::Text("study".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert_eq!(rt.state.sessions.len(), 2);
+    assert_eq!(
+        rt.state.active_session().expect("session").current_database_name(),
+        Some("study_groups_dev")
+    );
+    assert_eq!(
+        rt.state.sessions.get(&sid1).expect("original tab preserved").current_database_name(),
+        Some("greendale_idp_dev")
+    );
+    assert!(
+        rt.find("session-rail").is_some(),
+        "session-rail must mount once 2+ sessions are open"
+    );
+    assert!(
+        rt.find(&format!("session-rail/pod/{conn_id}")).is_some(),
+        "sibling DB tabs must group in a server pod"
+    );
+
+    // 3. Picking an already-open (ConnectionId, database) switches to it instead of creating a duplicate.
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Text("greendale_idp_dev".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.sessions.len(), 2);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid1));
+
+    // 4. Connected session with active_database == None fills in-place rather than stranding an empty tab.
+    apply_scene(&mut rt, "workspace-no-db");
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert!(rt.state.active_session().expect("no-db").current_database_name().is_none());
+    assert!(rt.find("session-rail").is_none());
+
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Text("study_groups_dev".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert!(rt.find("session-rail").is_none());
+    assert_eq!(
+        rt.state.active_session().expect("session").current_database_name(),
+        Some("study_groups_dev")
+    );
+}
+
+#[test]
+fn multi_session_rail_click_conduit_hover_close_dirty_guard_and_shortcuts() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-multi-session-dark");
+    rt.frame(0.0);
+
+    let sid1 = tb_core::SessionId::new(1);
+    let sid2 = tb_core::SessionId::new(2);
+    let sid3 = tb_core::SessionId::new(3);
+    let sid4 = tb_core::SessionId::new(4);
+
+    assert_eq!(rt.state.sessions.len(), 4);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid1));
+    assert!(rt.find("session-rail").is_some());
+    assert!(
+        rt.find("session-rail-conduit").is_some(),
+        "L-conduit must mount after layout pass"
+    );
+
+    // Resize active sidebar pane and click Session 3 in rail: pane width and open state must sync.
+    rt.update(|s, _| {
+        let sess = s.active_session_mut().expect("active");
+        sess.sidebar_pane.set_width(310.0);
+        sess.sidebar_pane.set_open(false);
+    });
+    rt.frame(0.0);
+
+    let (x3, y3) = rt.find("session-rail/item/3").expect("session 3 item");
+    rt.pointer_down(x3, y3);
+    rt.pointer_up(x3, y3);
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.screen, Screen::Workspace(sid3));
+    let s3 = rt.state.sessions.get(&sid3).expect("session 3");
+    assert!((s3.sidebar_pane.width() - 310.0).abs() < 0.5);
+    assert!(!s3.sidebar_pane.is_open());
+
+    // Cycle forward/backward with Cmd+Option+] / Cmd+Option+[.
+    rt.key(KeyEvent {
+        key: Key::Command(']'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid4));
+
+    rt.key(KeyEvent {
+        key: Key::Command(']'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid1));
+
+    rt.key(KeyEvent {
+        key: Key::Command('['),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid4));
+
+    // Hover Session 2: close button starts hidden while unhovered, then reveals with floating detail card.
+    assert!(
+        rt.presented("session-rail/close/2").expect("close 2 mounted").1 < 0.01,
+        "close button should stay invisible while tile is unhovered"
+    );
+    let (x2, y2) = rt.find("session-rail/item/2").expect("session 2 item");
+    rt.pointer_move(x2, y2);
+    rt.frame(0.0);
+    rt.frame(0.3);
+    assert_eq!(rt.state.rail_hovered_session, Some(sid2));
+    assert!(rt.find("session-rail-hover-card").is_some());
+    assert!(
+        rt.presented("session-rail/close/2").expect("close 2 visible").1 > 0.9,
+        "close button should become visible on hover"
+    );
+
+    // Clicking Session 2's close button guards staged edits: keeps it open and focuses the dirty tab.
+    let (cx2, cy2) = rt.find("session-rail/close/2").expect("close 2 btn");
+    rt.pointer_down(cx2, cy2);
+    rt.pointer_up(cx2, cy2);
+    rt.frame(0.0);
+    assert!(rt.state.sessions.contains_key(&sid2));
+    assert_eq!(rt.state.screen, Screen::Workspace(sid2));
+    assert!(
+        rt.state
+            .status_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && n.message.contains("staged edits"))
+    );
+
+    // Hover Session 3 (clean) and click its close button: closes Session 3 cleanly.
+    let (x3, y3) = rt.find("session-rail/item/3").expect("session 3 item");
+    rt.pointer_move(x3, y3);
+    rt.frame(0.0);
+    rt.frame(0.3);
+    let (cx3, cy3) = rt.find("session-rail/close/3").expect("close 3 btn");
+    rt.pointer_down(cx3, cy3);
+    rt.pointer_up(cx3, cy3);
+    rt.frame(0.0);
+    assert!(!rt.state.sessions.contains_key(&sid3));
+    assert_eq!(rt.state.sessions.len(), 3);
+
+    // Close clean tabs via Cmd+Option+W down to 1 tab; rail returns to auto-hidden.
+    rt.update(|s, tx| s.switch_to_session(sid4, tx));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.sessions.contains_key(&sid4));
+    assert_eq!(rt.state.sessions.len(), 2);
+    assert!(rt.find("session-rail").is_some());
+
+    rt.update(|s, tx| s.switch_to_session(sid1, tx));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.sessions.contains_key(&sid1));
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid2));
+    assert!(
+        rt.find("session-rail").is_none(),
+        "rail must auto-hide again once back down to 1 session"
+    );
+}
+
+#[test]
+fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut store = sample_store_data();
+    store.connections.retain(|c| c.name == "greendale_local" || c.name == "study_room_dev");
+    store.connections[0].database = Some("greendale_idp_dev".to_owned());
+    store.connections[1].password_mode = PasswordMode::None;
+    store.connections[1].database = Some("study_groups_dev".to_owned());
+
+    let conn0_id = store.connections[0].id;
+    let conn1_id = store.connections[1].id;
+
+    let mut state = AppState::init_in_memory(store);
+    state.appearance = ColorScheme::Dark;
+    state.worker = Some(WorkerBridge::spawn_with_connector(cluster.connector()).expect("spawn mock worker"));
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.on_key = Some(tb_app::platform::handle_global_key);
+    rt.poll = Some(AppState::poll);
+
+    // 1. Connect greendale_local -> greendale_idp_dev.
+    rt.update(|s, tx| s.start_or_focus_connection(conn0_id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(|s| s.status.as_connected())
+            .is_some_and(|c| c.active_database.as_deref() == Some("greendale_idp_dev"))
+    });
+    let sid1 = rt.state.active_session().expect("sid1").id;
+
+    // 2. Open sibling DB study_groups_dev on greendale_local.
+    rt.update(|s, tx| s.open_database_session("study_groups_dev".to_owned(), tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.sessions.len() == 2
+            && rt
+                .state
+                .active_session()
+                .and_then(|s| s.status.as_connected())
+                .is_some_and(|c| c.active_database.as_deref() == Some("study_groups_dev"))
+    });
+    let sid2 = rt.state.active_session().expect("sid2").id;
+    assert_ne!(sid1, sid2);
+
+    // 3. Connect second profile study_room_dev as sid3.
+    rt.update(|s, tx| s.start_or_focus_connection(conn1_id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.sessions.len() == 3
+            && rt
+                .state
+                .active_session()
+                .is_some_and(|s| s.profile.id == conn1_id && s.status.as_connected().is_some())
+    });
+    let sid3 = rt.state.active_session().expect("sid3").id;
+
+    // 4. Saved query create/delete and query execution/history clear fan out to sibling sessions.
+    rt.update(|s, tx| {
+        s.switch_to_session(sid2, tx);
+        s.open_new_query_tab(tx);
+        if let Some(q) = s.active_session_mut().and_then(|sess| sess.active_tab_mut()).and_then(|t| t.as_query_mut()) {
+            q.editor = rune::TextEdit::new("SELECT * FROM public.study_groups;");
+        }
+        s.open_save_query_modal(tx);
+        if let OverlayState::SaveQuery(ref mut modal) = s.overlay {
+            modal.name = rune::TextEdit::new("Study Groups Shared");
+            modal.scope_all_connections = false;
+        }
+        s.submit_save_query_modal(tx);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .sessions
+            .get(&sid1)
+            .is_some_and(|s| s.saved_queries.iter().any(|q| q.name == "Study Groups Shared"))
+            && rt
+                .state
+                .sessions
+                .get(&sid2)
+                .is_some_and(|s| s.saved_queries.iter().any(|q| q.name == "Study Groups Shared"))
+    });
+    assert!(
+        !rt.state
+            .sessions
+            .get(&sid3)
+            .expect("sid3")
+            .saved_queries
+            .iter()
+            .any(|q| q.name == "Study Groups Shared"),
+        "connection-scoped query must not leak to unrelated connections"
+    );
+
+    rt.update(|s, _| {
+        s.run_active_query(false);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .sessions
+            .get(&sid1)
+            .is_some_and(|s| s.query_history.iter().any(|h| h.sql.contains("study_groups")))
+            && rt
+                .state
+                .sessions
+                .get(&sid2)
+                .is_some_and(|s| s.query_history.iter().any(|h| h.sql.contains("study_groups")))
+    });
+
+    let saved_id = rt.state.sessions[&sid1]
+        .saved_queries
+        .iter()
+        .find(|q| q.name == "Study Groups Shared")
+        .expect("saved query")
+        .id;
+    rt.update(|s, tx| {
+        s.switch_to_session(sid1, tx);
+        s.clear_query_history();
+        s.delete_saved_query(saved_id);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.sessions.get(&sid1).is_some_and(|s| s.query_history.is_empty() && s.saved_queries.is_empty())
+            && rt
+                .state
+                .sessions
+                .get(&sid2)
+                .is_some_and(|s| s.query_history.is_empty() && s.saved_queries.is_empty())
+    });
+
+    // 5. Profile host update preserves sibling DB target; explicit profile.database change switches target.
+    rt.update(|s, tx| {
+        s.open_edit_connection_form(conn0_id, tx);
+        if let OverlayState::ConnectionForm(ref mut form) = s.overlay {
+            form.host = rune::TextEdit::new("updated-local.greendale.internal");
+        }
+        s.save_connection_form(false, tx);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.pending_profile_save.is_none() && matches!(rt.state.overlay, OverlayState::None)
+    });
+    let calls_before = cluster.connect_count();
+    rt.update(|s, tx| {
+        s.switch_to_session(sid2, tx);
+        s.apply_updated_profile_to_active_session(tx);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        cluster.connect_count() > calls_before
+            && rt
+                .state
+                .sessions
+                .get(&sid2)
+                .and_then(|s| s.status.as_connected())
+                .is_some_and(|c| c.active_database.as_deref() == Some("study_groups_dev"))
+    });
+    assert_eq!(
+        cluster.connect_hosts().last().map(String::as_str),
+        Some("updated-local.greendale.internal")
+    );
+
+    rt.update(|s, tx| {
+        s.open_edit_connection_form(conn0_id, tx);
+        if let OverlayState::ConnectionForm(ref mut form) = s.overlay {
+            form.database = rune::TextEdit::new("campus_billing_dev");
+        }
+        s.save_connection_form(false, tx);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.pending_profile_save.is_none() && matches!(rt.state.overlay, OverlayState::None)
+    });
+    let calls_before_db = cluster.connect_count();
+    rt.update(|s, tx| {
+        s.switch_to_session(sid2, tx);
+        s.apply_updated_profile_to_active_session(tx);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        cluster.connect_count() > calls_before_db
+            && rt
+                .state
+                .sessions
+                .get(&sid2)
+                .and_then(|s| s.status.as_connected())
+                .is_some_and(|c| c.active_database.as_deref() == Some("campus_billing_dev"))
+    });
+
+    // 6. Deleting conn0 closes all sibling sessions (sid1 & sid2) and focuses surviving sid3.
+    rt.update(|s, _| {
+        s.open_delete_confirm(conn0_id);
+        s.delete_connection(conn0_id);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.pending_profile_delete.is_none()
+            && !rt.state.connections.iter().any(|c| c.id == conn0_id)
+    });
+    assert!(!rt.state.sessions.contains_key(&sid1));
+    assert!(!rt.state.sessions.contains_key(&sid2));
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert_eq!(rt.state.screen, Screen::Workspace(sid3));
+}

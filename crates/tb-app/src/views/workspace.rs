@@ -15,7 +15,7 @@ use crate::state::{
     SidebarTab, TabContent, WorkspaceTab,
 };
 use crate::theme;
-use crate::views::{empty_cta, inspector, pill_badge, query_editor, staged_diff, table_grid, update_card};
+use crate::views::{empty_cta, inspector, pill_badge, query_editor, session_rail, staged_diff, table_grid, update_card};
 
 /// Builds the full database workspace screen (`SplitView` + environment strip + console).
 pub fn build(
@@ -31,6 +31,12 @@ pub fn build(
     };
 
     let sid = session.id;
+    let show_rail = s.sessions.len() > 1;
+    let split_inset = if show_rail {
+        (cx.titlebar_inset() - session_rail::RAIL_WIDTH).max(0.0)
+    } else {
+        cx.titlebar_inset()
+    };
     let toolbar = build_toolbar(s, session, k);
     let sidebar = build_sidebar(s, session, k, layer);
     let inspector_pane = inspector::build(session, k);
@@ -48,7 +54,7 @@ pub fn build(
             inspector_pane,
         )
         .toolbar(toolbar)
-        .titlebar_inset(cx.titlebar_inset())
+        .titlebar_inset(split_inset)
         .flat_main(true)
         .sidebar_toggle(
             SidebarToggle::new()
@@ -58,6 +64,19 @@ pub fn build(
         )
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
+
+    let body = if show_rail {
+        let rail = session_rail::build(s, sid, k, cx, layer);
+        row()
+            .key("workspace-shell-row")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(rail)
+            .child(split.grow(1.0).min_w(0.0).min_h(0.0))
+    } else {
+        split
+    };
 
     let accent_strip = el()
         .key("workspace-env-strip")
@@ -72,7 +91,7 @@ pub fn build(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(split)
+        .child(body)
         .child(accent_strip)
 }
 

@@ -26,6 +26,7 @@ pub enum Action {
     ReloadWorkspace,
     ReloadActiveTab,
     CloseActiveTab,
+    CloseSession,
     CloseWindow,
     Quit,
     EditUndo,
@@ -37,6 +38,8 @@ pub enum Action {
     EditSelectAll,
     PrevTab,
     NextTab,
+    PrevSession,
+    NextSession,
     FocusFilter,
     Reconnect,
     Disconnect,
@@ -204,6 +207,7 @@ pub fn keybind_for_action(action: Action) -> Option<Keybind> {
         Action::ReloadWorkspace => Keybind::new("mod+r")
             .on(KeyPlatform::Linux, "mod+r, f5")
             .on(KeyPlatform::Windows, "mod+r, f5"),
+        Action::CloseSession => Keybind::new("mod+alt+w"),
         Action::CloseWindow => Keybind::new("mod+shift+w"),
         Action::CloseActiveTab => Keybind::new("mod+w")
             .on(KeyPlatform::Linux, "mod+w, ctrl+f4")
@@ -211,6 +215,8 @@ pub fn keybind_for_action(action: Action) -> Option<Keybind> {
         Action::Quit => Keybind::new("none")
             .on(KeyPlatform::Linux, "mod+q")
             .on(KeyPlatform::Windows, "ctrl+q"),
+        Action::PrevSession => Keybind::new("mod+alt+bracketleft"),
+        Action::NextSession => Keybind::new("mod+alt+bracketright"),
         Action::PrevTab => Keybind::new("mod+shift+bracketleft")
             .on(
                 KeyPlatform::Linux,
@@ -302,8 +308,11 @@ const GLOBAL_SHORTCUT_ACTIONS: &[Action] = &[
     Action::ReloadActiveTab,
     Action::ReloadWorkspace,
     Action::CloseWindow,
+    Action::CloseSession,
     Action::CloseActiveTab,
     Action::Quit,
+    Action::PrevSession,
+    Action::NextSession,
     Action::PrevTab,
     Action::NextTab,
     Action::ToggleFullScreen,
@@ -382,6 +391,10 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             }
             if s.launcher_context_menu.is_some() {
                 s.launcher_context_menu = None;
+                return true;
+            }
+            if s.rail_context_menu.is_some() {
+                s.rail_context_menu = None;
                 return true;
             }
             if let Some(session) = s.active_session_mut() {
@@ -538,6 +551,14 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             }
         }
         Action::CloseActiveTab => s.close_active_tab(tx),
+        Action::CloseSession => {
+            if matches!(s.screen, Screen::Workspace(_)) {
+                s.close_active_session(tx);
+                true
+            } else {
+                false
+            }
+        }
         Action::CloseWindow => {
             tx.close_window();
             true
@@ -562,6 +583,22 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
         }
         Action::PrevTab => s.cycle_tab(-1, tx),
         Action::NextTab => s.cycle_tab(1, tx),
+        Action::PrevSession => {
+            if s.sessions.len() > 1 {
+                s.cycle_session(-1, tx);
+                true
+            } else {
+                false
+            }
+        }
+        Action::NextSession => {
+            if s.sessions.len() > 1 {
+                s.cycle_session(1, tx);
+                true
+            } else {
+                false
+            }
+        }
         Action::FocusFilter => {
             if matches!(
                 s.active_session().and_then(|sess| sess.active_table_tab()),
@@ -1058,6 +1095,10 @@ fn connection_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
         MenuNode::item("Connection/Disconnect", "Disconnect", Action::Disconnect)
             .in_menu("Connection")
             .with_action_shortcut(platform),
+        MenuNode::sep().in_menu("Connection"),
+        MenuNode::item("Connection/CloseSession", "Close Connection Tab", Action::CloseSession)
+            .in_menu("Connection")
+            .with_action_shortcut(platform),
     ]
 }
 
@@ -1101,6 +1142,13 @@ fn go_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
             .in_menu("Go")
             .with_action_shortcut(platform),
         MenuNode::item("Go/NextTab", "Next Tab", Action::NextTab)
+            .in_menu("Go")
+            .with_action_shortcut(platform),
+        MenuNode::sep().in_menu("Go"),
+        MenuNode::item("Go/PreviousSession", "Previous Connection Tab", Action::PrevSession)
+            .in_menu("Go")
+            .with_action_shortcut(platform),
+        MenuNode::item("Go/NextSession", "Next Connection Tab", Action::NextSession)
             .in_menu("Go")
             .with_action_shortcut(platform),
     ]
@@ -1583,6 +1631,25 @@ mod tests {
         assert_eq!(
             action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: mac_ctrl_cmd }, KeyPlatform::Mac),
             None
+        );
+
+        let mac_cmd_alt = Mods {
+            cmd: true,
+            logo: true,
+            alt: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('['), mods: mac_cmd_alt }, KeyPlatform::Mac),
+            Some(Action::PrevSession)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command(']'), mods: mac_cmd_alt }, KeyPlatform::Mac),
+            Some(Action::NextSession)
+        );
+        assert_eq!(
+            action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: mac_cmd_alt }, KeyPlatform::Mac),
+            Some(Action::CloseSession)
         );
     }
 

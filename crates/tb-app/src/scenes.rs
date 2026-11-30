@@ -33,6 +33,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("workspace-no-db", scene_workspace_no_db),
     ("workspace-connected-dark", scene_workspace_connected_dark),
     ("workspace-connected-light", scene_workspace_connected_light),
+    ("workspace-multi-session-dark", scene_workspace_multi_session_dark),
+    ("workspace-multi-session-light", scene_workspace_multi_session_light),
     ("workspace-sqlite-dark", scene_workspace_sqlite_dark),
     ("workspace-db-picker", scene_workspace_db_picker),
     ("workspace-data-grid-dark", scene_workspace_data_grid_dark),
@@ -1406,4 +1408,69 @@ fn scene_workspace_update_downloading(s: &mut AppState) {
         version: "0.2.0".to_owned(),
         percent: 64,
     };
+}
+
+fn scene_workspace_multi_session_dark(s: &mut AppState) {
+    setup_multi_session_workspace(s, true);
+}
+
+fn scene_workspace_multi_session_light(s: &mut AppState) {
+    setup_multi_session_workspace(s, false);
+}
+
+fn setup_multi_session_workspace(s: &mut AppState, dark: bool) {
+    setup_connected_workspace(s, dark, TableViewMode::Data, Some(0));
+    let sid1 = SessionId::new(1);
+    let base_connected = s
+        .sessions
+        .get(&sid1)
+        .and_then(|sess| sess.status.as_connected())
+        .cloned();
+
+    let sid2 = s.alloc_session_id();
+    let mut s2 = SessionState::new(sid2, s.connections[0].clone(), RequestId::new(2));
+    s2.target_database = Some("study_groups_dev".to_owned());
+    if let Some(mut c2) = base_connected.clone() {
+        c2.active_database = Some("study_groups_dev".to_owned());
+        c2.selected_object = None;
+        s2.status = ConnectionState::Connected(Box::new(c2));
+    }
+    let tid2 = s.alloc_tab_id();
+    let mut tab2 = WorkspaceTab::new_table(
+        tid2,
+        DbEngine::Postgres,
+        "public".to_owned(),
+        "students".to_owned(),
+        DbObjectKind::Table,
+        None,
+        None,
+    );
+    if let Some(t) = tab2.as_table_mut() {
+        let cols = sample_students_columns();
+        t.page = Some(sample_students_page(cols.clone()));
+        t.structure = Some(sample_students_structure(cols));
+        populate_sample_staged_changes(t);
+    }
+    s2.tabs = vec![tab2];
+    s2.active_tab = Some(tid2);
+
+    let sid3 = s.alloc_session_id();
+    let mut s3 = SessionState::new(sid3, s.connections[1].clone(), RequestId::new(3));
+    s3.target_database = Some("study_groups_dev".to_owned());
+    if let Some(mut c3) = base_connected {
+        c3.active_database = Some("study_groups_dev".to_owned());
+        c3.selected_object = None;
+        s3.status = ConnectionState::Connected(Box::new(c3));
+    }
+
+    let sid4 = s.alloc_session_id();
+    let mut s4 = SessionState::new(sid4, s.connections[3].clone(), RequestId::new(4));
+    s4.target_database = Some("greendale_prod".to_owned());
+    s4.status = ConnectionState::Disconnected { reason: None };
+
+    s.sessions.insert(sid2, s2);
+    s.sessions.insert(sid3, s3);
+    s.sessions.insert(sid4, s4);
+    s.session_order = vec![sid1, sid2, sid3, sid4];
+    s.screen = Screen::Workspace(sid1);
 }

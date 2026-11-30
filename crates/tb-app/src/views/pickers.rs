@@ -13,6 +13,7 @@ enum PickerEntry {
         owner: String,
         size: Option<i64>,
         active: bool,
+        open: bool,
     },
     Connection {
         id: ConnectionId,
@@ -20,7 +21,7 @@ enum PickerEntry {
         subtitle: String,
         env_tag: &'static str,
         env_pal: theme::EnvPalette,
-        open: bool,
+        open_count: usize,
     },
     Object {
         schema: String,
@@ -160,9 +161,13 @@ fn collect_entries(s: &AppState, picker: &PickerState, dark: bool) -> Vec<Picker
     let q = picker.query.text.trim().to_ascii_lowercase();
     match picker.kind {
         PickerKind::Database => {
-            let Some(connected) = s.active_session().and_then(|sess| sess.status.as_connected()) else {
+            let Some(sess) = s.active_session() else {
                 return Vec::new();
             };
+            let Some(connected) = sess.status.as_connected() else {
+                return Vec::new();
+            };
+            let conn_id = sess.profile.id;
             connected
                 .databases
                 .iter()
@@ -172,6 +177,9 @@ fn collect_entries(s: &AppState, picker: &PickerState, dark: bool) -> Vec<Picker
                     owner: db.owner.clone(),
                     size: db.size_bytes,
                     active: connected.active_database.as_deref() == Some(&db.name),
+                    open: s
+                        .find_session_for_connection_and_database(conn_id, &db.name)
+                        .is_some(),
                 })
                 .collect()
         }
@@ -198,7 +206,7 @@ fn collect_entries(s: &AppState, picker: &PickerState, dark: bool) -> Vec<Picker
                 subtitle: conn.endpoint_summary(),
                 env_tag: conn.env.short_tag(),
                 env_pal: theme::env_colors(conn.env, conn.color, dark),
-                open: s.find_session_for_connection(conn.id).is_some(),
+                open_count: s.sessions_for_connection(conn.id).len(),
             })
             .collect(),
         PickerKind::QuickJump => {
@@ -242,6 +250,7 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
             owner,
             size,
             active,
+            open,
         } => {
             let mut r = base
                 .label(name)
@@ -261,6 +270,8 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
             }
             if *active {
                 r = r.child(icon(k.glyph.check_small, 14.0).color(c.text_accent));
+            } else if *open {
+                r = r.child(text("Open").font(k.ty.small_medium).color(c.success.fg));
             }
             r
         }
@@ -270,7 +281,7 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
             subtitle,
             env_tag,
             env_pal,
-            open,
+            open_count,
         } => {
             let mut r = base
                 .label(name)
@@ -298,8 +309,13 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
                         .shrink()
                         .truncate(),
                 );
-            if *open {
-                r = r.child(text("Open").font(k.ty.small_medium).color(c.success.fg));
+            if *open_count > 0 {
+                let badge_text = if *open_count == 1 {
+                    "Open".to_owned()
+                } else {
+                    format!("{open_count} open")
+                };
+                r = r.child(text(badge_text).font(k.ty.small_medium).color(c.success.fg));
             }
             r
         }
@@ -383,7 +399,7 @@ fn activate_index(s: &mut AppState, idx: usize, tx: &mut Tx) {
     };
     match entry {
         PickerEntry::Database { name, .. } => {
-            s.select_database(name, tx);
+            s.open_database_session(name, tx);
         }
         PickerEntry::Connection { id, .. } => {
             s.start_or_focus_connection(id, None, None, tx);

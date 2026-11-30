@@ -7,6 +7,7 @@ pub mod menu_bar;
 pub mod pickers;
 pub mod query_editor;
 pub mod safety_modal;
+pub mod session_rail;
 pub mod settings_modal;
 pub mod staged_diff;
 pub mod table_grid;

@@ -433,6 +433,7 @@ pub struct PasswordPromptState {
     pub connection_name: String,
     pub database_override: Option<String>,
     pub preferred_schema: Option<String>,
+    pub apply_profile: bool,
     pub password: TextEdit,
     pub error: Option<String>,
 }
@@ -1794,6 +1795,7 @@ pub struct SessionState {
     pub id: SessionId,
     pub profile: ConnectionProfile,
     pub profile_out_of_sync: bool,
+    pub target_database: Option<String>,
     pub session_password: Option<String>,
     pub latest_req_id: RequestId,
     pub active_connect_req_id: RequestId,
@@ -1820,10 +1822,12 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn new(id: SessionId, profile: ConnectionProfile, req_id: RequestId) -> Self {
+        let target_database = profile.database.clone();
         Self {
             id,
             profile,
             profile_out_of_sync: false,
+            target_database,
             session_password: None,
             latest_req_id: req_id,
             active_connect_req_id: req_id,
@@ -1847,6 +1851,65 @@ impl SessionState {
             query_history: Vec::new(),
             query_seq: 1,
         }
+    }
+
+    /// Returns the active or targeted database name for this session.
+    pub fn current_database_name(&self) -> Option<&str> {
+        match &self.status {
+            ConnectionState::Connected(data) => data.active_database.as_deref(),
+            _ => self
+                .reconnect_context
+                .active_database
+                .as_deref()
+                .or(self.target_database.as_deref())
+                .or(self.profile.database.as_deref()),
+        }
+    }
+
+    /// Returns the compact display label used underneath a tile on the Environment Spine rail.
+    pub fn rail_short_label(&self) -> String {
+        if self.profile.engine == DbEngine::Sqlite {
+            if !self.profile.name.trim().is_empty() {
+                return self.profile.name.clone();
+            }
+            if let Some(stem) = self
+                .profile
+                .file_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return stem.to_owned();
+            }
+            return "sqlite".to_owned();
+        }
+        self.current_database_name()
+            .filter(|db| !db.trim().is_empty())
+            .map_or_else(|| self.profile.name.clone(), str::to_owned)
+    }
+
+    /// Returns the total number of uncommitted staged edits across all tabs in this session.
+    pub fn staged_edit_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .map(|tab| match &tab.content {
+                TabContent::Table(t) => t.staged.change_count(),
+                TabContent::Query(q) => q.total_staged_change_count(),
+            })
+            .sum()
+    }
+
+    /// Returns whether this session is currently connecting, switching databases, running a query, or committing.
+    pub fn has_running_activity(&self) -> bool {
+        matches!(
+            self.status,
+            ConnectionState::Connecting | ConnectionState::Reconnecting
+        ) || self.pending_db_switch_req.is_some()
+            || self.tabs.iter().any(|tab| match &tab.content {
+                TabContent::Table(t) => t.committing,
+                TabContent::Query(q) => q.running || q.explain_loading || q.is_committing(),
+            })
     }
 
     /// Updates `status` while snapshotting active database, schema, and object selection when leaving [`ConnectionState::Connected`].
@@ -2072,6 +2135,9 @@ pub struct AppState {
     pub pending_profile_delete: Option<PendingProfileDelete>,
     pub pending_credential_deletes: HashSet<ConnectionId>,
     pub sessions: HashMap<SessionId, SessionState>,
+    pub session_order: Vec<SessionId>,
+    pub rail_hovered_session: Option<SessionId>,
+    pub rail_context_menu: Option<(SessionId, PointerPress)>,
     pub screen: Screen,
     pub overlay: OverlayState,
     pub menu_bar: MenuBarState,
@@ -2176,6 +2242,9 @@ impl AppState {
             pending_profile_delete: None,
             pending_credential_deletes: HashSet::new(),
             sessions: HashMap::new(),
+            session_order: Vec::new(),
+            rail_hovered_session: None,
+            rail_context_menu: None,
             screen: Screen::Launcher,
             overlay: OverlayState::None,
             menu_bar: MenuBarState::default(),
@@ -2711,11 +2780,127 @@ impl AppState {
         self.connections = data.connections;
     }
 
+    /// Returns open [`SessionId`]s in stable rail display order, appending any unordered sessions.
+    pub fn ordered_session_ids(&self) -> Vec<SessionId> {
+        let mut ordered = Vec::with_capacity(self.sessions.len());
+        let mut seen = HashSet::with_capacity(self.sessions.len());
+        for &sid in &self.session_order {
+            if self.sessions.contains_key(&sid) && seen.insert(sid) {
+                ordered.push(sid);
+            }
+        }
+        let mut extra: Vec<SessionId> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|sid| !seen.contains(sid))
+            .collect();
+        extra.sort_unstable();
+        ordered.extend(extra);
+        ordered
+    }
+
+    fn insert_session_ordered(&mut self, sid: SessionId, session: SessionState) {
+        let conn_id = session.profile.id;
+        let mut order = self.ordered_session_ids();
+        self.sessions.insert(sid, session);
+        order.retain(|id| self.sessions.contains_key(id));
+        if !order.contains(&sid) {
+            if let Some(last_idx) = order
+                .iter()
+                .rposition(|id| self.sessions.get(id).is_some_and(|s| s.profile.id == conn_id))
+            {
+                order.insert(last_idx + 1, sid);
+            } else {
+                order.push(sid);
+            }
+        }
+        self.session_order = order;
+    }
+
+    /// Returns all open session IDs belonging to `connection_id` in rail order.
+    pub fn sessions_for_connection(&self, connection_id: ConnectionId) -> Vec<SessionId> {
+        self.ordered_session_ids()
+            .into_iter()
+            .filter(|sid| {
+                self.sessions
+                    .get(sid)
+                    .is_some_and(|s| s.profile.id == connection_id)
+            })
+            .collect()
+    }
+
+    /// Finds an existing open session for `(connection_id, database)`.
+    pub fn find_session_for_connection_and_database(
+        &self,
+        connection_id: ConnectionId,
+        database: &str,
+    ) -> Option<SessionId> {
+        self.ordered_session_ids().into_iter().find(|sid| {
+            self.sessions.get(sid).is_some_and(|s| {
+                s.profile.id == connection_id && s.current_database_name() == Some(database)
+            })
+        })
+    }
+
     pub fn find_session_for_connection(&self, connection_id: ConnectionId) -> Option<SessionId> {
-        self.sessions
-            .values()
-            .find(|s| s.profile.id == connection_id)
-            .map(|s| s.id)
+        let default_db = self
+            .connections
+            .iter()
+            .find(|c| c.id == connection_id)
+            .and_then(|c| c.database.as_deref());
+        if let Some(db) = default_db
+            && let Some(sid) = self.find_session_for_connection_and_database(connection_id, db)
+        {
+            return Some(sid);
+        }
+        if let Screen::Workspace(active_sid) = self.screen
+            && self
+                .sessions
+                .get(&active_sid)
+                .is_some_and(|s| s.profile.id == connection_id)
+        {
+            return Some(active_sid);
+        }
+        self.sessions_for_connection(connection_id).into_iter().next()
+    }
+
+    fn sync_pane_layout(&mut self, from_sid: Option<SessionId>, to_sid: SessionId) {
+        let Some(src_sid) = from_sid.filter(|&id| id != to_sid) else {
+            return;
+        };
+        let Some((sb_w, sb_open, ins_w, ins_open)) = self.sessions.get(&src_sid).map(|s| {
+            (
+                s.sidebar_pane.width(),
+                s.sidebar_pane.is_open(),
+                s.inspector_pane.width(),
+                s.inspector_pane.is_open(),
+            )
+        }) else {
+            return;
+        };
+        if let Some(dst) = self.sessions.get_mut(&to_sid) {
+            dst.sidebar_pane.set_width(sb_w);
+            dst.sidebar_pane.set_open(sb_open);
+            dst.inspector_pane.set_width(ins_w);
+            dst.inspector_pane.set_open(ins_open);
+        }
+    }
+
+    /// Switches the workspace screen to an already-open session and syncs pane chrome.
+    pub fn switch_to_session(&mut self, session_id: SessionId, tx: &mut Tx) {
+        if !self.sessions.contains_key(&session_id) {
+            return;
+        }
+        let prev_sid = match self.screen {
+            Screen::Workspace(id) => Some(id),
+            Screen::Launcher => None,
+        };
+        self.sync_pane_layout(prev_sid, session_id);
+        self.rail_context_menu = None;
+        self.rail_hovered_session = None;
+        self.screen = Screen::Workspace(session_id);
+        self.sync_window_title(tx);
     }
 
     pub fn open_new_connection_form(&mut self, tx: &mut Tx) {
@@ -3096,7 +3281,12 @@ impl AppState {
             } else {
                 explicit_pw
             };
-            if let Some(existing_sid) = self.find_session_for_connection(pending.profile.id) {
+            let existing_sid = self
+                .active_session()
+                .filter(|s| s.profile.id == pending.profile.id)
+                .map(|s| s.id)
+                .or_else(|| self.find_session_for_connection(pending.profile.id));
+            if let Some(existing_sid) = existing_sid {
                 let needs_fresh = self.sessions.get(&existing_sid).is_some_and(|session| {
                     session.profile_out_of_sync
                         || session.profile.connection_target_changed(&pending.profile)
@@ -3115,10 +3305,24 @@ impl AppState {
                             true,
                         );
                     } else {
-                        self.start_connection_inner(pending.profile.id, pw, None, true, tx);
+                        self.apply_updated_profile_to_session(existing_sid, pw, tx);
                     }
                 } else {
-                    self.start_connection_inner(pending.profile.id, pw, None, false, tx);
+                    self.switch_to_session(existing_sid, tx);
+                    let should_reconnect = self.worker.is_some()
+                        && self.sessions.get(&existing_sid).is_some_and(|sess| {
+                            matches!(
+                                sess.status,
+                                ConnectionState::Disconnected { .. } | ConnectionState::Failed(_)
+                            )
+                        });
+                    if should_reconnect {
+                        if let Some(explicit) = pw {
+                            self.apply_updated_profile_to_session(existing_sid, Some(explicit), tx);
+                        } else {
+                            self.reconnect_session(existing_sid, tx);
+                        }
+                    }
                 }
             } else {
                 self.start_connection_inner(pending.profile.id, pw, None, false, tx);
@@ -3279,14 +3483,37 @@ impl AppState {
         if self.launcher_selected == Some(id) {
             self.launcher_selected = self.connections.first().map(|c| c.id);
         }
-        if let Some(sid) = self.find_session_for_connection(id) {
+        let to_close = self.sessions_for_connection(id);
+        if let Screen::Workspace(active_sid) = self.screen
+            && to_close.contains(&active_sid)
+            && let Some(survivor_sid) = self
+                .ordered_session_ids()
+                .into_iter()
+                .find(|sid| !to_close.contains(sid))
+        {
+            self.sync_pane_layout(Some(active_sid), survivor_sid);
+        }
+        for sid in to_close {
             if let Some(worker) = &self.worker {
                 worker.send(WorkerCmd::Disconnect { session_id: sid });
             }
             self.sessions.remove(&sid);
-            if self.screen == Screen::Workspace(sid) {
-                self.screen = Screen::Launcher;
+            self.session_order.retain(|&id| id != sid);
+            if self.rail_hovered_session == Some(sid) {
+                self.rail_hovered_session = None;
             }
+            if self.rail_context_menu.is_some_and(|(ctx_sid, _)| ctx_sid == sid) {
+                self.rail_context_menu = None;
+            }
+        }
+        if let Screen::Workspace(active_sid) = self.screen
+            && !self.sessions.contains_key(&active_sid)
+        {
+            self.screen = self
+                .ordered_session_ids()
+                .first()
+                .copied()
+                .map_or(Screen::Launcher, Screen::Workspace);
         }
         self.delete_confirm_error = None;
         self.overlay = OverlayState::None;
@@ -3322,13 +3549,17 @@ impl AppState {
         tx: &mut Tx,
     ) {
         self.launcher_context_menu = None;
+        let existing_sid = if let Some(ref db) = database_override {
+            self.find_session_for_connection_and_database(connection_id, db)
+        } else {
+            self.find_session_for_connection(connection_id)
+        };
         if !force_connect
-            && let Some(existing_sid) = self.find_session_for_connection(connection_id)
-            && database_override.is_none()
             && explicit_password.is_none()
+            && let Some(existing_sid) = existing_sid
         {
-            self.screen = Screen::Workspace(existing_sid);
             self.overlay = OverlayState::None;
+            self.switch_to_session(existing_sid, tx);
             let should_reconnect = self.worker.is_some()
                 && self.sessions.get(&existing_sid).is_some_and(|sess| {
                     matches!(
@@ -3337,9 +3568,7 @@ impl AppState {
                     )
                 });
             if should_reconnect {
-                self.reconnect_active(tx);
-            } else {
-                self.sync_window_title(tx);
+                self.reconnect_session(existing_sid, tx);
             }
             return;
         }
@@ -3358,6 +3587,7 @@ impl AppState {
                 connection_name: profile.name.clone(),
                 database_override,
                 preferred_schema: None,
+                apply_profile: false,
                 password: TextEdit::new(""),
                 error: None,
             });
@@ -3365,13 +3595,42 @@ impl AppState {
             return;
         }
 
-        let session_id = self
-            .find_session_for_connection(connection_id)
-            .unwrap_or_else(|| self.alloc_session_id());
+        let prev_sid = match self.screen {
+            Screen::Workspace(id) => Some(id),
+            Screen::Launcher => None,
+        };
+        let session_id = if let Some(ref db) = database_override {
+            self.find_session_for_connection_and_database(connection_id, db)
+                .unwrap_or_else(|| self.alloc_session_id())
+        } else {
+            self.active_session()
+                .filter(|s| s.profile.id == connection_id)
+                .map(|s| s.id)
+                .or_else(|| self.find_session_for_connection(connection_id))
+                .unwrap_or_else(|| self.alloc_session_id())
+        };
+        let existing_panes = self.sessions.get(&session_id).map(|old| {
+            (
+                old.sidebar_pane.width(),
+                old.sidebar_pane.is_open(),
+                old.inspector_pane.width(),
+                old.inspector_pane.is_open(),
+            )
+        });
         let req_id = self.alloc_req_id();
         let mut session = SessionState::new(session_id, profile.clone(), req_id);
+        session.target_database = database_override.clone().or_else(|| profile.database.clone());
         session.session_password = explicit_password.clone();
-        self.sessions.insert(session_id, session);
+        if let Some((sb_w, sb_open, ins_w, ins_open)) = existing_panes {
+            session.sidebar_pane.set_width(sb_w);
+            session.sidebar_pane.set_open(sb_open);
+            session.inspector_pane.set_width(ins_w);
+            session.inspector_pane.set_open(ins_open);
+        }
+        self.insert_session_ordered(session_id, session);
+        self.sync_pane_layout(prev_sid, session_id);
+        self.rail_context_menu = None;
+        self.rail_hovered_session = None;
         self.screen = Screen::Workspace(session_id);
         self.overlay = OverlayState::None;
         self.sync_window_title(tx);
@@ -3401,9 +3660,14 @@ impl AppState {
         let connection_id = prompt.connection_id;
         let database_override = prompt.database_override.clone();
         let preferred_schema = prompt.preferred_schema.clone();
+        let apply_profile = prompt.apply_profile;
         if let Some(sid) = session_id
             && self.sessions.contains_key(&sid)
         {
+            if apply_profile {
+                self.apply_updated_profile_to_session(sid, Some(pw), tx);
+                return;
+            }
             let requires_nonempty = self.sessions.get(&sid).is_some_and(|s| {
                 s.profile_out_of_sync
                     && s.profile.engine != DbEngine::Sqlite
@@ -3449,6 +3713,134 @@ impl AppState {
         self.start_or_focus_connection(connection_id, Some(pw), database_override, tx);
     }
 
+    /// Opens `database` on the active session's connection in a new sidebar tab,
+    /// or focuses the already-open tab if `(connection_id, database)` is already open.
+    pub fn open_database_session(&mut self, database: String, tx: &mut Tx) {
+        let Screen::Workspace(cur_sid) = self.screen else {
+            return;
+        };
+        let Some((conn_id, profile, out_of_sync, cur_connected, cur_active_db, cur_pw, headless_meta)) =
+            self.sessions.get(&cur_sid).map(|sess| {
+                let connected = sess.status.as_connected();
+                let meta = connected.map(|data| {
+                    (
+                        data.server_version.clone(),
+                        data.mysql_quote_mode,
+                        data.mysql_grid_quote_mode,
+                        data.postgres_session_mode.clone(),
+                        data.databases.clone(),
+                    )
+                });
+                (
+                    sess.profile.id,
+                    sess.profile.clone(),
+                    sess.profile_out_of_sync,
+                    connected.is_some(),
+                    connected.and_then(|c| c.active_database.clone()),
+                    sess.session_password.clone(),
+                    meta,
+                )
+            })
+        else {
+            return;
+        };
+
+        if let Some(existing_sid) = self.find_session_for_connection_and_database(conn_id, &database) {
+            self.overlay = OverlayState::None;
+            self.switch_to_session(existing_sid, tx);
+            let should_reconnect = self.worker.is_some()
+                && self.sessions.get(&existing_sid).is_some_and(|sess| {
+                    matches!(
+                        sess.status,
+                        ConnectionState::Disconnected { .. } | ConnectionState::Failed(_)
+                    )
+                });
+            if should_reconnect {
+                self.reconnect_session(existing_sid, tx);
+            }
+            return;
+        }
+
+        if cur_connected && cur_active_db.is_none() {
+            self.select_database(database, tx);
+            return;
+        }
+
+        let inherited_pw = cur_pw.or_else(|| {
+            self.sessions
+                .values()
+                .find(|s| s.profile.id == conn_id && s.session_password.is_some())
+                .and_then(|s| s.session_password.clone())
+        });
+
+        if profile.engine != DbEngine::Sqlite
+            && profile.password_mode == PasswordMode::AskEveryTime
+            && inherited_pw.is_none()
+        {
+            self.overlay = OverlayState::PasswordPrompt(PasswordPromptState {
+                session_id: None,
+                connection_id: conn_id,
+                connection_name: profile.name.clone(),
+                database_override: Some(database),
+                preferred_schema: None,
+                apply_profile: false,
+                password: TextEdit::new(""),
+                error: None,
+            });
+            tx.focus_when_shown("password-prompt-input", true);
+            return;
+        }
+
+        let new_sid = self.alloc_session_id();
+        let req_id = self.alloc_req_id();
+        let mut session = SessionState::new(new_sid, profile.clone(), req_id);
+        session.profile_out_of_sync = out_of_sync;
+        session.target_database = Some(database.clone());
+        session.session_password = inherited_pw.clone();
+        if self.worker.is_none()
+            && let Some((server_version, mysql_quote_mode, mysql_grid_quote_mode, postgres_session_mode, databases)) =
+                headless_meta
+        {
+            session.status = ConnectionState::Connected(Box::new(ConnectedData {
+                server_version,
+                mode_seq: 0,
+                mysql_quote_mode,
+                mysql_grid_quote_mode,
+                postgres_session_mode,
+                databases,
+                active_database: Some(database.clone()),
+                schemas: Vec::new(),
+                active_schema: None,
+                objects: Vec::new(),
+                expanded_columns: HashMap::new(),
+                selected_object: None,
+            }));
+        }
+
+        self.insert_session_ordered(new_sid, session);
+        self.sync_pane_layout(Some(cur_sid), new_sid);
+        self.rail_context_menu = None;
+        self.rail_hovered_session = None;
+        self.overlay = OverlayState::None;
+        self.screen = Screen::Workspace(new_sid);
+        self.sync_window_title(tx);
+
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::LoadQueryLibrary {
+                session_id: new_sid,
+                connection_id: conn_id,
+            });
+            worker.send(WorkerCmd::Connect {
+                session_id: new_sid,
+                req_id,
+                profile,
+                prompt_password: inherited_pw,
+                database: Some(database),
+                preferred_schema: None,
+            });
+        }
+    }
+
     pub fn select_database(&mut self, database: String, tx: &mut Tx) {
         let Screen::Workspace(session_id) = self.screen else {
             return;
@@ -3477,6 +3869,7 @@ impl AppState {
         } else {
             session.active_connect_req_id = req_id;
             session.pending_db_switch_req = has_worker.then_some(req_id);
+            session.target_database = Some(database.clone());
             if let ConnectionState::Connected(ref mut data) = session.status {
                 data.active_database = Some(database.clone());
                 data.selected_object = None;
@@ -6162,12 +6555,16 @@ impl AppState {
                 sql: sql.clone(),
                 updated_at: chrono::Utc::now(),
             };
-            session.saved_queries.retain(|q| q.id != local_id);
-            session.saved_queries.insert(0, saved);
             if let Some(q) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) {
                 q.saved_query_id = Some(local_id);
                 q.title = name.clone();
                 q.saved_snapshot = sql;
+            }
+            for sess in self.sessions.values_mut() {
+                sess.saved_queries.retain(|q| q.id != local_id);
+                if target_connection_id.is_none() || sess.profile.id == session_connection_id {
+                    sess.saved_queries.insert(0, saved.clone());
+                }
             }
         } else if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::SaveQuery {
@@ -6240,16 +6637,17 @@ impl AppState {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
-        let Some(session) = self.sessions.get_mut(&session_id) else {
+        let Some(connection_id) = self.sessions.get(&session_id).map(|s| s.profile.id) else {
             return;
         };
-        let connection_id = session.profile.id;
-        session.saved_queries.retain(|q| q.id != id);
-        for tab in &mut session.tabs {
-            if let Some(q) = tab.as_query_mut()
-                && q.saved_query_id == Some(id)
-            {
-                q.saved_query_id = None;
+        for sess in self.sessions.values_mut() {
+            sess.saved_queries.retain(|q| q.id != id);
+            for tab in &mut sess.tabs {
+                if let Some(q) = tab.as_query_mut()
+                    && q.saved_query_id == Some(id)
+                {
+                    q.saved_query_id = None;
+                }
             }
         }
         if let Some(worker) = &self.worker {
@@ -6265,11 +6663,14 @@ impl AppState {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
-        let Some(session) = self.sessions.get_mut(&session_id) else {
+        let Some(connection_id) = self.sessions.get(&session_id).map(|s| s.profile.id) else {
             return;
         };
-        let connection_id = session.profile.id;
-        session.query_history.clear();
+        for sess in self.sessions.values_mut() {
+            if sess.profile.id == connection_id {
+                sess.query_history.clear();
+            }
+        }
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::ClearQueryHistory {
                 session_id,
@@ -6306,11 +6707,40 @@ impl AppState {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
-        let Some(session) = self.sessions.get(&session_id) else {
+        self.apply_updated_profile_to_session(session_id, None, tx);
+    }
+
+    pub fn apply_updated_profile_to_session(
+        &mut self,
+        session_id: SessionId,
+        explicit_password: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let Some((
+            conn_id,
+            dirty_tab_id,
+            old_profile_db,
+            old_cur_db,
+            sb_w,
+            sb_open,
+            ins_w,
+            ins_open,
+        )) = self.sessions.get(&session_id).map(|session| {
+            (
+                session.profile.id,
+                session.first_dirty_table_tab_id(),
+                session.profile.database.clone(),
+                session.current_database_name().map(str::to_owned),
+                session.sidebar_pane.width(),
+                session.sidebar_pane.is_open(),
+                session.inspector_pane.width(),
+                session.inspector_pane.is_open(),
+            )
+        }) else {
             return;
         };
-        let conn_id = session.profile.id;
-        if let Some(dirty_tab_id) = session.first_dirty_table_tab_id() {
+        if let Some(dirty_tab_id) = dirty_tab_id {
+            self.switch_to_session(session_id, tx);
             self.focus_dirty_table_tab(session_id, dirty_tab_id, tx);
             self.set_notice(
                 "Commit or discard staged edits before connecting to the updated target.",
@@ -6318,16 +6748,69 @@ impl AppState {
             );
             return;
         }
-        if !self.connections.iter().any(|c| c.id == conn_id) {
+        let Some(profile) = self.connections.iter().find(|c| c.id == conn_id).cloned() else {
+            return;
+        };
+        let target_db = if profile.database != old_profile_db {
+            profile.database.clone()
+        } else {
+            old_cur_db.or_else(|| profile.database.clone())
+        };
+        if profile.engine != DbEngine::Sqlite
+            && profile.password_mode == PasswordMode::AskEveryTime
+            && explicit_password.is_none()
+        {
+            self.overlay = OverlayState::PasswordPrompt(PasswordPromptState {
+                session_id: Some(session_id),
+                connection_id: conn_id,
+                connection_name: profile.name,
+                database_override: target_db,
+                preferred_schema: None,
+                apply_profile: true,
+                password: TextEdit::new(""),
+                error: None,
+            });
+            tx.focus_when_shown("password-prompt-input", true);
             return;
         }
-        self.start_connection_inner(conn_id, None, None, true, tx);
+        let req_id = self.alloc_req_id();
+        let mut session = SessionState::new(session_id, profile.clone(), req_id);
+        session.target_database = target_db.clone();
+        session.session_password = explicit_password.clone();
+        session.sidebar_pane.set_width(sb_w);
+        session.sidebar_pane.set_open(sb_open);
+        session.inspector_pane.set_width(ins_w);
+        session.inspector_pane.set_open(ins_open);
+        self.insert_session_ordered(session_id, session);
+        self.rail_context_menu = None;
+        self.rail_hovered_session = None;
+        self.screen = Screen::Workspace(session_id);
+        self.overlay = OverlayState::None;
+        self.sync_window_title(tx);
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::LoadQueryLibrary {
+                session_id,
+                connection_id: conn_id,
+            });
+            worker.send(WorkerCmd::Connect {
+                session_id,
+                req_id,
+                profile,
+                prompt_password: explicit_password,
+                database: target_db,
+                preferred_schema: None,
+            });
+        }
     }
 
     pub fn reconnect_active(&mut self, tx: &mut Tx) {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
+        self.reconnect_session(session_id, tx);
+    }
+
+    pub fn reconnect_session(&mut self, session_id: SessionId, tx: &mut Tx) {
         if let Some(session) = self.sessions.get(&session_id)
             && self
                 .pending_profile_save
@@ -6372,6 +6855,7 @@ impl AppState {
                 connection_name: name,
                 database_override: active_db,
                 preferred_schema,
+                apply_profile: false,
                 password: TextEdit::new(""),
                 error,
             });
@@ -6382,7 +6866,9 @@ impl AppState {
         session.active_connect_req_id = req_id;
         session.pending_db_switch_req = None;
         session.set_status(ConnectionState::Reconnecting);
-        self.sync_window_title(tx);
+        if self.screen == Screen::Workspace(session_id) {
+            self.sync_window_title(tx);
+        }
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::Connect {
                 session_id,
@@ -6399,6 +6885,10 @@ impl AppState {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
+        self.disconnect_session(session_id, tx);
+    }
+
+    pub fn disconnect_session(&mut self, session_id: SessionId, tx: &mut Tx) {
         let req_id = self.alloc_req_id();
         let Some(session) = self.sessions.get_mut(&session_id) else {
             return;
@@ -6411,7 +6901,91 @@ impl AppState {
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::Disconnect { session_id });
         }
+        if self.screen == Screen::Workspace(session_id) {
+            self.sync_window_title(tx);
+        }
+    }
+
+    /// Closes an open sidebar session tab, guarding uncommitted staged edits and focusing a neighbor.
+    pub fn close_session(&mut self, session_id: SessionId, tx: &mut Tx) {
+        let Some(dirty_tab_id) = self
+            .sessions
+            .get(&session_id)
+            .map(SessionState::first_dirty_table_tab_id)
+        else {
+            return;
+        };
+        if let Some(dirty_tab_id) = dirty_tab_id {
+            self.switch_to_session(session_id, tx);
+            self.focus_dirty_table_tab(session_id, dirty_tab_id, tx);
+            self.set_notice(
+                "Commit or discard staged edits before closing this connection tab.",
+                true,
+            );
+            return;
+        }
+        let ordered = self.ordered_session_ids();
+        let next_active = ordered.iter().position(|&id| id == session_id).and_then(|idx| {
+            ordered
+                .get(idx + 1)
+                .copied()
+                .or_else(|| idx.checked_sub(1).and_then(|i| ordered.get(i).copied()))
+        });
+        let was_active = self.screen == Screen::Workspace(session_id);
+        if was_active && let Some(next_sid) = next_active {
+            self.sync_pane_layout(Some(session_id), next_sid);
+        }
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::Disconnect { session_id });
+        }
+        self.sessions.remove(&session_id);
+        self.session_order.retain(|&id| id != session_id);
+        if self.rail_hovered_session == Some(session_id) {
+            self.rail_hovered_session = None;
+        }
+        if self.rail_context_menu.is_some_and(|(ctx_sid, _)| ctx_sid == session_id) {
+            self.rail_context_menu = None;
+        }
+        let clear_overlay = match &self.overlay {
+            OverlayState::PasswordPrompt(p) => p.session_id == Some(session_id),
+            OverlayState::SaveQuery(m) => m.session_id == session_id,
+            OverlayState::SafetyConfirm(m) => m.session_id == session_id,
+            _ => false,
+        };
+        if clear_overlay {
+            self.overlay = OverlayState::None;
+        }
+        if was_active {
+            self.screen = next_active.map_or(Screen::Launcher, Screen::Workspace);
+        }
         self.sync_window_title(tx);
+    }
+
+    pub fn close_active_session(&mut self, tx: &mut Tx) {
+        if let Screen::Workspace(session_id) = self.screen {
+            self.close_session(session_id, tx);
+        }
+    }
+
+    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) open sidebar session tab.
+    pub fn cycle_session(&mut self, delta: isize, tx: &mut Tx) {
+        let ordered = self.ordered_session_ids();
+        if ordered.len() <= 1 {
+            return;
+        }
+        let target = match self.screen {
+            Screen::Workspace(cur_sid) => ordered
+                .iter()
+                .position(|&id| id == cur_sid)
+                .map(|idx| {
+                    let len = ordered.len() as isize;
+                    let next = (idx as isize + delta).rem_euclid(len) as usize;
+                    ordered[next]
+                })
+                .unwrap_or(ordered[0]),
+            Screen::Launcher => ordered[0],
+        };
+        self.switch_to_session(target, tx);
     }
 
     pub fn open_picker(&mut self, kind: PickerKind, tx: &mut Tx) {
@@ -6540,6 +7114,7 @@ impl AppState {
                 connection_name: name,
                 database_override: db,
                 preferred_schema: schema,
+                apply_profile: false,
                 password: TextEdit::new(""),
                 error: Some(error.to_string()),
             });
@@ -6586,6 +7161,7 @@ impl AppState {
                         .clone()
                         .filter(|(s, n)| objects.iter().any(|o| o.schema == *s && o.name == *n));
 
+                    session.target_database = active_database.clone();
                     session.set_status(ConnectionState::Connected(Box::new(ConnectedData {
                         server_version: server_info.version,
                         mode_seq: 0,
@@ -6756,6 +7332,7 @@ impl AppState {
                         connection_name: name,
                         database_override: db,
                         preferred_schema: schema,
+                        apply_profile: false,
                         password: TextEdit::new(""),
                         error: Some(error.to_string()),
                     });
@@ -6817,6 +7394,7 @@ impl AppState {
                             .as_connected()
                             .and_then(|c| c.active_database.as_deref())
                             != Some(active_database.as_str());
+                    session.target_database = Some(active_database.clone());
                     if let ConnectionState::Connected(ref mut data) = session.status {
                         if let Some(version) = server_version {
                             data.server_version = version;
@@ -7061,50 +7639,63 @@ impl AppState {
                 logs,
                 recorded_history,
             } => {
-                let Some(session) = self.sessions.get_mut(&session_id) else {
-                    return;
-                };
-                append_logs(&mut session.console_entries, logs);
-                if let Some(entry) = recorded_history {
-                    session.query_history.insert(0, entry);
-                    if session.query_history.len() > 200 {
-                        session.query_history.truncate(200);
+                let origin_conn_id = {
+                    let Some(session) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    append_logs(&mut session.console_entries, logs);
+                    if let Some(ref entry) = recorded_history {
+                        session.query_history.insert(0, entry.clone());
+                        if session.query_history.len() > 200 {
+                            session.query_history.truncate(200);
+                        }
                     }
-                }
-                if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut)
-                    && tab.active_req_id == Some(req_id)
-                {
-                    tab.running = false;
-                    tab.cancelling = false;
-                    tab.active_req_id = None;
-                    match result {
-                        Ok(batch) => {
-                            tab.result_gen = tab.result_gen.wrapping_add(1);
-                            let BatchOutcomes {
-                                results,
-                                total_duration_ms,
-                                cancelled,
-                                error_msg,
-                            } = unpack_batch(tab_id, tab.result_gen, batch);
-                            tab.elapsed_ms = total_duration_ms;
-                            tab.total_duration_ms = Some(total_duration_ms);
-                            tab.batch_cancelled = cancelled;
-                            tab.batch_error = error_msg;
-                            let detected_explain = (results.len() == 1)
-                                .then(|| ExplainPlan::try_extract_from_result(&results[0].statement))
-                                .flatten();
-                            tab.results = results;
-                            tab.active_result = 0;
-                            if let Some(plan) = detected_explain {
-                                tab.explain_plan = Some(plan);
-                                tab.explain_error = None;
-                                tab.show_explain = true;
+                    if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut)
+                        && tab.active_req_id == Some(req_id)
+                    {
+                        tab.running = false;
+                        tab.cancelling = false;
+                        tab.active_req_id = None;
+                        match result {
+                            Ok(batch) => {
+                                tab.result_gen = tab.result_gen.wrapping_add(1);
+                                let BatchOutcomes {
+                                    results,
+                                    total_duration_ms,
+                                    cancelled,
+                                    error_msg,
+                                } = unpack_batch(tab_id, tab.result_gen, batch);
+                                tab.elapsed_ms = total_duration_ms;
+                                tab.total_duration_ms = Some(total_duration_ms);
+                                tab.batch_cancelled = cancelled;
+                                tab.batch_error = error_msg;
+                                let detected_explain = (results.len() == 1)
+                                    .then(|| ExplainPlan::try_extract_from_result(&results[0].statement))
+                                    .flatten();
+                                tab.results = results;
+                                tab.active_result = 0;
+                                if let Some(plan) = detected_explain {
+                                    tab.explain_plan = Some(plan);
+                                    tab.explain_error = None;
+                                    tab.show_explain = true;
+                                }
+                            }
+                            Err(err) => {
+                                tab.batch_cancelled = matches!(err, tb_core::DbError::Cancelled);
+                                if !matches!(err, tb_core::DbError::Disconnected) {
+                                    tab.batch_error = Some(err.to_string());
+                                }
                             }
                         }
-                        Err(err) => {
-                            tab.batch_cancelled = matches!(err, tb_core::DbError::Cancelled);
-                            if !matches!(err, tb_core::DbError::Disconnected) {
-                                tab.batch_error = Some(err.to_string());
+                    }
+                    session.profile.id
+                };
+                if let Some(entry) = recorded_history {
+                    for (&sid, other) in &mut self.sessions {
+                        if sid != session_id && other.profile.id == origin_conn_id {
+                            other.query_history.insert(0, entry.clone());
+                            if other.query_history.len() > 200 {
+                                other.query_history.truncate(200);
                             }
                         }
                     }
@@ -7129,18 +7720,43 @@ impl AppState {
                 saved_queries,
                 error,
             } => {
+                let mut origin_conn_id = None;
+                let mut sync_title = false;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.saved_queries = saved_queries;
+                    origin_conn_id = Some(session.profile.id);
+                    session.saved_queries = saved_queries.clone();
                     if let (Some(saved_q), Some(tid)) = (saved, tab_id)
                         && let Some(tab) = session.tab_mut(tid).and_then(WorkspaceTab::as_query_mut)
                     {
                         tab.saved_query_id = Some(saved_q.id);
                         tab.title = saved_q.name;
                         tab.saved_snapshot = saved_q.sql;
-                        if self.screen == Screen::Workspace(session_id) {
-                            self.sync_window_title(tx);
+                        sync_title = self.screen == Screen::Workspace(session_id);
+                    }
+                }
+                if let Some(conn_id) = origin_conn_id {
+                    let global_queries: Vec<SavedQuery> = saved_queries
+                        .iter()
+                        .filter(|q| q.connection_id.is_none())
+                        .cloned()
+                        .collect();
+                    for (&sid, other) in &mut self.sessions {
+                        if sid == session_id {
+                            continue;
+                        }
+                        if other.profile.id == conn_id {
+                            other.saved_queries = saved_queries.clone();
+                        } else {
+                            other.saved_queries.retain(|q| q.connection_id.is_some());
+                            other.saved_queries.extend(global_queries.iter().cloned());
+                            other
+                                .saved_queries
+                                .sort_by_key(|a| std::cmp::Reverse(a.updated_at));
                         }
                     }
+                }
+                if sync_title {
+                    self.sync_window_title(tx);
                 }
                 if let Some(err) = error {
                     self.set_notice(err, true);
@@ -7151,8 +7767,16 @@ impl AppState {
                 session_id,
                 history,
             } => {
+                let origin_conn_id = self.sessions.get(&session_id).map(|s| s.profile.id);
                 if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.query_history = history;
+                    session.query_history = history.clone();
+                }
+                if let Some(conn_id) = origin_conn_id {
+                    for (&sid, other) in &mut self.sessions {
+                        if sid != session_id && other.profile.id == conn_id {
+                            other.query_history = history.clone();
+                        }
+                    }
                 }
             }
 
@@ -7985,7 +8609,7 @@ impl AppState {
     pub fn has_uncommitted_staged_edits(&self) -> bool {
         self.sessions
             .values()
-            .any(|session| session.tabs.iter().filter_map(WorkspaceTab::as_table).any(|tab| tab.staged.has_changes()))
+            .any(SessionState::has_staged_edits_or_committing)
     }
 
     pub fn sync_window_title(&self, tx: &mut Tx) {

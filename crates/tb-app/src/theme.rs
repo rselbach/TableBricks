@@ -132,6 +132,106 @@ pub fn swatch_color(color: AccentColor, dark: bool) -> Color {
     }
 }
 
+/// Visual tokens for the Environment Spine multi-session rail.
+#[derive(Clone, Copy, Debug)]
+pub struct RailSurfacePalette {
+    pub rail_bg: Color,
+    pub pod_bg: Color,
+    pub pod_border: Color,
+}
+
+/// Resolves surface colors for the outer Environment Spine rail in light or dark mode.
+pub fn rail_surface_colors(dark: bool) -> RailSurfacePalette {
+    if dark {
+        RailSurfacePalette {
+            rail_bg: oklch(0.112, 0.008, 255.0),
+            pod_bg: oklch(0.148, 0.008, 255.0),
+            pod_border: oklch(0.232, 0.01, 255.0),
+        }
+    } else {
+        RailSurfacePalette {
+            rail_bg: oklch(0.916, 0.007, 255.0),
+            pod_bg: oklch(0.948, 0.005, 255.0),
+            pod_border: oklch(0.865, 0.009, 255.0),
+        }
+    }
+}
+
+/// Soft environment ink and border tokens for inactive tiles on the Environment Spine rail.
+#[derive(Clone, Copy, Debug)]
+pub struct RailEnvPalette {
+    pub soft_fg: Color,
+    pub soft_border: Color,
+}
+
+/// Resolves soft environment tint colors for inactive rail tiles.
+pub fn rail_env_colors(env: EnvTag, color: AccentColor, dark: bool) -> RailEnvPalette {
+    let resolved = match color {
+        AccentColor::Neutral => env.default_color(),
+        other => other,
+    };
+    let hue = match resolved {
+        AccentColor::Neutral => return neutral_rail_env_palette(dark),
+        AccentColor::Green => 150.0,
+        AccentColor::Blue => 242.0,
+        AccentColor::Amber => 75.0,
+        AccentColor::Red => 25.0,
+        AccentColor::Purple => 295.0,
+    };
+    if resolved == AccentColor::Red {
+        if dark {
+            RailEnvPalette {
+                soft_fg: oklch(0.75, 0.12, hue),
+                soft_border: oklch(0.36, 0.075, hue),
+            }
+        } else {
+            RailEnvPalette {
+                soft_fg: oklch(0.48, 0.14, hue),
+                soft_border: oklch(0.83, 0.07, hue),
+            }
+        }
+    } else if dark {
+        RailEnvPalette {
+            soft_fg: oklch(0.73, 0.09, hue),
+            soft_border: oklch(0.33, 0.05, hue),
+        }
+    } else {
+        RailEnvPalette {
+            soft_fg: oklch(0.46, 0.11, hue),
+            soft_border: oklch(0.84, 0.05, hue),
+        }
+    }
+}
+
+fn neutral_rail_env_palette(dark: bool) -> RailEnvPalette {
+    if dark {
+        RailEnvPalette {
+            soft_fg: oklch(0.68, 0.008, 255.0),
+            soft_border: oklch(0.30, 0.008, 255.0),
+        }
+    } else {
+        RailEnvPalette {
+            soft_fg: oklch(0.45, 0.009, 255.0),
+            soft_border: oklch(0.82, 0.008, 255.0),
+        }
+    }
+}
+
+/// Soft rail tile colors for disconnected or failed sessions.
+pub fn disconnected_rail_env_colors(dark: bool) -> RailEnvPalette {
+    if dark {
+        RailEnvPalette {
+            soft_fg: oklch(0.76, 0.12, 22.0),
+            soft_border: oklch(0.42, 0.10, 22.0),
+        }
+    } else {
+        RailEnvPalette {
+            soft_fg: oklch(0.48, 0.14, 22.0),
+            soft_border: oklch(0.79, 0.10, 20.0),
+        }
+    }
+}
+
 /// Visual tokens for the docked auto-update card in the launcher rail and workspace sidebar.
 #[derive(Clone, Copy, Debug)]
 pub struct UpdateCardPalette {
