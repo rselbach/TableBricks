@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TableBricks — SQL without the clutter</title>
+  <meta name="description" content="A fast, native SQL client for PostgreSQL, MySQL, and SQLite on macOS and Linux. Staged diffs, production safety checks, and visual query plans." />
+  <link rel="canonical" href="https://tablebricks.app/" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://tablebricks.app/" />
+  <meta property="og:title" content="TableBricks — SQL without the clutter" />
+  <meta property="og:description" content="A fast, native SQL client for PostgreSQL, MySQL, and SQLite on macOS and Linux." />
+  <meta property="og:image" content="https://tablebricks.app/shots/hero-light.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="TableBricks — SQL without the clutter" />
+  <meta name="twitter:description" content="A fast, native SQL client for PostgreSQL, MySQL, and SQLite on macOS and Linux." />
+  <meta name="twitter:image" content="https://tablebricks.app/shots/hero-light.jpg" />
+
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="brick-stripe" aria-hidden="true">
+    <span></span><span></span><span></span><span></span>
+  </div>
+
+  <header id="top" class="site-header">
+    <div class="container nav-inner">
+      <a href="#top" class="brand">
+        <img src="/icon-128.png" alt="TableBricks" width="28" height="28" />
+        <span>TableBricks</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="https://github.com/rselbach/TableBricks/releases" target="_blank" rel="noreferrer">Releases ↗</a>
+        <a href="https://github.com/rselbach/TableBricks" target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero: Unified Download Card + Workspace Screenshot -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1 class="hero-title">SQL without<br />the clutter.</h1>
+
+          <div class="engine-pills">
+            <span>PostgreSQL</span>
+            <span>MySQL</span>
+            <span>SQLite</span>
+          </div>
+
+          <div class="dl-card">
+            <div class="dl-card-head">
+              <span class="dl-card-label">Download</span>
+              <span class="dl-card-ver">v0.6.1 · Free</span>
+            </div>
+
+            <a class="dl-primary" href="https://github.com/rselbach/TableBricks/releases/download/v0.6.1/TableBricks-0.6.1-macos-arm64.dmg">
+              <span>macOS (.dmg)</span>
+              <span class="dl-badge">Apple Silicon</span>
+            </a>
+
+            <div class="dl-zip-row">
+              <a class="dl-zip-link" href="https://github.com/rselbach/TableBricks/releases/download/v0.6.1/TableBricks-0.6.1-macos-arm64.zip">
+                or download macOS .zip
+              </a>
+            </div>
+
+            <div class="dl-linux">
+              <div class="dl-linux-row">
+                <span class="dl-linux-label">Linux .deb</span>
+                <div class="dl-arch-group">
+                  <a class="dl-arch-btn" href="https://github.com/rselbach/TableBricks/releases/download/v0.6.1/tablebricks_0.6.1_amd64.deb">amd64</a>
+                  <a class="dl-arch-btn" href="https://github.com/rselbach/TableBricks/releases/download/v0.6.1/tablebricks_0.6.1_arm64.deb">arm64</a>
+                </div>
+              </div>
+              <div class="dl-linux-row">
+                <span class="dl-linux-label">Linux .rpm</span>
+                <div class="dl-arch-group">
+                  <a class="dl-arch-btn" href="https://github.com/rselbach/TableBricks/releases/download/v0.6.1/tablebricks-0.6.1-1.x86_64.rpm">x86_64</a>
+                  <a class="dl-arch-btn" href="https://github.com/rselbach/TableBricks/releases/download/v0.6.1/tablebricks-0.6.1-1.aarch64.rpm">aarch64</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="hero-shot-bar">
+            <span class="zoom-hint">Click any screenshot to zoom</span>
+            <div class="theme-toggle" role="group" aria-label="Screenshot appearance">
+              <button type="button" class="theme-btn" data-theme="light" aria-pressed="true">Light</button>
+              <button type="button" class="theme-btn" data-theme="dark" aria-pressed="false">Dark</button>
+            </div>
+          </div>
+
+          <button type="button" class="shot-frame" data-zoom-target="hero-img" data-caption="TableBricks — Multi-session workspace" aria-label="Zoom TableBricks workspace screenshot">
+            <img id="hero-img" src="/shots/hero-light.jpg" alt="TableBricks workspace screenshot" width="1400" height="836" />
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Brick Highlight Strip -->
+    <div class="highlight-strip">
+      <div class="container highlight-inner">
+        <span class="highlight-item"><span class="dot" style="background: var(--orange);"></span>Staged transactions</span>
+        <span class="highlight-item"><span class="dot" style="background: var(--blue);"></span>Color-coded environments</span>
+        <span class="highlight-item"><span class="dot" style="background: var(--red);"></span>Production safety checks</span>
+        <span class="highlight-item"><span class="dot" style="background: var(--yellow);"></span>Visual query plans</span>
+      </div>
+    </div>
+
+    <!-- 2x2 Feature Screenshots -->
+    <section id="features" class="features">
+      <div class="container features-grid">
+        <figure class="shot-card">
+          <button type="button" class="shot-frame" data-src="/shots/diff.jpg" data-caption="Staged diffs — Review inline edits before committing" aria-label="Zoom Staged diffs screenshot">
+            <img src="/shots/diff.jpg" alt="TableBricks staged diffs" width="1400" height="875" loading="lazy" />
+          </button>
+          <figcaption class="shot-caption">
+            <span class="dot" style="background: var(--orange);"></span>
+            <div>
+              <div class="shot-title">Staged diffs</div>
+              <div class="shot-sub">Review inline edits before committing.</div>
+            </div>
+          </figcaption>
+        </figure>
+
+        <figure class="shot-card">
+          <button type="button" class="shot-frame" data-src="/shots/safety.jpg" data-caption="Production safety — Catch risky queries before they run" aria-label="Zoom Production safety screenshot">
+            <img src="/shots/safety.jpg" alt="TableBricks production safety check" width="1400" height="875" loading="lazy" />
+          </button>
+          <figcaption class="shot-caption">
+            <span class="dot" style="background: var(--red);"></span>
+            <div>
+              <div class="shot-title">Production safety</div>
+              <div class="shot-sub">Catch risky queries before they run.</div>
+            </div>
+          </figcaption>
+        </figure>
+
+        <figure class="shot-card">
+          <button type="button" class="shot-frame" data-src="/shots/sql.jpg" data-caption="SQL editor — Saved queries, history, and instant results" aria-label="Zoom SQL editor screenshot">
+            <img src="/shots/sql.jpg" alt="TableBricks SQL editor" width="1400" height="875" loading="lazy" />
+          </button>
+          <figcaption class="shot-caption">
+            <span class="dot" style="background: var(--blue);"></span>
+            <div>
+              <div class="shot-title">SQL editor</div>
+              <div class="shot-sub">Saved queries, history, and instant results.</div>
+            </div>
+          </figcaption>
+        </figure>
+
+        <figure class="shot-card">
+          <button type="button" class="shot-frame" data-src="/shots/explain.jpg" data-caption="Query plans — Read EXPLAIN output at a glance" aria-label="Zoom Query plans screenshot">
+            <img src="/shots/explain.jpg" alt="TableBricks visual EXPLAIN query plan" width="1400" height="875" loading="lazy" />
+          </button>
+          <figcaption class="shot-caption">
+            <span class="dot" style="background: var(--yellow);"></span>
+            <div>
+              <div class="shot-title">Query plans</div>
+              <div class="shot-sub">Read EXPLAIN output at a glance.</div>
+            </div>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="/icon-128.png" alt="TableBricks" width="20" height="20" />
+        <strong>TableBricks</strong>
+        <span>v0.6.1 · MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="#top">Download ↑</a>
+        <a href="https://github.com/rselbach/TableBricks" target="_blank" rel="noreferrer">GitHub ↗</a>
+        <a href="https://github.com/rselbach/TableBricks/releases" target="_blank" rel="noreferrer">Releases ↗</a>
+        <a href="https://github.com/rselbach/TableBricks/issues" target="_blank" rel="noreferrer">Issues ↗</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Lightbox -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview" hidden>
+    <div class="lightbox-inner">
+      <div class="lightbox-bar">
+        <span id="lightbox-caption"></span>
+        <button type="button" id="lightbox-close" class="lightbox-close">Close (Esc)</button>
+      </div>
+      <img id="lightbox-img" class="lightbox-img" src="" alt="Zoomed screenshot" />
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
