@@ -288,7 +288,6 @@ pub struct IndexInfo {
     pub definition: String,
 }
 
-/// Relation size estimates, transaction capability, comment, and synthesized DDL for a database object.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TableTransactionSupport {
     #[default]
@@ -459,7 +458,6 @@ impl TablePage {
     }
 }
 
-/// Typed representation of a PostgreSQL column cell preserving `NULL` vs empty strings and wire semantics.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CellValue {
     Null,
@@ -506,10 +504,11 @@ impl CellValue {
                 Ok(u) => Self::Uuid(u),
                 Err(_) => Self::Text(s),
             },
-            "timestamptz" | "timestamp" => {
-                let utc = parse_pg_timestamp(&s);
-                Self::Timestamp { raw: s, utc }
-            }
+            "timestamptz" => Self::Timestamp {
+                utc: parse_pg_offset_timestamp(&s),
+                raw: s,
+            },
+            "timestamp" => Self::Timestamp { raw: s, utc: None },
             "date" => Self::Date(s),
             "time" | "timetz" => Self::Time(s),
             "json" | "jsonb" => Self::Json(s),
@@ -666,7 +665,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_pg_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_pg_offset_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
@@ -681,7 +680,6 @@ fn parse_pg_timestamp(raw: &str) -> Option<DateTime<Utc>> {
             return Some(dt.with_timezone(&Utc));
         }
     }
-    // Naive timestamp intentionally yields `None` rather than fabricating a timezone.
     None
 }
 

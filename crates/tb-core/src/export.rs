@@ -147,8 +147,7 @@ fn push_csv_field(out: &mut String, raw: &str) {
 }
 
 fn unique_json_keys(columns: &[ColumnMeta]) -> Vec<String> {
-    // Pre-reserve all original column names so disambiguating duplicates never shadows another column.
-    let mut used: HashSet<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let mut reserved_keys: HashSet<String> = columns.iter().map(|c| c.name.clone()).collect();
     let mut first_seen: HashSet<&str> = HashSet::with_capacity(columns.len());
     let mut keys = Vec::with_capacity(columns.len());
     for (idx, col) in columns.iter().enumerate() {
@@ -158,7 +157,7 @@ fn unique_json_keys(columns: &[ColumnMeta]) -> Vec<String> {
             let mut suffix = idx;
             let key = loop {
                 let candidate = format!("{}_{suffix}", col.name);
-                if used.insert(candidate.clone()) {
+                if reserved_keys.insert(candidate.clone()) {
                     break candidate;
                 }
                 suffix += 1;

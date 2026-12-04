@@ -195,7 +195,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(cols[0].name, "student_id");
         assert!(cols[0].is_primary_key);
 
-        // Fetch sorted page 1 (limit 2, offset 0)
         let (page1, page1_logs) = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -229,10 +228,8 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(page1.rows[0][8], CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
         assert!(matches!(page1.rows[0][10], CellValue::Timestamp { .. }));
 
-        // Row 2 has SQL NULL email
         assert_eq!(page1.rows[1][3], CellValue::Null);
 
-        // Fetch page 2 (limit 2, offset 2) -> exact total 4
         let (page2, _) = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -252,7 +249,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert!(page2.total_is_exact);
         assert_eq!(page2.total_rows_estimate, Some(4));
 
-        // #22: Out-of-range offset recovers to last valid page and reports accurate exact total.
         let (oob_page, _) = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -288,7 +284,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(page2.rows[1][7], CellValue::Null);
         assert_eq!(page2.rows[1][8], CellValue::Bytes(Vec::new()));
 
-        // NULLS LAST sort check on nullable email column (DESC places Abed's NULL last)
         let (nulls_last, _) = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -305,7 +300,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             .expect("nulls last sort");
         assert_eq!(nulls_last.rows.last().expect("last row")[3], CellValue::Null);
 
-        // WHERE filter + DESC sort
         let (filtered, _) = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -323,7 +317,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(filtered.rows.len(), 3);
         assert_eq!(filtered.rows[0][0], CellValue::Int(3));
 
-        // Unknown sort column rejected
         let bad_sort = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -339,7 +332,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             .await;
         assert!(matches!(bad_sort, Err(DbError::InvalidInput(_))));
 
-        // Broken WHERE filter returns QueryFailed
         let bad_where = session
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -352,7 +344,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             .await;
         assert!(matches!(bad_where, Err(DbError::QueryFailed { .. })));
 
-        // Structure & Indexes introspection
         let (structure, _) = session
             .describe_table(&db_name, "students")
             .await
@@ -380,7 +371,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             .expect("describe_table view");
         assert!(view_struct.stats.ddl.contains("VIEW"));
 
-        // Multi-statement SQL execution
         let stmts = vec![
             format!("SELECT student_id, id, full_name, email, enrolled, gpa, profile, badge, created_at FROM {fq_students} ORDER BY student_id"),
             format!("SELECT COUNT(*) AS student_total FROM {fq_students}"),
@@ -401,7 +391,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(batch.results[0].rows[0][7], CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
         assert_eq!(batch.results[1].rows[0][0], CellValue::Int(4));
 
-        // Row limit enforcement
         let (limited, _) = session
             .execute_sql(&[stmts[0].clone()], Some(2))
             .await
@@ -410,7 +399,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert!(limited.results[0].truncated);
         assert_eq!(limited.results[0].total_rows_seen, 4);
 
-        // DML statement reports rows_affected
         let (dml, _) = session
             .execute_sql(
                 &[format!("UPDATE {fq_students} SET enrolled = TRUE WHERE student_id = 4")],
@@ -421,7 +409,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert!(!dml.results[0].is_tabular());
         assert_eq!(dml.results[0].rows_affected, Some(1));
 
-        // Syntax / missing table error stops subsequent statements cleanly
         let (bad_batch, _) = session
             .execute_sql(
                 &[
@@ -435,7 +422,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(bad_batch.results.len(), 1);
         assert!(bad_batch.results[0].error.is_some());
 
-        // Live out-of-band cancellation via KILL QUERY
         let (observer, _) = MysqlSession::connect(&admin, password.as_deref(), None)
             .await
             .expect("connect observer MySQL session");
@@ -479,7 +465,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
 
         shared.ping().await.expect("ping succeeds");
 
-        // FK Peek lookup
         let (peek, peek_log) = shared
             .fetch_fk_row(
                 &ForeignKeyRef::single(
@@ -516,7 +501,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             .await;
         assert!(matches!(null_peek, Err(DbError::InvalidInput(_))));
 
-        // EXPLAIN FORMAT=JSON
         let join_sql = format!(
             "SELECT s.full_name, g.room_name FROM {fq_students} s JOIN {fq_groups} g ON g.group_id = s.group_id ORDER BY s.student_id"
         );
@@ -534,7 +518,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             assert!(ana_plan.node_count() >= 1);
         }
 
-        // Staged transactional commit
         let mut staged = StagedChanges::new();
         staged.stage_cell_edit_with_raw(
             0,
@@ -576,7 +559,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         staged.stage_insert_cell_edit(draft, 6, StagedCellValue::Literal("Law".to_owned()));
         staged.stage_insert_cell_edit(draft, 9, StagedCellValue::Literal("1".to_owned()));
 
-        // Refetch page2 after the DML UPDATE set student_id = 4's enrolled = TRUE.
         let (fresh_page2, _) = shared
             .fetch_table_page(&PageRequest {
                 schema: db_name.clone(),
@@ -624,7 +606,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(after_commit.rows[3][0], CellValue::Int(5));
         assert_eq!(after_commit.rows[3][2], CellValue::Text("Pierce Hawthorne".to_owned()));
 
-        // Transactional rollback on PK conflict
         let rollback_stmts = vec![
             format!("UPDATE {fq_students} SET `full_name` = 'Should Rollback' WHERE `student_id` = 1;"),
             format!("INSERT INTO {fq_students} (`student_id`, `id`, `full_name`, `major`) VALUES (1, '33333333-3333-4444-5555-666666666666', 'Evil Abed', 'Film');"),
@@ -645,7 +626,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             .expect("refetch after rollback");
         assert_eq!(after_rollback.rows[0][2], CellValue::Text("Troy 'T-Bone' Barnes".to_owned()));
 
-        // Persistent editor connection (#12) preserves transactions, temporary tables, and @vars.
         let (ed_tx_res, _) = shared
             .execute_sql(
                 &[
@@ -700,7 +680,6 @@ fn live_mysql_introspection_data_grid_and_structure_roundtrip() {
             ]
         );
 
-        // Cancelling a running editor query retains the persistent connection and its temp table / @var state.
         let (observer2, _) = MysqlSession::connect(&admin, password.as_deref(), None)
             .await
             .expect("connect observer MySQL session for persistent cancel");

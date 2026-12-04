@@ -6,7 +6,6 @@ use tb_core::{ExportFormat, export_rows_for_engine};
 use crate::icons;
 use crate::state::{AppState, ExportModalState, OverlayState};
 
-/// Builds the modal dialog for previewing and exporting tabular rows to CSV, JSON, or SQL INSERT.
 pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
 

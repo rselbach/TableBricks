@@ -564,8 +564,14 @@ impl StagedChanges {
         }
 
         let mut mutations = Vec::with_capacity(self.updates.len() + self.inserts.len() + self.deletes.len());
+        let predicate_ctx = RowPredicateContext {
+            engine,
+            schema,
+            table,
+            pk_indices: &pk_indices,
+            column_sources,
+        };
 
-        // 1. Updates
         for (row_idx, upd) in &self.updates {
             if self.deletes.contains_key(row_idx) || upd.edits.is_empty() {
                 continue;
@@ -585,16 +591,8 @@ impl StagedChanges {
                 continue;
             }
             let row_label = format_row_label_with_sources(*row_idx, &pk_indices, column_sources, &upd.original_row);
-            let (pk_predicates, concurrency_predicates) = build_row_predicates_with_sources(
-                engine,
-                schema,
-                table,
-                &row_label,
-                &pk_indices,
-                column_sources,
-                &upd.original_row,
-                upd.original_raw_row.as_deref(),
-            )?;
+            let (pk_predicates, concurrency_predicates) =
+                predicate_ctx.build(&row_label, &upd.original_row, upd.original_raw_row.as_deref())?;
             mutations.push(StagedMutation::Update {
                 row_label,
                 assignments,
@@ -603,7 +601,6 @@ impl StagedChanges {
             });
         }
 
-        // 2. Inserts
         for draft in &self.inserts {
             let mut assignments = Vec::new();
             for (col_idx, src) in column_sources.iter().enumerate() {
@@ -625,19 +622,10 @@ impl StagedChanges {
             });
         }
 
-        // 3. Deletes
         for (row_idx, del) in &self.deletes {
             let row_label = format_row_label_with_sources(*row_idx, &pk_indices, column_sources, &del.original_row);
-            let (pk_predicates, concurrency_predicates) = build_row_predicates_with_sources(
-                engine,
-                schema,
-                table,
-                &row_label,
-                &pk_indices,
-                column_sources,
-                &del.original_row,
-                del.original_raw_row.as_deref(),
-            )?;
+            let (pk_predicates, concurrency_predicates) =
+                predicate_ctx.build(&row_label, &del.original_row, del.original_raw_row.as_deref())?;
             mutations.push(StagedMutation::Delete {
                 row_label,
                 pk_predicates,
@@ -826,74 +814,80 @@ fn format_row_label_with_sources(
     parts.join(", ")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_row_predicates_with_sources(
+struct RowPredicateContext<'a> {
     engine: DbEngine,
-    schema: &str,
-    table: &str,
-    row_label: &str,
-    pk_indices: &[usize],
-    column_sources: &[Option<ColumnMeta>],
-    row: &[CellValue],
-    raw_row: Option<&[RawCellValue]>,
-) -> Result<(Vec<StagedColumnValue>, Vec<StagedColumnValue>), StagingError> {
-    let mut pk_predicates = Vec::with_capacity(pk_indices.len());
-    for &idx in pk_indices {
-        let Some(col) = column_sources.get(idx).and_then(Option::as_ref) else {
-            continue;
-        };
-        let raw = raw_row.and_then(|r| r.get(idx)).cloned();
-        let display = row.get(idx).cloned().unwrap_or(CellValue::Null);
-        if raw.as_ref().is_some_and(RawCellValue::is_null) || display.is_null() {
-            return Err(StagingError::NullPrimaryKey {
-                schema: schema.to_owned(),
-                table: table.to_owned(),
-                row_label: row_label.to_owned(),
-            });
-        }
-        if engine == DbEngine::Sqlite
-            && matches!(raw, Some(RawCellValue::Sqlite(SqliteRawValue::NonUtf8Text(_))))
-        {
-            return Err(StagingError::UnbindableSqliteText {
-                schema: schema.to_owned(),
-                table: table.to_owned(),
-                row_label: row_label.to_owned(),
-            });
-        }
-        pk_predicates.push(StagedColumnValue {
-            column: col.clone(),
-            display,
-            raw,
-        });
-    }
+    schema: &'a str,
+    table: &'a str,
+    pk_indices: &'a [usize],
+    column_sources: &'a [Option<ColumnMeta>],
+}
 
-    let mut concurrency_predicates = Vec::with_capacity(column_sources.len().saturating_sub(pk_indices.len()));
-    for (idx, src) in column_sources.iter().enumerate() {
-        let Some(col) = src.as_ref() else {
-            continue;
-        };
-        if col.is_primary_key {
-            continue;
-        }
-        let raw = raw_row.and_then(|r| r.get(idx)).cloned();
-        let display = row.get(idx).cloned().unwrap_or(CellValue::Null);
-        if engine == DbEngine::Sqlite
-            && matches!(raw, Some(RawCellValue::Sqlite(SqliteRawValue::NonUtf8Text(_))))
-        {
-            return Err(StagingError::UnbindableSqliteText {
-                schema: schema.to_owned(),
-                table: table.to_owned(),
-                row_label: row_label.to_owned(),
+impl RowPredicateContext<'_> {
+    fn build(
+        &self,
+        row_label: &str,
+        row: &[CellValue],
+        raw_row: Option<&[RawCellValue]>,
+    ) -> Result<(Vec<StagedColumnValue>, Vec<StagedColumnValue>), StagingError> {
+        let mut pk_predicates = Vec::with_capacity(self.pk_indices.len());
+        for &idx in self.pk_indices {
+            let Some(col) = self.column_sources.get(idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            let raw = raw_row.and_then(|r| r.get(idx)).cloned();
+            let display = row.get(idx).cloned().unwrap_or(CellValue::Null);
+            if raw.as_ref().is_some_and(RawCellValue::is_null) || display.is_null() {
+                return Err(StagingError::NullPrimaryKey {
+                    schema: self.schema.to_owned(),
+                    table: self.table.to_owned(),
+                    row_label: row_label.to_owned(),
+                });
+            }
+            if self.engine == DbEngine::Sqlite
+                && matches!(raw, Some(RawCellValue::Sqlite(SqliteRawValue::NonUtf8Text(_))))
+            {
+                return Err(StagingError::UnbindableSqliteText {
+                    schema: self.schema.to_owned(),
+                    table: self.table.to_owned(),
+                    row_label: row_label.to_owned(),
+                });
+            }
+            pk_predicates.push(StagedColumnValue {
+                column: col.clone(),
+                display,
+                raw,
             });
         }
-        concurrency_predicates.push(StagedColumnValue {
-            column: col.clone(),
-            display,
-            raw,
-        });
-    }
 
-    Ok((pk_predicates, concurrency_predicates))
+        let mut concurrency_predicates =
+            Vec::with_capacity(self.column_sources.len().saturating_sub(self.pk_indices.len()));
+        for (idx, src) in self.column_sources.iter().enumerate() {
+            let Some(col) = src.as_ref() else {
+                continue;
+            };
+            if col.is_primary_key {
+                continue;
+            }
+            let raw = raw_row.and_then(|r| r.get(idx)).cloned();
+            let display = row.get(idx).cloned().unwrap_or(CellValue::Null);
+            if self.engine == DbEngine::Sqlite
+                && matches!(raw, Some(RawCellValue::Sqlite(SqliteRawValue::NonUtf8Text(_))))
+            {
+                return Err(StagingError::UnbindableSqliteText {
+                    schema: self.schema.to_owned(),
+                    table: self.table.to_owned(),
+                    row_label: row_label.to_owned(),
+                });
+            }
+            concurrency_predicates.push(StagedColumnValue {
+                column: col.clone(),
+                display,
+                raw,
+            });
+        }
+
+        Ok((pk_predicates, concurrency_predicates))
+    }
 }
 
 impl StagedCommitBatch {

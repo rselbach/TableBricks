@@ -3,7 +3,6 @@ use tb_update::UpdateStatus;
 
 use crate::state::{AppState, OverlayState, PickerKind, Screen};
 
-/// Logical user actions triggered by shortcuts, native menus, in-window menus, or toolbar controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     NewConnection,
@@ -53,7 +52,6 @@ pub enum Action {
     DismissOverlay,
 }
 
-/// Top-level menus and their Alt-key mnemonics for the in-window menu bar on Linux and Windows.
 pub const MENU_BAR_MENUS: &[(&str, char)] = &[
     ("File", 'f'),
     ("Edit", 'e'),
@@ -64,12 +62,10 @@ pub const MENU_BAR_MENUS: &[(&str, char)] = &[
     ("Help", 'h'),
 ];
 
-/// Returns whether TableBricks renders an in-window menu bar (Linux/Windows; macOS uses AppKit).
 pub const fn show_in_window_menu_bar() -> bool {
     !cfg!(target_os = "macos")
 }
 
-/// Snapshot of state flags reflected in native and in-window menu checked and enabled states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuContext {
     pub appearance: ColorScheme,
@@ -82,7 +78,6 @@ pub struct MenuContext {
 }
 
 impl MenuContext {
-    /// Initial menu context for the launcher before a session is opened.
     pub const fn for_launcher(appearance: ColorScheme) -> Self {
         Self {
             appearance,
@@ -95,7 +90,6 @@ impl MenuContext {
         }
     }
 
-    /// Derives current menu checked/enabled states from [`AppState`].
     pub fn from_state(s: &AppState) -> Self {
         let active = s.active_session();
         let in_workspace = active.is_some();
@@ -119,15 +113,12 @@ impl MenuContext {
     }
 }
 
-/// Returns whether the platform primary shortcut modifier (`Cmd` on macOS, `Ctrl` elsewhere) is pressed.
-///
 /// Note: Rune sets `mods.cmd` alongside `mods.ctrl` off macOS (and alongside `mods.logo` on macOS),
 /// so checking `mods.ctrl && !mods.cmd` would always fail on Linux and Windows.
 pub const fn is_primary_mod(mods: Mods) -> bool {
     is_primary_mod_on(mods, KeyPlatform::current())
 }
 
-/// [`is_primary_mod`] evaluated for a specific [`KeyPlatform`].
 pub const fn is_primary_mod_on(mods: Mods, platform: KeyPlatform) -> bool {
     match platform {
         KeyPlatform::Mac => mods.cmd && !mods.ctrl && !mods.alt,
@@ -135,7 +126,6 @@ pub const fn is_primary_mod_on(mods: Mods, platform: KeyPlatform) -> bool {
     }
 }
 
-/// Platform-aware primary modifier glyph (`⌘` on macOS, `Ctrl+` elsewhere).
 pub const fn primary_prefix() -> &'static str {
     if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" }
 }
@@ -150,7 +140,6 @@ const fn primary_mods(shift: bool) -> Mods {
     }
 }
 
-/// Returns the synthetic [`KeyEvent`] that drives a standard text-editing menu action.
 pub fn edit_key_event(action: Action) -> Option<KeyEvent> {
     match action {
         Action::EditUndo => Some(KeyEvent {
@@ -185,9 +174,6 @@ pub fn edit_key_event(action: Action) -> Option<KeyEvent> {
     }
 }
 
-/// Canonical cross-platform keybindings for an [`Action`].
-///
-/// The first chord for each platform is the primary shortcut displayed in menus, tooltips, and hints.
 pub fn keybind_for_action(action: Action) -> Option<Keybind> {
     let kb = match action {
         Action::DismissOverlay => Keybind::new("escape"),
@@ -269,30 +255,25 @@ pub fn keybind_for_action(action: Action) -> Option<Keybind> {
     Some(kb)
 }
 
-/// Human-readable primary shortcut label for `action` on the current platform (e.g. `"⌘K"` or `"Ctrl+K"`).
 pub fn shortcut_label(action: Action) -> String {
     shortcut_label_on(action, KeyPlatform::current())
 }
 
-/// Human-readable primary shortcut label for `action` on `platform`.
 pub fn shortcut_label_on(action: Action, platform: KeyPlatform) -> String {
     keybind_for_action(action)
         .map(|kb| kb.label_on(platform))
         .unwrap_or_default()
 }
 
-/// Canonical primary accelerator string for `action` on the current platform (for `Button::shortcut` / `MenuItem`).
 pub fn shortcut_spec(action: Action) -> Option<String> {
     shortcut_spec_on(action, KeyPlatform::current())
 }
 
-/// Canonical primary accelerator string for `action` on `platform`.
 pub fn shortcut_spec_on(action: Action, platform: KeyPlatform) -> Option<String> {
     keybind_for_action(action)
         .and_then(|kb| kb.chords_on(platform).first().map(ToString::to_string))
 }
 
-/// Actions dispatched globally from `on_key_preview` / `AppSpec::on_key` (ordered most-specific first).
 const GLOBAL_SHORTCUT_ACTIONS: &[Action] = &[
     Action::DismissOverlay,
     Action::RunAllQueries,
@@ -328,12 +309,10 @@ const GLOBAL_SHORTCUT_ACTIONS: &[Action] = &[
     Action::OpenSettings,
 ];
 
-/// Translates a `KeyEvent` into a TableBricks [`Action`] on the current platform.
 pub fn action_for_key(ev: &KeyEvent) -> Option<Action> {
     action_for_key_on(ev, KeyPlatform::current())
 }
 
-/// Translates a `KeyEvent` into a TableBricks [`Action`] using `platform`'s shortcut map.
 pub fn action_for_key_on(ev: &KeyEvent, platform: KeyPlatform) -> Option<Action> {
     for &action in GLOBAL_SHORTCUT_ACTIONS {
         if let Some(kb) = keybind_for_action(action)
@@ -345,7 +324,6 @@ pub fn action_for_key_on(ev: &KeyEvent, platform: KeyPlatform) -> Option<Action>
     None
 }
 
-/// Layout-aware [`action_for_key`] using `tx.key_base()` and `tx.physical_key()`.
 pub fn action_for_key_tx(ev: &KeyEvent, tx: &Tx) -> Option<Action> {
     let platform = KeyPlatform::current();
     for &action in GLOBAL_SHORTCUT_ACTIONS {
@@ -358,7 +336,6 @@ pub fn action_for_key_tx(ev: &KeyEvent, tx: &Tx) -> Option<Action> {
     None
 }
 
-/// Matches an `Alt+<letter>` menu bar mnemonic on Linux/Windows.
 pub fn menu_bar_mnemonic_for_key(ev: &KeyEvent) -> Option<usize> {
     if !show_in_window_menu_bar() {
         return None;
@@ -377,7 +354,6 @@ pub fn menu_bar_mnemonic_for_key(ev: &KeyEvent) -> Option<usize> {
     MENU_BAR_MENUS.iter().position(|(_, mnemonic)| *mnemonic == ch)
 }
 
-/// Executes a logical action against [`AppState`]. Returns `true` if handled/consumed.
 pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     match action {
         Action::DismissOverlay => {
@@ -661,8 +637,6 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     }
 }
 
-/// Dispatches an action triggered from the in-window menu bar, closing the dropdown and
-/// restoring focus before delivering Edit commands to the previously focused control.
 pub fn dispatch_menu_bar_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     if let Some(ev) = edit_key_event(action) {
         s.menu_bar.queue_edit_key(ev, tx);
@@ -673,11 +647,9 @@ pub fn dispatch_menu_bar_action(s: &mut AppState, action: Action, tx: &mut Tx) -
     dispatch_action(s, action, tx)
 }
 
-/// Global keyboard handler shared between root `on_key_preview` and `AppSpec::on_key`.
 pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = ev.mods == Mods::default();
 
-    // When an in-window menu bar dropdown is open, handle menu bar navigation & mnemonics.
     if let Some(open_idx) = s.menu_bar.open_menu {
         if let Some(idx) = menu_bar_mnemonic_for_key(ev) {
             s.menu_bar.open(idx, tx);
@@ -705,7 +677,6 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // Even when a modal overlay is open, allow the platform Quit chord (Ctrl+Q on Linux).
     if !matches!(s.overlay, OverlayState::None) {
         if matches!(action_for_key_tx(ev, tx), Some(Action::Quit)) {
             return dispatch_action(s, Action::Quit, tx);
@@ -713,7 +684,6 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // In-window menu bar activation (F10 and Alt+<mnemonic>) on Linux/Windows.
     if show_in_window_menu_bar() {
         if plain && ev.key == Key::Function(10) {
             s.menu_bar.open(0, tx);
@@ -731,8 +701,6 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Registers TableBricks's app-menu display name for AppKit's standard About, Hide, and Quit items.
-///
 /// Ensures unbundled `cargo run` launches show `"TableBricks"` instead of the binary name `tb-app`.
 pub fn configure_labels() {
     rune::set_labels(|label| match label {
@@ -1199,7 +1167,6 @@ fn menu_specs_for(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     .collect()
 }
 
-/// Returns the menu entries for a single top-level menu in the in-window menu bar.
 pub(crate) fn menu_bar_entries(ctx: MenuContext, title: &str) -> Vec<MenuNode> {
     let platform = KeyPlatform::current();
     match title {
@@ -1214,8 +1181,6 @@ pub(crate) fn menu_bar_entries(ctx: MenuContext, title: &str) -> Vec<MenuNode> {
     }
 }
 
-/// Builds native menu items (`App`, `File`, `Edit`, `View`, `Connection`, `Query`, `Go`, `Help`)
-/// keeping AppKit's standard About, Hide, Services, Quit, Edit, and Window items intact on macOS.
 pub fn native_menu_items(ctx: MenuContext) -> Vec<MenuItem<AppState>> {
     let platform = KeyPlatform::current();
     menu_specs_for(ctx, platform)
@@ -1224,7 +1189,6 @@ pub fn native_menu_items(ctx: MenuContext) -> Vec<MenuItem<AppState>> {
         .collect()
 }
 
-/// Installs native macOS menus and keeps checked/enabled menu states synchronized with [`AppState`].
 pub fn install_native_menu(
     app: rune::App<AppState>,
     initial: MenuContext,
@@ -1376,7 +1340,6 @@ mod tests {
         assert_menu_invariants(KeyPlatform::Mac);
         assert_menu_invariants(KeyPlatform::Linux);
 
-        // macOS keeps AppKit's standard About panel and anchors Edit items onto AppKit's Edit menu.
         let mac_specs = menu_specs_for(MenuContext::for_launcher(ColorScheme::Dark), KeyPlatform::Mac);
         let mut mac_flat = Vec::new();
         collect_nodes(&mac_specs, &mut mac_flat, false);
@@ -1433,7 +1396,6 @@ mod tests {
             "Edit/Filter should be immediately preceded by a separator after selectAll:"
         );
 
-        // Linux exposes Settings + Quit in File, standard Edit items, F11 fullscreen, Ctrl+PageUp/Down tabs, and Help > About.
         let linux_specs = menu_specs_for(MenuContext::for_launcher(ColorScheme::Dark), KeyPlatform::Linux);
         let mut linux_flat = Vec::new();
         collect_nodes(&linux_specs, &mut linux_flat, false);
@@ -1496,7 +1458,6 @@ mod tests {
             ..Mods::default()
         };
 
-        // Shared bare-cmd synthetic chords work on both platforms.
         for platform in [KeyPlatform::Mac, KeyPlatform::Linux] {
             assert_eq!(
                 action_for_key_on(&KeyEvent { key: Key::Command('w'), mods: bare_cmd }, platform),
@@ -1524,7 +1485,6 @@ mod tests {
             );
         }
 
-        // Real Linux winit events set both `cmd` and `ctrl`.
         assert!(is_primary_mod_on(
             Mods { cmd: true, ctrl: true, ..Mods::default() },
             KeyPlatform::Linux
@@ -1601,7 +1561,6 @@ mod tests {
             action_for_key_on(&KeyEvent { key: Key::Command('b'), mods: linux_ctrl }, KeyPlatform::Linux),
             Some(Action::ToggleSidebar)
         );
-        // Super+Ctrl+W must not bleed into CloseActiveTab on Linux.
         assert_eq!(
             action_for_key_on(
                 &KeyEvent {
@@ -1613,7 +1572,6 @@ mod tests {
             None
         );
 
-        // macOS-specific Ctrl+Cmd+F fullscreen and no Ctrl bleed on macOS.
         let mac_ctrl_cmd = Mods {
             cmd: true,
             logo: true,
@@ -1711,7 +1669,6 @@ mod tests {
         s.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::Check);
         assert!(MenuContext::from_state(&s).can_check_updates);
 
-        // Ensure menu_specs_for reflects workspace flags dynamically on both macOS and Linux.
         for platform in [KeyPlatform::Mac, KeyPlatform::Linux] {
             let specs = menu_specs_for(ws_ctx, platform);
             let mut flat = Vec::new();

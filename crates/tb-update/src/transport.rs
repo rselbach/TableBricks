@@ -1,5 +1,3 @@
-//! HTTPS feed fetches and resumable archive downloads verified against signed size and SHA-256.
-
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,7 +18,6 @@ const MAX_REDIRECTS: usize = 5;
 const ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2000 });
 
-/// Why an HTTP transfer or integrity check failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferError {
     Network(String),
@@ -105,7 +102,6 @@ impl Transport {
             .map(|(path, _lock)| path)
     }
 
-    /// Downloads `artifact` while returning the exclusive download lock file held across staging.
     pub(crate) async fn download_locked(
         &self,
         artifact: &Artifact,

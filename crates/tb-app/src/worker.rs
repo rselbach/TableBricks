@@ -16,13 +16,12 @@ use tb_core::{
 };
 
 const QUERY_HISTORY_LIMIT: usize = 200;
+const REDACTED_HISTORY_QUERY_ERROR: &str = "Query failed";
 
-/// Future returned by [`SessionConnector`] when establishing a database session.
 pub type ConnectSessionFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<(Arc<dyn DbSession>, Vec<ExecutedSql>), DbError>> + Send>,
 >;
 
-/// Factory closure used by [`WorkerBridge`] to open or re-open database sessions.
 pub type SessionConnector =
     Arc<dyn Fn(ConnectionProfile, Option<String>, Option<String>) -> ConnectSessionFuture + Send + Sync>;
 
@@ -34,7 +33,6 @@ fn default_session_connector() -> SessionConnector {
     })
 }
 
-/// Commands dispatched from the UI thread to the background database worker.
 #[derive(Debug)]
 pub enum WorkerCmd {
     Connect {
@@ -195,7 +193,6 @@ pub enum WorkerCmd {
     },
 }
 
-/// Asynchronous results sent from the database worker back to `AppState`.
 #[derive(Debug)]
 pub enum WorkerEvent {
     Connected {
@@ -359,7 +356,6 @@ pub enum WorkerEvent {
     },
 }
 
-/// Abstraction over OS credential storage used by [`WorkerBridge`] so tests can inject mock backends.
 pub trait CredentialBackend: Send + Sync {
     fn read(&self, service: &str) -> Result<Option<String>, String>;
     fn write(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
@@ -588,7 +584,6 @@ impl CredentialRunner {
     }
 }
 
-/// Owns the background Tokio runtime thread and wakes Rune whenever worker events arrive.
 pub struct WorkerBridge {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
     event_rx: mpsc::Receiver<WorkerEvent>,
@@ -598,7 +593,6 @@ pub struct WorkerBridge {
 }
 
 impl WorkerBridge {
-    /// Spawns the background Tokio worker thread. Returns `None` if runtime initialization fails.
     pub fn spawn() -> Option<Self> {
         Self::spawn_inner(
             default_session_connector(),
@@ -607,7 +601,6 @@ impl WorkerBridge {
         )
     }
 
-    /// Spawns the background worker with a custom session connector and isolated in-memory stores.
     pub fn spawn_with_connector(connector: SessionConnector) -> Option<Self> {
         Self::spawn_inner(
             connector,
@@ -616,7 +609,6 @@ impl WorkerBridge {
         )
     }
 
-    /// Spawns the background worker with custom session connector and credential backend for tests.
     pub fn spawn_with_connector_and_credentials(
         connector: SessionConnector,
         credentials: Arc<dyn CredentialBackend>,
@@ -2259,8 +2251,7 @@ async fn handle_cmd(
                         let err = if batch.cancelled {
                             Some("Query cancelled".to_owned())
                         } else if batch.results.iter().any(|r| r.error.is_some()) {
-                            // Omit raw backend error strings from local history so constraints or data values are not leaked.
-                            Some("Query failed".to_owned())
+                            Some(REDACTED_HISTORY_QUERY_ERROR.to_owned())
                         } else {
                             None
                         };
@@ -2278,7 +2269,11 @@ async fn handle_cmd(
                     Err(DbError::Cancelled) => {
                         (start.elapsed().as_millis() as u64, None, Some("Query cancelled".to_owned()))
                     }
-                    Err(_) => (start.elapsed().as_millis() as u64, None, Some("Query failed".to_owned())),
+                    Err(_) => (
+                        start.elapsed().as_millis() as u64,
+                        None,
+                        Some(REDACTED_HISTORY_QUERY_ERROR.to_owned()),
+                    ),
                 };
                 let entry = NewHistoryEntry {
                     connection_id: Some(connection_id),

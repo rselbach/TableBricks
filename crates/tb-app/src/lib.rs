@@ -13,7 +13,6 @@ use rune::{App, AppSpec, ColorScheme};
 
 use crate::state::AppState;
 
-/// Launches the TableBricks desktop or headless Rune runtime.
 pub fn run() {
     tb_core::migrate_legacy_storage();
 

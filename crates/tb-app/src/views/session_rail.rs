@@ -20,8 +20,6 @@ struct PodGroup<'a> {
     sessions: Vec<&'a SessionState>,
 }
 
-/// Builds the resizable multi-session outer sidebar rail for switching between
-/// concurrent connection and database tabs.
 pub fn build(
     s: &AppState,
     active_sid: SessionId,

@@ -1,6 +1,5 @@
 use std::time::SystemTime;
 
-/// Why an update check, download, verification, or install stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateFailure {
     /// The feed could not be fetched.
@@ -21,7 +20,6 @@ pub enum UpdateFailure {
     RequiresNewerOs { version: String, minimum_os: String },
 }
 
-/// Lifecycle state machine driving the sidebar card, collapsed badge, and menu item.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateStatus {
     /// Updates are off (development binary outside a signed `.app` bundle).
@@ -54,7 +52,6 @@ pub enum UpdateStatus {
     Failed(UpdateFailure),
 }
 
-/// User-facing action mapped from the current [`UpdateStatus`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAction {
     Check,
@@ -62,7 +59,6 @@ pub enum UpdateAction {
     Download,
 }
 
-/// Snapshot of updater status and preferences rendered by the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateSnapshot {
     pub status: UpdateStatus,

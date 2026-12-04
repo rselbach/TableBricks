@@ -1,5 +1,3 @@
-//! macOS bundle staging, verification, atomic swap, and detached relaunch.
-
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -41,7 +39,6 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi"#;
 
-/// Metadata about the currently executing signed macOS `.app` bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningBundle {
     pub path: PathBuf,
@@ -50,7 +47,6 @@ pub struct RunningBundle {
     pub os_version: OsVersion,
 }
 
-/// Detects whether the current process runs inside `TableBricks.app` with valid bundle metadata.
 pub fn detect_running_bundle() -> Option<RunningBundle> {
     if !cfg!(target_os = "macos") {
         return None;
@@ -104,7 +100,6 @@ fn current_macos_version() -> Option<OsVersion> {
     OsVersion::parse(raw.trim())
 }
 
-/// Why staging or verification failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallError {
     Rejected(String),
@@ -121,7 +116,6 @@ impl fmt::Display for InstallError {
 
 impl std::error::Error for InstallError {}
 
-/// Why applying a staged update failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
     NotApplied(InstallError),
@@ -143,7 +137,6 @@ impl fmt::Display for ApplyError {
 
 impl std::error::Error for ApplyError {}
 
-/// Expected identity and signature properties of a staged app bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     pub bundle_id: String,
@@ -219,7 +212,6 @@ fn bundle_tag(installed: &Path) -> String {
     digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Returns the per-bundle pending relaunch marker path managed by the updater.
 pub fn relaunch_marker_path(state_dir: &Path, installed: &Path) -> PathBuf {
     state_dir.join(format!("relaunch-pending-{}.json", bundle_tag(installed)))
 }
@@ -246,13 +238,11 @@ fn lock_relaunch_state(state_dir: &Path, installed: &Path) -> Result<fs::File, I
     Ok(file)
 }
 
-/// Reads any persisted pending/failed relaunch marker scoped to `installed` in `state_dir`.
 pub fn load_relaunch_failure(state_dir: &Path, installed: &Path) -> Option<RelaunchFailure> {
     let bytes = fs::read(relaunch_marker_path(state_dir, installed)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Removes any persisted pending/failed relaunch marker scoped to `installed` in `state_dir`.
 pub fn clear_relaunch_failure(state_dir: &Path, installed: &Path) {
     drop(fs::remove_file(relaunch_marker_path(state_dir, installed)));
 }
@@ -447,7 +437,6 @@ fn try_lock(file: &fs::File) -> bool {
     rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive).is_ok()
 }
 
-/// Removes a staged update that will not be installed.
 pub fn discard(staged: &Staged) {
     if check_owned(staged).is_err() {
         return;
@@ -908,7 +897,6 @@ fn read_stored_entry(file: &mut fs::File, local_offset: u64, size: usize) -> std
     Ok(data)
 }
 
-/// Checks an unpacked `TableBricks.app` against bundle metadata, architecture, and Developer ID signature.
 pub fn verify_bundle(app: &Path, expected: &Expected) -> Result<(), InstallError> {
     let rejected = |why: String| Err(InstallError::Rejected(why));
     let is_dir = fs::symlink_metadata(app).is_ok_and(|meta| meta.file_type().is_dir());
@@ -1423,8 +1411,6 @@ pub(crate) mod tests {
         };
         assert!(log.contains(&backup.display().to_string()), "{log}");
 
-        // A subsequent attempt for the same bundle uses a distinct log file so an earlier
-        // delayed helper cannot overwrite the newer attempt's log.
         run_after_exit_with_wait(
             exited.id(),
             &[OsString::from("/usr/bin/true")],
@@ -1443,8 +1429,6 @@ pub(crate) mod tests {
         assert!(log_path.exists());
         assert!(second.log_path.exists());
 
-        // Reconciling at build 42 clears logs <= 42 and the build 42 marker, holds the
-        // per-bundle lock across cleanup, and preserves higher-build (43) diagnostics.
         let other_marker = relaunch_marker_path(&state_dir, &other_installed);
         fs::write(&other_marker, b"{}").unwrap();
         let build_43_log = create_relaunch_log(&state_dir, &installed, 43).unwrap().0;
@@ -1471,7 +1455,6 @@ pub(crate) mod tests {
         assert!(build_43_log.exists(), "log for higher build 43 must survive build 42 cleanup");
         assert!(other_marker.exists());
 
-        // Even with no marker present, cleanup still runs under the per-bundle lock.
         let mut no_marker_cleaned = false;
         assert!(
             reconcile_relaunch_on_startup(&state_dir, &installed, 42, || {
@@ -1482,7 +1465,6 @@ pub(crate) mod tests {
         );
         assert!(no_marker_cleaned);
 
-        // If the state directory cannot be established, cleanup must be skipped rather than run unlocked.
         let blocked_state = root.path().join("not-a-directory");
         fs::write(&blocked_state, b"file").unwrap();
         let mut skipped_unlocked = true;
@@ -1494,8 +1476,6 @@ pub(crate) mod tests {
         );
         assert!(skipped_unlocked, "cleanup must never run when state dir cannot be locked");
 
-        // If a newer build (43) publishes its marker before build 42 reconciles, build 42
-        // sees build 43 under the shared lock, skips cleanup, and deletes neither marker nor log.
         run_after_exit_with_wait(
             exited.id(),
             &[OsString::from("/usr/bin/true")],
@@ -1532,8 +1512,6 @@ pub(crate) mod tests {
         assert!(!racing.log_path.exists());
         assert!(!build_43_log.exists());
 
-        // Even when the launch command itself exits 0 (e.g. `open` before app crash),
-        // the pending marker remains until the updated build confirms startup.
         let state_crash = root.path().join("state-crash");
         let done = root.path().join("launch-done");
         run_after_exit_with_wait(
@@ -1557,8 +1535,6 @@ pub(crate) mod tests {
         let pending = load_relaunch_failure(&state_crash, &installed).expect("pending marker must remain");
         assert!(pending.reason.contains("did not confirm startup"), "{pending:?}");
 
-        // A delayed helper timing out writes only to its own attempt log and never recreates
-        // a cleared marker or clobbers a newer attempt's log.
         let state_timeout = root.path().join("state-timeout");
         let mut sleeper = Command::new("/bin/sleep").arg("5").spawn().unwrap();
         run_after_exit_with_wait(

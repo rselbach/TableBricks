@@ -1,12 +1,3 @@
-//! Release signing and verification CLI for TableBricks's signed update feed (`update.json`).
-//!
-//! ```text
-//! tb-update-tool sign-feed --version V --build N [--arch A] --minimum-os X
-//!     --published-at RFC3339 --notes-url URL [--notes FILE] --zip FILE --zip-url URL
-//!     --dmg FILE --dmg-url URL --out FILE
-//! tb-update-tool verify-feed FILE [--version V --build N] [--arch A] [--download]
-//! ```
-
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
@@ -109,7 +100,6 @@ fn artifact(kind: &str, arch: &str, minimum_os: &str, file: &Path, url: &str) ->
     })
 }
 
-/// Extracts up to `MAX_HIGHLIGHTS` single-line plain-text bullet points from Markdown release notes.
 fn extract_highlights(markdown: &str) -> Vec<String> {
     let mut found = Vec::new();
     for line in markdown.lines() {

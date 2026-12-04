@@ -1,5 +1,3 @@
-//! Serialized update worker managing feed checks, verified staging, restart-to-update, and install-on-quit.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -35,7 +33,6 @@ impl Default for Schedule {
     }
 }
 
-/// Configuration for starting [`Updater`].
 #[derive(Debug, Clone)]
 pub struct Config {
     pub feed_url: String,
@@ -57,7 +54,6 @@ pub trait Host: Send + Sync {
     fn terminate(&self);
 }
 
-/// Bundle staging and replacement abstraction (implemented by [`MacInstaller`]).
 pub trait Installer: Send + Sync {
     fn replaceable(&self) -> bool;
     fn bundle_path(&self) -> Option<PathBuf> {
@@ -69,7 +65,6 @@ pub trait Installer: Send + Sync {
     fn discard(&self, staged: &Staged);
 }
 
-/// Production macOS installer targeting the currently running `TableBricks.app`.
 pub struct MacInstaller {
     bundle: PathBuf,
     build: u64,
@@ -243,7 +238,6 @@ impl Updater {
         })
     }
 
-    /// Returns the current UI snapshot.
     pub fn snapshot(&self) -> UpdateSnapshot {
         let state = self.shared.lock();
         UpdateSnapshot {
@@ -253,7 +247,6 @@ impl Updater {
         }
     }
 
-    /// Triggers an immediate update check.
     pub fn check_now(&self) {
         drop(self.commands.send(Command::Check));
     }
@@ -336,7 +329,6 @@ impl Updater {
         }
     }
 
-    /// Opens the release notes page when a ready or available update includes one.
     pub fn open_notes(&self) {
         let url = {
             let state = self.shared.lock();
@@ -379,8 +371,6 @@ impl Worker {
         .unwrap_or(None);
 
         if let Some(failure) = relaunch_failure {
-            // Keep the backup staging folder and diagnostics until the target build launches
-            // or a later update replaces them.
             self.shared.set_status(UpdateStatus::Failed(UpdateFailure::RelaunchRecovery {
                 version: failure.version,
                 log_path: failure.log_path.display().to_string(),
@@ -410,9 +400,7 @@ impl Worker {
                 }
                 Command::Restart(reply) => {
                     let (relaunching, replacement) = self.restart().await;
-                    if reply.send(relaunching).is_err() {
-                        // Caller already stopped waiting.
-                    }
+                    let _receiver_closed = reply.send(relaunching);
                     if let Some(release) = replacement {
                         let outcome = self.act(&release).await;
                         let (status, dropped) = self.settle(outcome);
@@ -1181,7 +1169,6 @@ mod tests {
         };
         std::fs::write(&marker_path, serde_json::to_vec(&marker).unwrap()).unwrap();
 
-        // A separate copy at a different bundle path must neither clear nor report this marker.
         let other_host = Arc::new(FakeHost::default());
         let mut other_installer = FakeInstaller::new(true);
         other_installer.bundle_path = Some(PathBuf::from("/Applications/TableBricks-Copy.app"));
@@ -1240,7 +1227,6 @@ mod tests {
         );
         assert!(old_marker_path.exists());
 
-        // Retrying a check from RelaunchRecovery can still find and stage the update cleanly.
         old_fixture.publish(42);
         assert!(matches!(old_fixture.check().await, UpdateStatus::Ready { .. }));
 

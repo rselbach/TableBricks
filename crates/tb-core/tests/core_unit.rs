@@ -158,7 +158,6 @@ fn connection_store_preserves_unreadable_or_corrupt_files_and_backs_up_on_reset(
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        // Test unreadable 0o000 file vs backup_and_reset only if not running as root (uid != 0).
         std::fs::write(&store_path, "secret_unreadable_payload").expect("write file");
         std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
         if std::fs::read_to_string(&store_path).is_err() {
@@ -230,7 +229,6 @@ fn settings_store_roundtrip_and_missing_file_defaults() {
     assert_eq!(parsed["record_query_history"], false);
     assert_eq!(parsed["session_rail_width"], 210);
 
-    // Legacy settings.json without `record_query_history` or `session_rail_width` must load defaults.
     atomic_write_bytes(store.path(), br#"{"version":1,"appearance":"dark"}"#).expect("write legacy settings");
     let legacy = store.load().expect("load legacy settings");
     assert_eq!(legacy.appearance, AppearancePreference::Dark);
@@ -270,7 +268,6 @@ fn cell_value_parses_pg_types_and_preserves_null_vs_empty_string() {
     let ts_short_tz = CellValue::parse_from_pg_text("timestamptz", Some("2026-11-19 13:09:11.432-05".to_owned()));
     assert!(matches!(ts_short_tz, CellValue::Timestamp { utc: Some(_), .. }));
 
-    // Naive timestamp preserves `utc: None` instead of fabricating a timezone
     let ts_naive = CellValue::parse_from_pg_text("timestamp", Some("2026-11-19 18:09:11.432".to_owned()));
     assert!(matches!(ts_naive, CellValue::Timestamp { utc: None, .. }));
 
@@ -368,18 +365,15 @@ fn sql_splitter_handles_quotes_comments_and_dollar_blocks() {
 #[test]
 fn statement_at_cursor_respects_selection_and_caret_position() {
     let sql = "SELECT 1;\nSELECT full_name FROM students;\nSELECT 3;";
-    // Caret inside second statement
     let second_pos = sql.find("full_name").expect("find full_name");
     let stmt = statement_at_cursor(sql, second_pos, second_pos).expect("second statement");
     assert_eq!(stmt.sql, "SELECT full_name FROM students");
 
-    // Non-empty explicit selection wins over statement boundary
     let sel_start = sql.find("full_name").expect("start");
     let sel_end = sel_start + "full_name".len();
     let selected = statement_at_cursor(sql, sel_start, sel_end).expect("selected slice");
     assert_eq!(selected.sql, "full_name");
 
-    // Caret right after semicolon on line 1 selects statement 1
     let after_semi = "SELECT 1;".len();
     let first = statement_at_cursor(sql, after_semi, after_semi).expect("first statement");
     assert_eq!(first.sql, "SELECT 1");
@@ -575,7 +569,6 @@ fn safety_guardrails_classify_and_enforce_policies() {
         StatementRisk::WriteDml
     );
 
-    // Unparseable SQL fails closed as a write rather than bypassing guardrails.
     let unparsed = inspect_statement("DO $$ BEGIN RAISE NOTICE 'greendale'; END $$;");
     assert!(!unparsed.parsed);
     assert!(unparsed.risk > StatementRisk::ReadOnly);
@@ -631,21 +624,18 @@ fn staged_changes_build_transaction_diff_and_revert_cleanly() {
     ];
 
     let mut staged = StagedChanges::new();
-    // Edit Troy's name with an embedded apostrophe and revert email back to original.
     staged.stage_cell_edit(0, &row0, 1, StagedCellValue::Literal("Troy 'T-Bone' Barnes".to_owned()));
     staged.stage_cell_edit(0, &row0, 2, StagedCellValue::Null);
     assert_eq!(staged.update_count(), 1);
     staged.stage_cell_edit(0, &row0, 2, StagedCellValue::Literal("troy@greendale.edu".to_owned()));
     assert_eq!(staged.effective_existing_cell(0, 2), None);
 
-    // Insert Pierce as a draft row keeping PK default.
     let draft_id = staged.stage_insert_row(&cols);
     assert!(matches!(staged.inserts[0].values[0], StagedCellValue::DefaultExpr));
     staged.stage_insert_cell_edit(draft_id, 1, StagedCellValue::Literal("Pierce Hawthorne".to_owned()));
     staged.stage_insert_cell_edit(draft_id, 3, StagedCellValue::Literal("2.15".to_owned()));
     staged.stage_insert_cell_edit(draft_id, 5, StagedCellValue::Literal("cafe".to_owned()));
 
-    // Toggle delete on row 1, discarding any pending update on that row.
     staged.stage_cell_edit(1, &row1, 1, StagedCellValue::Literal("Abed Temp".to_owned()));
     assert!(staged.toggle_delete_row(1, &row1));
     assert!(!staged.is_row_updated(1));
@@ -666,7 +656,6 @@ fn staged_changes_build_transaction_diff_and_revert_cleanly() {
     assert!(after.contains("Pierce Hawthorne"));
     assert!(before.contains("Abed Nadir"));
 
-    // Updating existing rows without a PK is refused safely.
     let mut no_pk_cols = cols.clone();
     no_pk_cols[0].is_primary_key = false;
     assert!(matches!(
@@ -674,7 +663,6 @@ fn staged_changes_build_transaction_diff_and_revert_cleanly() {
         Err(StagingError::MissingPrimaryKey { .. })
     ));
 
-    // FK WHERE filter helper skips NULL and escapes strings cleanly.
     let single_fk = ForeignKeyRef::single("fk_group", "student_id", "public", "study_groups", "group_id");
     assert_eq!(
         build_fk_where_clause(
@@ -775,7 +763,6 @@ fn explain_parser_computes_exclusive_metrics_and_skew() {
         Some("public.students")
     );
 
-    // Also auto-detects when executed inline from SQL editor
     let qres = QueryStatementResult {
         sql: "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM public.students".to_owned(),
         columns: vec![ColumnMeta {
@@ -888,7 +875,6 @@ fn db_engine_properties_and_serde_backward_compatibility() {
     assert_eq!(DbEngine::Sqlite.qualify_ident("main", "students"), "\"main\".\"students\"");
     assert_eq!(DbEngine::Sqlite.qualify_ident("  ", "students"), "\"students\"");
 
-    // Legacy ConnectionProfile JSON without `engine` or `file_path` defaults to Postgres.
     let legacy_json = r#"{
         "id": "11111111-1111-1111-1111-111111111111",
         "name": "Greendale Legacy PG",
@@ -903,7 +889,6 @@ fn db_engine_properties_and_serde_backward_compatibility() {
     assert_eq!(legacy.file_path, None);
     assert_eq!(legacy.name, "Greendale Legacy PG");
 
-    // StoreData round-trip preserves mixed engines and omits `file_path` when None.
     let mysql = ConnectionProfile::new_mysql("Greendale MySQL", "127.0.0.1", "troy_barnes");
     let sqlite = ConnectionProfile::new_sqlite("Study Room SQLite", "/tmp/greendale.db");
     let mut store = StoreData::default();
@@ -948,7 +933,6 @@ fn mysql_and_sqlite_profiles_validate_all_constraints() {
     mysql.port = 0;
     assert_eq!(mysql.validate(), Err(ValidationError::InvalidPort));
 
-    // Unix socket paths are permitted even with port 0.
     mysql.host = "/tmp/mysql.sock".to_owned();
     assert!(mysql.validate().is_ok());
     assert_eq!(mysql.endpoint_summary(), "/tmp/mysql.sock : study_room_f");
@@ -1002,7 +986,6 @@ fn mysql_and_sqlite_profiles_validate_all_constraints() {
 
 #[test]
 fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
-    // PostgreSQL via unified from_url / to_url
     let (pg, pg_pw) =
         ConnectionProfile::from_url("postgresql://jeff_winger:lawyer%20up@db.greendale.edu:5432/campus?sslmode=require")
             .expect("parse postgresql url");
@@ -1015,7 +998,6 @@ fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
     assert!(pg_masked.contains("sslmode=require"));
     assert!(!pg.to_url(false).contains("********"));
 
-    // MySQL with credentials, custom ssl-mode, and default port 3306
     let (my_full, my_pw) = ConnectionProfile::from_url(
         "mysql://abed_nadir:cool%20cool%20cool@mysql.greendale.edu/film_club?ssl-mode=verify_identity",
     )
@@ -1041,7 +1023,6 @@ fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
         "mysql://abed_nadir@mysql.greendale.edu:3306/film_club?ssl-mode=verify_identity"
     );
 
-    // MySQL without credentials defaults to root / 3306 / PasswordMode::None
     let (my_anon, my_anon_pw) =
         ConnectionProfile::from_url("mysql2://127.0.0.1/air_conditioning").expect("parse mysql2 url");
     assert_eq!(my_anon.engine, DbEngine::Mysql);
@@ -1051,7 +1032,6 @@ fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
     assert_eq!(my_anon.password_mode, PasswordMode::None);
     assert!(!my_anon.to_url(true).contains("********"));
 
-    // MySQL Unix socket via query parameter
     let (my_sock, _) =
         ConnectionProfile::from_url("mysql://troy_barnes@localhost/plumbing?socket=%2Ftmp%2Fmysql.sock")
             .expect("parse mysql socket url");
@@ -1064,7 +1044,6 @@ fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
         Err(UrlParseError::InvalidSslMode(_))
     ));
 
-    // SQLite :memory:
     let (sl_mem, sl_mem_pw) = ConnectionProfile::from_url("sqlite://:memory:").expect("parse sqlite memory");
     assert_eq!(sl_mem.engine, DbEngine::Sqlite);
     assert_eq!(sl_mem.name, "SQLite (memory)");
@@ -1072,7 +1051,6 @@ fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
     assert_eq!(sl_mem_pw, None);
     assert_eq!(sl_mem.to_url(true), "sqlite://:memory:");
 
-    // SQLite percent-encoded file path
     let (sl_encoded, _) =
         ConnectionProfile::from_url("sqlite:///tmp/greendale%20study%20room.db").expect("parse sqlite encoded path");
     assert_eq!(sl_encoded.engine, DbEngine::Sqlite);
@@ -1083,7 +1061,6 @@ fn url_parse_and_export_roundtrip_for_postgres_mysql_and_sqlite() {
     );
     assert_eq!(sl_encoded.to_url(false), "sqlite:///tmp/greendale%20study%20room.db");
 
-    // sqlite3:// and file: schemes
     let (sl3, _) = ConnectionProfile::from_url("sqlite3:///var/lib/greendale/registrar.sqlite3")
         .expect("parse sqlite3 url");
     assert_eq!(sl3.engine, DbEngine::Sqlite);
@@ -1214,7 +1191,6 @@ fn staged_changes_build_statements_and_transactions_for_mysql_and_sqlite() {
 
     staged.toggle_delete_row(1, &row1);
 
-    // MySQL dialect
     let my_stmts = staged
         .build_statements_for_engine(DbEngine::Mysql, "greendale", "students", &cols)
         .expect("mysql statements");
@@ -1239,7 +1215,6 @@ fn staged_changes_build_statements_and_transactions_for_mysql_and_sqlite() {
     assert!(!my_tx.contains('\\'));
     assert!(my_tx.ends_with("\n\nCOMMIT;\n"));
 
-    // SQLite dialect (double-quoted identifiers, 1/0 bools, X'...' bytes, no `::` casts)
     let sl_stmts = staged
         .build_statements_for_engine(DbEngine::Sqlite, "", "students", &cols)
         .expect("sqlite statements");
@@ -1266,7 +1241,6 @@ fn staged_changes_build_statements_and_transactions_for_mysql_and_sqlite() {
     assert!(sl_tx.starts_with("BEGIN;\n\n"));
     assert!(sl_tx.ends_with("\n\nCOMMIT;\n"));
 
-    // All-default empty insert syntax differs between MySQL and SQLite
     let default_cols = vec![cols[0].clone()];
     let mut default_only = StagedChanges::new();
     default_only.stage_insert_row(&default_cols);
@@ -1283,7 +1257,6 @@ fn staged_changes_build_statements_and_transactions_for_mysql_and_sqlite() {
         vec!["INSERT INTO \"students\" DEFAULT VALUES;"]
     );
 
-    // FK WHERE helper respects dialect quoting and literal formatting
     let mysql_name_fk = ForeignKeyRef::single("fk_name", "full_name", "greendale", "people", "full_name");
     assert_eq!(
         build_fk_where_clause_for_engine(
@@ -1355,7 +1328,6 @@ fn export_rows_and_sql_inserts_support_mysql_and_sqlite() {
         sqlite_inserts
     );
 
-    // CSV & JSON export remain identical across engines
     assert_eq!(
         export_rows_for_engine(DbEngine::Mysql, ExportFormat::Csv, None, "students", &cols, &rows),
         export_csv(&cols, &rows)
@@ -1424,7 +1396,6 @@ fn staging_validation_rejects_null_pks_non_utf8_sqlite_and_preserves_mysql_backs
         Err(StagingError::UnbindableSqliteText { .. })
     ));
 
-    // MySQL backslash expressions never contain raw `\` across 1, 2, and >=3 consecutive slashes.
     assert_eq!(format_mysql_string_literal(r"\"), "CHAR(92 USING utf8mb4)");
     assert_eq!(format_mysql_string_literal(r"\\"), "CHAR(92, 92 USING utf8mb4)");
     assert_eq!(
@@ -1455,7 +1426,6 @@ fn staging_validation_rejects_null_pks_non_utf8_sqlite_and_preserves_mysql_backs
 
 #[test]
 fn sql_splitter_and_cursor_respect_mysql_sqlite_and_pg_jsonb_operators() {
-    // MySQL: backtick identifiers, \' escapes inside single quotes, and # line comments
     let mysql_sql = concat!(
         "SELECT `study;room`, `weird``;col` FROM `greendale`;\n",
         "SELECT 'Troy\\'s ; blanket fort' FROM students;\n",
@@ -1479,7 +1449,6 @@ fn sql_splitter_and_cursor_respect_mysql_sqlite_and_pg_jsonb_operators() {
     assert!(at_abed.sql.ends_with("SELECT 'Abed' FROM students"));
     assert!(!has_executable_sql_for_engine("# just a mysql comment", DbEngine::Mysql));
 
-    // SQLite: backtick and double-quoted identifiers plus doubled single quotes
     let sqlite_sql = "SELECT `my``;col`, \"other\"\";col\" FROM `study;table`;\nSELECT 'Annie''s ; pen';";
     let sl_stmts = split_statements_for_engine(sqlite_sql, DbEngine::Sqlite);
     assert_eq!(sl_stmts.len(), 2);
@@ -1491,7 +1460,6 @@ fn sql_splitter_and_cursor_respect_mysql_sqlite_and_pg_jsonb_operators() {
         .expect("sqlite statement at cursor");
     assert_eq!(at_pen.sql, "SELECT 'Annie''s ; pen'");
 
-    // PostgreSQL: `#>` and `#>>` JSONB operators MUST NOT be treated as line comments
     let pg_sql = "SELECT profile #> '{campus,room}' FROM students;\nSELECT profile #>> '{campus,dean}' FROM students;";
     let pg_stmts = split_statements_for_engine(pg_sql, DbEngine::Postgres);
     assert_eq!(pg_stmts.len(), 2);
@@ -1507,7 +1475,6 @@ fn sql_splitter_and_cursor_respect_mysql_sqlite_and_pg_jsonb_operators() {
 
 #[test]
 fn safety_guardrails_handle_mysql_and_sqlite_specific_statements() {
-    // MySQL-specific classification
     assert_eq!(
         inspect_statement_for_engine(DbEngine::Mysql, "SHOW TABLES").risk,
         StatementRisk::ReadOnly
@@ -1530,7 +1497,6 @@ fn safety_guardrails_handle_mysql_and_sqlite_specific_statements() {
         StatementRisk::WriteDml
     );
 
-    // SQLite-specific classification
     assert_eq!(
         inspect_statement_for_engine(DbEngine::Sqlite, "PRAGMA table_info(students)").risk,
         StatementRisk::ReadOnly
@@ -1564,7 +1530,6 @@ fn safety_guardrails_handle_mysql_and_sqlite_specific_statements() {
         StatementRisk::WriteDdl
     );
 
-    // Policy evaluation for MySQL
     let mysql_reads = vec!["SHOW TABLES".to_owned(), "DESCRIBE students".to_owned()];
     let mysql_replace = vec!["REPLACE INTO students VALUES (1, 'Abed')".to_owned()];
     let mysql_delete_all = vec!["DELETE FROM students".to_owned()];
@@ -1590,7 +1555,6 @@ fn safety_guardrails_handle_mysql_and_sqlite_specific_statements() {
         }
     ));
 
-    // Policy evaluation for SQLite
     let sqlite_reads = vec![
         "PRAGMA table_info(students)".to_owned(),
         "EXPLAIN QUERY PLAN SELECT * FROM students".to_owned(),
@@ -1618,7 +1582,6 @@ fn safety_guardrails_handle_mysql_and_sqlite_specific_statements() {
         }
     ));
 
-    // MySQL/MariaDB executable comments and BOM-prefixed statements must not bypass write guardrails.
     assert_eq!(
         inspect_statement_for_engine(DbEngine::Mysql, "/*M! SET @x = 1 */").risk,
         StatementRisk::WriteDdl
@@ -1668,7 +1631,6 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         "EXPLAIN QUERY PLAN SELECT * FROM students"
     );
 
-    // 1. MySQL EXPLAIN FORMAT=JSON
     let mysql_json = r#"{
       "query_block": {
         "select_id": 1,
@@ -1722,7 +1684,6 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         Err(ExplainError::MissingPlanRoot)
     ));
 
-    // 2. MySQL EXPLAIN ANALYZE tree
     let analyze_tree = "\
 -> Nested loop inner join  (cost=4.80 rows=8) (actual time=0.110..0.420 rows=8 loops=1)
     -> Table scan on s  (cost=1.20 rows=8) (actual time=0.040..0.090 rows=8 loops=1)
@@ -1746,7 +1707,6 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         Err(ExplainError::MissingPlanRoot)
     ));
 
-    // 3. SQLite EXPLAIN QUERY PLAN (SCAN, SEARCH ... USING INDEX ..., hierarchy, empty error)
     let sqlite_rows = vec![
         (2, 0, "SCAN students".to_owned()),
         (5, 2, "SEARCH study_groups USING INDEX idx_group_name (name=?)".to_owned()),
@@ -1783,7 +1743,6 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
         Err(ExplainError::EmptyPlan)
     ));
 
-    // 4. ExplainPlan::try_extract_from_result for MySQL JSON, MySQL Analyze, SQLite, and non-explain
     let text_col = |name: &str| ColumnMeta {
         name: name.to_owned(),
         data_type: "text".to_owned(),
@@ -1913,7 +1872,6 @@ fn atomic_write_bytes_and_concurrent_store_saves_leave_no_temp_files() {
         }
     }
 
-    // Concurrent multi-threaded saves to the exact same path must never fail or corrupt JSON.
     let store_path = std::sync::Arc::new(dir.path().join("concurrent/connections.json"));
     let mut handles = Vec::new();
     for worker_idx in 0..8usize {
@@ -1958,7 +1916,6 @@ fn export_json_disambiguates_duplicate_columns_without_collisions() {
         foreign_key: None,
     };
 
-    // Case 1: ["name", "name_2", "name"] -> ["name", "name_2", "name_3"]
     let cols1 = vec![make_col("name"), make_col("name_2"), make_col("name")];
     let rows1 = vec![vec![
         CellValue::Text("Troy Barnes".to_owned()),
@@ -1972,7 +1929,6 @@ fn export_json_disambiguates_duplicate_columns_without_collisions() {
     assert_eq!(obj1["name_2"], "Abed Nadir");
     assert_eq!(obj1["name_3"], "Annie Edison");
 
-    // Case 2: ["name", "name", "name_1"] -> ["name", "name_2", "name_1"]
     let cols2 = vec![make_col("name"), make_col("name"), make_col("name_1")];
     let rows2 = vec![vec![
         CellValue::Text("Jeff Winger".to_owned()),
@@ -1986,7 +1942,6 @@ fn export_json_disambiguates_duplicate_columns_without_collisions() {
     assert_eq!(obj2["name_2"], "Britta Perry");
     assert_eq!(obj2["name_1"], "Dean Pelton");
 
-    // Case 3: ["?column?", "?column?", "?column?"] -> ["?column?", "?column?_1", "?column?_2"]
     let cols3 = vec![make_col("?column?"), make_col("?column?"), make_col("?column?")];
     let rows3 = vec![vec![CellValue::Int(1), CellValue::Int(2), CellValue::Int(3)]];
     let parsed3: serde_json::Value = serde_json::from_str(&export_json(&cols3, &rows3)).expect("json3");
@@ -1996,7 +1951,6 @@ fn export_json_disambiguates_duplicate_columns_without_collisions() {
     assert_eq!(obj3["?column?_1"], 2);
     assert_eq!(obj3["?column?_2"], 3);
 
-    // Case 4: ["x", "x_1", "x", "x_2", "x"] -> 5 distinct keys with exact preservation
     let cols4 = vec![
         make_col("x"),
         make_col("x_1"),
@@ -2023,7 +1977,6 @@ fn export_json_disambiguates_duplicate_columns_without_collisions() {
 
 #[test]
 fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
-    // 1. PostgreSQL E'...' / e'...' escape strings (including multi-line continuations and UTF-8)
     let pg_escape = concat!(
         "SELECT E'Troy\\'; fort', e'Abed''s\\'; fort', E'Britta\\é; fort';\n",
         "SELECT 'plain\\'; SELECT 2;"
@@ -2056,20 +2009,17 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     assert_eq!(pg_multi_stmts[5].sql, "SELECT 3");
     assert_eq!(pg_multi_stmts[6].sql, "-- trailing cr comment\rSELECT 4");
 
-    // Unicode dollar-quote tags must work just like PostgreSQL.
     let pg_unicode_dollar = "SELECT $ét$Troy; Abed$ét$; SELECT 2;";
     let pg_unicode_stmts = split_statements_for_engine(pg_unicode_dollar, DbEngine::Postgres);
     assert_eq!(pg_unicode_stmts.len(), 2);
     assert_eq!(pg_unicode_stmts[0].sql, "SELECT $ét$Troy; Abed$ét$");
     assert_eq!(pg_unicode_stmts[1].sql, "SELECT 2");
 
-    // `col_e` followed by quote is identifier + normal quote; standalone $1 and a$b$c are not dollar-quotes.
     let pg_ident = "SELECT a$b$c, $1 + $2, col_e'\\'; SELECT 2;";
     let pg_ident_stmts = split_statements_for_engine(pg_ident, DbEngine::Postgres);
     assert_eq!(pg_ident_stmts.len(), 2);
     assert_eq!(pg_ident_stmts[1].sql, "SELECT 2");
 
-    // `SELECT begin atomic ...` and routine `RETURN (SELECT begin atomic ...)` MUST split on `;`.
     for pg_false_atomic in [
         "SELECT begin atomic FROM (VALUES (1)) AS students(begin); SELECT 2;",
         "CREATE FUNCTION greendale_grade() RETURNS int LANGUAGE SQL RETURN (SELECT begin atomic FROM (VALUES (1)) AS students(begin)); SELECT 2;",
@@ -2103,7 +2053,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
         .expect("routine at cursor");
     assert_eq!(at_routine.sql, pg_atomic_stmts[0].sql);
 
-    // 2. Block comment nesting differs: PostgreSQL nests, MySQL & SQLite close on the first */.
     let nested_comment = "/* outer /* inner */ SELECT 2;";
     assert!(!has_executable_sql_for_engine(nested_comment, DbEngine::Postgres));
     assert!(has_executable_sql_for_engine(nested_comment, DbEngine::Mysql));
@@ -2113,7 +2062,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     assert_eq!(my_after_comment.len(), 1);
     assert!(my_after_comment[0].sql.ends_with("SELECT 2"));
 
-    // 3. MySQL UTF-8 backslash escape in single quotes and literal backslash in ANSI_QUOTES double quotes.
     let mysql_quotes = "SELECT 'Troy\\é;fort', 'Abed\\';room', \"ab\"\";cd\"; SELECT 2;";
     let my_quotes_stmts = split_statements_for_engine(mysql_quotes, DbEngine::Mysql);
     assert_eq!(my_quotes_stmts.len(), 2);
@@ -2125,7 +2073,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     assert_eq!(my_ansi_stmts[0].sql, "SELECT \"ident\\\"");
     assert_eq!(my_ansi_stmts[1].sql, "SELECT 2");
 
-    // 4. SQLite bracket identifiers and CREATE / EXPLAIN TRIGGER compound bodies (even with `SET end = ...`).
     let sqlite_triggers = concat!(
         "SELECT [weird;col] FROM [study;table];\n",
         "CREATE TRIGGER tr_audit AFTER INSERT ON students BEGIN\n",
@@ -2195,7 +2142,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     );
     assert!(!has_executable_sql_for_engine("# Greendale\rSELECT 9;", DbEngine::Mysql));
 
-    // PostgreSQL routine names equal to unreserved keywords (e.g. `return`) must not disable BEGIN ATOMIC.
     let pg_named_return = concat!(
         "CREATE FUNCTION return() RETURNS integer LANGUAGE SQL BEGIN ATOMIC SELECT 1; END;\n",
         "SELECT 2;"
@@ -2215,7 +2161,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     .expect("pg return() at cursor");
     assert_eq!(pg_ret_cur.sql, pg_ret_stmts[0].sql);
 
-    // PG return type named `return` + PG parenthesized CREATE RULE action lists must not split early.
     let pg_return_type_and_rule = concat!(
         "CREATE TYPE return AS ENUM ('troy');\n",
         "CREATE FUNCTION greendale_grade() RETURNS return LANGUAGE SQL BEGIN ATOMIC SELECT NULL::return; END;\n",
@@ -2241,7 +2186,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     .expect("rule at cursor");
     assert_eq!(at_rule.sql, pg_tr_stmts[2].sql);
 
-    // MySQL default-mode strings allow \" escapes inside double quotes, while ANSI_QUOTES fallback disambiguates.
     let mysql_default_dq = "SELECT \"Troy\\\";Abed\", \"Jeff\\\";Britta\"; SELECT 2;";
     let my_dq_stmts = split_statements_for_engine(mysql_default_dq, DbEngine::Mysql);
     assert_eq!(my_dq_stmts.len(), 2);
@@ -2277,7 +2221,6 @@ fn sql_splitter_handles_dialect_edge_cases_across_postgres_mysql_and_sqlite() {
     assert_eq!(split_statements_for_engine(mysql_arith, DbEngine::Postgres).len(), 1);
     assert_eq!(split_statements_for_engine(mysql_arith, DbEngine::Sqlite).len(), 1);
 
-    // PostgreSQL Unicode identifiers before `$tag$` must not trigger dollar quoting.
     let pg_emoji_ident = "SELECT 1 AS greendale\u{1F600}$tag$; SELECT 2;";
     let pg_emoji_stmts = split_statements_for_engine(pg_emoji_ident, DbEngine::Postgres);
     assert_eq!(pg_emoji_stmts.len(), 2);
@@ -2338,7 +2281,6 @@ fn sql_sets_credentials_detects_password_statements_without_false_positives() {
         "PRAGMA main.rekey('new-greendale-key')"
     ));
 
-    // Queries referencing password columns, metadata toggles, or literals must NOT trigger false positives.
     assert!(!sql_sets_credentials(
         DbEngine::Postgres,
         "SELECT * FROM students WHERE password = 'not-a-role-command'"
@@ -2562,7 +2504,6 @@ fn atomic_write_bytes_preserves_mode_group_and_macos_acl() {
     std::fs::write(&target, b"initial-greendale-export").expect("seed export inside inherited dir");
     let _target_cleanup = ClearAclOnDrop(target.clone());
 
-    // Remove the parent directory ACL so the inherited ACL entry remains only on the child file.
     exacl::setfacl(&[&sub], &[], None).expect("clear parent dir ACL");
 
     let mut entries = exacl::getfacl(&target, None).expect("read inherited child ACL");
@@ -2728,7 +2669,6 @@ fn mysql_ansi_quotes_executable_comment_guardrails() {
         SafetyDecision::Block { .. }
     ));
 
-    // Standard backslash-escaped double-quoted string with trailing quote is still a literal.
     assert_eq!(
         inspect_statement_for_engine(
             DbEngine::Mysql,
@@ -3052,8 +2992,6 @@ fn pg_unicode_ident_uescape_decodes_octal_byte_truncation_and_utf8() {
         DbEngine::Postgres,
         "CREATE USER MAPPING FOR CURRENT_USER SERVER greendale OPTIONS (U&\"pass!0077ord\" UESCAPE E'\\041' 'greendale-placeholder')"
     ));
-    // LATIN1 single-byte raw escape sequences and Unicode escape forms are decoded, whereas
-    // multi-byte raw escapes (E'\\302\\247') exceed PG's 1-byte UESCAPE limit and are ignored.
     assert!(sql_sets_credentials(
         DbEngine::Postgres,
         "CREATE USER MAPPING FOR CURRENT_USER SERVER greendale OPTIONS (U&\"pass\u{00A7}0077ord\" UESCAPE E'\\247' 'greendale-placeholder')"
@@ -3101,7 +3039,6 @@ fn mysql_session_quote_mode_resolves_ties_and_safety() {
         MysqlQuoteMode::ANSI_AND_NO_BACKSLASH
     );
 
-    // Exact Sol R9 tie case under NO_BACKSLASH_ESCAPES: both interpretations parse cleanly without live sql_mode.
     let no_bs_tie = "SELECT 'Troy\\'; SELECT 2; -- '";
     let no_bs_stmts = split_statements_for_engine_with_mysql_mode(
         no_bs_tie,
@@ -3132,7 +3069,6 @@ fn mysql_session_quote_mode_resolves_ties_and_safety() {
     assert_eq!(default_stmts.len(), 1);
     assert_eq!(default_stmts[0].sql, no_bs_tie);
 
-    // Dual tie case under ANSI_QUOTES vs DEFAULT.
     let ansi_tie = "SELECT \"Troy\\\"; SELECT 2; -- \"";
     let ansi_stmts = split_statements_for_engine_with_mysql_mode(
         ansi_tie,
@@ -3152,7 +3088,6 @@ fn mysql_session_quote_mode_resolves_ties_and_safety() {
         1
     );
 
-    // Exact mode avoids false-positive blocking of valid reads while catching mode-specific writes.
     assert_eq!(
         inspect_statement_for_engine_with_mysql_mode(
             DbEngine::Mysql,
@@ -3172,7 +3107,6 @@ fn mysql_session_quote_mode_resolves_ties_and_safety() {
         StatementRisk::WriteDml
     );
 
-    // Inline SET sql_mode resets active_mode to None for later statements in the batch.
     let inline_mode_change = vec![
         "SET SESSION sql_mode = 'ANSI_QUOTES'".to_owned(),
         "SELECT 1 AS \"Troy\\\" /*! INTO @greendale */ # \"".to_owned(),
@@ -3188,7 +3122,6 @@ fn mysql_session_quote_mode_resolves_ties_and_safety() {
         SafetyDecision::Block { .. }
     ));
 
-    // Inline SET sql_mode + credential statement in NO_BACKSLASH_ESCAPES still blocks history persistence.
     assert!(sql_sets_credentials_with_mysql_mode(
         DbEngine::Mysql,
         "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 'Troy\\'; CREATE USER abed IDENTIFIED BY 'greendale-placeholder'; # '",
@@ -3216,7 +3149,6 @@ fn mysql_inline_set_sql_mode_updates_splitting_safety_and_batch_credentials() {
     assert_eq!(session_stmts[1].sql, "SELECT 'Troy\\'");
     assert_eq!(session_stmts[2].sql, "SELECT 2");
 
-    // SET GLOBAL sql_mode affects future pooled sessions, not the active session in this batch.
     let inline_global = "SET GLOBAL sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 'Troy\\'; SELECT 2; -- '";
     let global_stmts = split_statements_for_engine_with_mysql_mode(
         inline_global,
@@ -3225,7 +3157,6 @@ fn mysql_inline_set_sql_mode_updates_splitting_safety_and_batch_credentials() {
     );
     assert_eq!(global_stmts.len(), 2);
 
-    // CONCAT(@@SESSION.sql_mode, ...) transitions the remainder cleanly.
     let concat_session =
         "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES'); SELECT 'Troy\\'; SELECT 2; -- '";
     assert_eq!(
@@ -3238,8 +3169,6 @@ fn mysql_inline_set_sql_mode_updates_splitting_safety_and_batch_credentials() {
         3
     );
 
-    // Dynamic RHS (@mode) falls back cleanly for Run All while preserving exact offsets;
-    // standalone Run Current resolves boundaries under the live connection's active mode.
     let dyn_session = "SET SESSION sql_mode = @mode; SELECT 'Troy\\'; SELECT 2;";
     let dyn_stmts = split_statements_for_engine_with_mysql_mode(
         dyn_session,
@@ -3262,7 +3191,6 @@ fn mysql_inline_set_sql_mode_updates_splitting_safety_and_batch_credentials() {
         "SELECT 2"
     );
 
-    // Run Current must ignore unexecuted preceding SET statements when selecting a standalone statement.
     let skipped_set_editor = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';\nSELECT 'Troy\\'; SELECT 2; -- '";
     let caret_in_select = skipped_set_editor.find("SELECT 2").expect("SELECT 2 offset");
     assert_eq!(
@@ -3278,7 +3206,6 @@ fn mysql_inline_set_sql_mode_updates_splitting_safety_and_batch_credentials() {
         "SELECT 'Troy\\'; SELECT 2; -- '"
     );
 
-    // SET GLOBAL must not weaken Read-Only safety or drop an active ANSI_QUOTES check on later statements.
     let global_then_ansi_write = vec![
         "SET GLOBAL sql_mode = ''".to_owned(),
         "SELECT 1 AS \"Troy\\\" /*! INTO @greendale */ # \"".to_owned(),
@@ -3294,8 +3221,6 @@ fn mysql_inline_set_sql_mode_updates_splitting_safety_and_batch_credentials() {
         SafetyDecision::Block { .. }
     ));
 
-    // P1 #23: An earlier credential statement under ANSI_QUOTES must still be caught even if a later
-    // statement resets GLOBAL or SESSION sql_mode to DEFAULT.
     assert!(batch_sets_credentials_with_mysql_mode(
         DbEngine::Mysql,
         &[
@@ -3332,7 +3257,6 @@ fn mysql_group_replication_clone_mariadb_server_and_sqlite_attach_credentials_de
         "START GROUP_REPLICATION USER='troy_barnes', PASSWORD='greendale-placeholder'",
         Some(MysqlQuoteMode::DEFAULT),
     ));
-    // Inactive executable comments before MySQL credentials must not suppress history filtering.
     for hidden_cred in [
         "/*!99999 SELECT 1 */ START GROUP_REPLICATION USER='troy', PASSWORD='greendale-placeholder'",
         "/*M! SELECT 1 */ CLONE INSTANCE FROM 'troy'@'greendale.local':3306 IDENTIFIED BY 'greendale-placeholder'",
@@ -3357,7 +3281,6 @@ fn mysql_group_replication_clone_mariadb_server_and_sqlite_attach_credentials_de
         "CREATE OR REPLACE SERVER greendale FOREIGN DATA WRAPPER mysql OPTIONS (HOST '127.0.0.1', PASSWORD 'greendale-placeholder')",
     ));
 
-    // SQLite ATTACH KEY expressions (blob literals, parenthesized exprs, casts, schema exprs) & URI params.
     for sqlite_secret in [
         "ATTACH DATABASE 'greendale.db' AS aux KEY 'greendale-placeholder'",
         "ATTACH DATABASE 'greendale.db' AS aux KEY x'deadbeef'",
@@ -3395,8 +3318,6 @@ fn mysql_group_replication_clone_mariadb_server_and_sqlite_attach_credentials_de
         "ATTACH DATABASE 'greendale.db' AS key",
     ));
 
-    // Ordinary comment markers must NOT exhaust the unknown-version gate budget;
-    // exhausting the budget with >8 distinct real version gates must fail closed (suppress history).
     let ordinary_comment_noise = "\
         -- /*!10001 /*!10002 /*!10003 /*!10004 /*!10005 /*!10006 /*!10007 /*!10008 /*!10009\n\
          /*!99999 SELECT 1 */ /*!80000 START GROUP_REPLICATION USER='troy', PASSWORD='greendale-placeholder' */";
@@ -3415,7 +3336,6 @@ fn mysql_group_replication_clone_mariadb_server_and_sqlite_attach_credentials_de
         "unknown-version credential check must fail closed when plausible gate budget is exhausted"
     );
 
-    // Dangling settings symlink (direct or ancestor) must return Io error instead of defaults.
     let dir = tempdir().expect("tempdir");
     let link_path = dir.path().join("settings.json");
     std::os::unix::fs::symlink(dir.path().join("missing_target.json"), &link_path)
@@ -3469,7 +3389,6 @@ fn mysql_many_dynamic_sql_mode_assignments_do_not_overflow_stack() {
             .expect("statement at end cursor");
             assert_eq!(cur.sql, "SELECT 'Troy Barnes'");
 
-            // 5,000 nested parens must evaluate without overflowing a 2 MiB stack.
             let paren_stmts = split_statements_for_engine_with_mysql_mode(
                 &nested_parens_expr,
                 DbEngine::Mysql,
@@ -3477,7 +3396,6 @@ fn mysql_many_dynamic_sql_mode_assignments_do_not_overflow_stack() {
             );
             assert_eq!(paren_stmts.len(), 3);
 
-            // 5,000 nested CONCAT calls must hit recursion cap cleanly without stack overflow.
             let concat_stmts = split_statements_for_engine_with_mysql_mode(
                 &nested_concat_expr,
                 DbEngine::Mysql,
@@ -3490,7 +3408,6 @@ fn mysql_many_dynamic_sql_mode_assignments_do_not_overflow_stack() {
         .join()
         .expect("5000 dynamic or nested sql_mode expressions must not overflow 2 MiB stack");
 
-    // Non-wrapping parens like `('ANSI_QUOTES') + ('NO_BACKSLASH_ESCAPES')` must not be stripped.
     let split_non_wrapping = "SET SESSION sql_mode = ('ANSI_QUOTES') + ('NO_BACKSLASH_ESCAPES'); SELECT 1;";
     assert_eq!(
         split_statements_for_engine_with_mysql_mode(
@@ -3524,7 +3441,6 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
         );
     }
 
-    // Explicit SESSION or @@SESSION. inside a GLOBAL SET still applies to this session.
     let global_then_session =
         "SET GLOBAL max_connections = 200, SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 'Troy\\'; SELECT 2; -- '";
     assert_eq!(
@@ -3561,7 +3477,6 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
         3
     );
 
-    // Unknown server version keeps splitter conservative while Read-Only & Production ConfirmWrites stay safe.
     for cond_comment in [
         "/*!99999 SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES' */",
         "/*M! SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES' */",
@@ -3605,7 +3520,6 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
         ));
     }
 
-    // P1 #20: Server-version-aware resolution on MySQL 8.4 (executes /*!80000, skips /*!99999).
     let mysql_8_4 = MysqlQuoteMode::DEFAULT.with_server_version(MysqlServerVersion::from_version_str("8.4.0"));
     let version_gated_batch =
         "SET SESSION sql_mode = '' /*!80000 , sql_mode = 'NO_BACKSLASH_ESCAPES' */ /*!99999 , sql_mode = '' */; SELECT 'Troy\\'; DROP TABLE students; -- '";
@@ -3635,8 +3549,6 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
         other => panic!("expected RequireConfirmation on MySQL 8.4 batch, got {other:?}"),
     }
 
-    // Even when live server_version is unknown (Some(DEFAULT) without server_version, or None),
-    // the skipped split statement must STILL trigger Production ConfirmWrites via ambiguous SET + multi-policy safety!
     let unknown_ver_stmts: Vec<String> = split_statements_for_engine_with_mysql_mode(
         version_gated_batch,
         DbEngine::Mysql,
@@ -3696,7 +3608,6 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
         3
     );
 
-    // Skipped version comments are blanked to whitespace rather than left as `/*!...*/` for sqlparser.
     let skipped_invalid_select = tb_core::inspect_statement_for_engine_with_mysql_mode(
         DbEngine::Mysql,
         "SELECT 1 /*!99999 invalid */",
@@ -3723,10 +3634,8 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
         StatementRisk::ReadOnly
     );
 
-    // Server-specific version-gate lexers (MySQL 8.0 vs MySQL 8.4 vs MariaDB 11.4).
     let mysql_8_0 =
         MysqlQuoteMode::DEFAULT.with_server_version(MysqlServerVersion::from_version_str("8.0.36"));
-    // MySQL 8.0 consumes only 5 digits (`08040` <= `80036`), leaving leading `0` or `1`.
     assert_eq!(
         tb_core::inspect_statement_for_engine_with_mysql_mode(
             DbEngine::Mysql,
@@ -3753,7 +3662,6 @@ fn mysql_set_comma_scope_inheritance_and_conditional_comments() {
     )
     .parsed);
 
-    // MySQL 8.4 consumes 6 digits iff followed by whitespace.
     assert_eq!(
         tb_core::inspect_statement_for_engine_with_mysql_mode(
             DbEngine::Mysql,
@@ -3823,7 +3731,6 @@ fn mysql_round14_plausible_gates_nested_comments_and_production_exhaustion() {
     let mariadb_11_4 = MysqlQuoteMode::DEFAULT
         .with_server_version(MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
 
-    // 1. Quotes or line comments inside skipped gates must not hide later destructive/credential gates.
     for hidden_sql in [
         "/*!99999 ' */ /*!80000 DROP TABLE students */",
         "/*!80000 ' */ /*!100201 DROP TABLE students */",
@@ -3850,8 +3757,6 @@ fn mysql_round14_plausible_gates_nested_comments_and_production_exhaustion() {
         }
     }
 
-    // 2. Five MariaDB-only gates count only under MariaDb lexer (within 8-gate budget);
-    // nine real MariaDB-only gates exhaust the budget and fail closed (Production destructive).
     let five_mariadb_benign = format!(
         "SELECT 1 {}",
         (1..=5)
@@ -3910,8 +3815,6 @@ fn mysql_round14_plausible_gates_nested_comments_and_production_exhaustion() {
         SafetyDecision::Block { .. }
     ));
 
-    // 3. Inactive MySQL version comments may contain one nested /* ... */ block (MySQL consume_comment(1)),
-    // whereas MariaDB stops at the first */.
     for valid_mysql_nested in [
         "SELECT /*!99999 /* nested */ 1 */ 2",
         "/*!99999 /* nested */ 1 */ SELECT 1",
@@ -4029,7 +3932,6 @@ fn mysql_round15_mixed_gates_single_stmt_enforcement_and_mariadb_mssql_mode() {
     let mariadb_11_4 = MysqlQuoteMode::DEFAULT
         .with_server_version(MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
 
-    // 1. Mixed active + inactive gate discovery across reachable version ranges.
     for mixed_write in [
         "SELECT /*!80000 '*/' */ /*!99999 -- */ /*!80400 INTO @greendale */",
         "SELECT /*!80200 '*/' */ /*!99999 -- */ /*!80400 INTO @greendale */",
@@ -4065,7 +3967,6 @@ fn mysql_round15_mixed_gates_single_stmt_enforcement_and_mariadb_mssql_mode() {
         StatementRisk::Destructive
     );
 
-    // 2. Multi-statement unparsed fallback & single-statement enforcement.
     assert_eq!(
         inspect_statement_for_engine_with_mysql_mode(
             DbEngine::Mysql,
@@ -4124,7 +4025,6 @@ fn mysql_round15_mixed_gates_single_stmt_enforcement_and_mariadb_mssql_mode() {
     )
     .is_err());
 
-    // 3. MariaDB MSSQL mode ([bracket] identifiers with ]] escaping).
     let mssql_split = split_statements_for_engine_with_mysql_mode(
         "SET SESSION sql_mode = 'MSSQL'; SELECT [a]]b;c] FROM [t]; SELECT 2;",
         DbEngine::Mysql,
@@ -4284,7 +4184,6 @@ fn mysql_round16_dash_unicode_trailing_quote_and_mariadb_wsrep_99997() {
         StatementRisk::ReadOnly
     );
 
-    // 2. Trailing unterminated quote must not disable single-statement validation or safety inspection.
     for slice in [
         "SELECT 1; SELECT 2; 'unterminated",
         "SELECT 1 /*! ; DROP TABLE students; 'unterminated */",
@@ -4419,7 +4318,6 @@ fn mysql_round16_dash_unicode_trailing_quote_and_mariadb_wsrep_99997() {
         Some(mariadb_11_4),
     ));
 
-    // Non-regression: 99997 stays inactive on MySQL 8.4 and benign /*!99997 */ stays ReadOnly on MariaDB.
     assert_eq!(
         inspect_statement_for_engine_with_mysql_mode(
             DbEngine::Mysql,
@@ -4462,7 +4360,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
     let mariadb_11_4 = MysqlQuoteMode::DEFAULT
         .with_server_version(MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
 
-    // 1. Mid-batch EXECUTE / EXECUTE IMMEDIATE / CALL / compound block mode invalidation.
     let prepare_stmt =
         "PREPARE s FROM CONCAT('SET SESSION sql_', 'mode = ''NO_BACKSLASH_ESCAPES''')".to_owned();
     let drop_slice = "SELECT 'Troy\\'; DROP TABLE students; '".to_owned();
@@ -4581,7 +4478,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         )
         .is_err()
     );
-    // Non-regression: column alias `execute` stays single-statement under MySQL DEFAULT.
     assert!(
         validate_mysql_single_statement_batch(
             &[
@@ -4594,7 +4490,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
     );
     assert!(!mysql_slice_has_multiple_statements("SELECT 1 AS execute", Some(mysql_8_4)));
 
-    // 2. Leading NBSP whitespace trimming consistency between scanners and executors.
     assert_eq!(
         trim_sql_whitespace_for_engine(DbEngine::Postgres, " \t\n\u{00a0}CREATE USER troy "),
         "\u{00a0}CREATE USER troy"
@@ -4639,7 +4534,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         Some(mysql_8_4),
     ));
 
-    // 3. MariaDB SET STATEMENT ... FOR unwrapping in safety and credential detection.
     for wrapped_drop in [
         "SET STATEMENT max_statement_time=10 FOR DROP TABLE students",
         "SET STATEMENT lc_messages='for', max_statement_time=10 FOR DELETE FROM students",
@@ -4689,7 +4583,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         "SET STATEMENT max_statement_time=10 FOR SELECT 1",
         Some(mariadb_11_4)
     ));
-    // SET STATEMENT sql_mode=... FOR <single stmt> is statement-scoped and must not leak NO_BACKSLASH_ESCAPES.
     assert!(
         validate_mysql_single_statement_batch(
             &[
@@ -4702,7 +4595,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         .is_ok()
     );
 
-    // 4. PostgreSQL replication / credential GUCs (including double-quoted and bare values).
     for pg_secret_guc in [
         "ALTER SYSTEM SET primary_conninfo = 'host=greendale.internal user=troy password=humanbeing'",
         "ALTER SYSTEM SET primary_conninfo TO 'postgresql://troy:humanbeing@greendale.internal/study_room'",
@@ -4733,8 +4625,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         );
     }
 
-    // 5. MySQL/MariaDB prepared, immediate, SET @var, and compound-block credential detection (R18-2).
-    // "CREATE USER 'troy'@'localhost' IDENTIFIED BY 'greendale-placeholder'"
     let hex_create_user = "4352454154452055534552202774726f792740276c6f63616c686f737427204944454e5449464945442042592027677265656e64616c652d706c616365686f6c64657227";
     let hex_lit_stmt = format!("PREPARE s FROM X'{hex_create_user}'");
     let mysql_prepared_secrets = [
@@ -4772,7 +4662,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         }
     }
 
-    // 6. MariaDB compound statement splitting & safety inspection (R18-4).
     let block_and_select = split_statements_for_engine_with_mysql_mode(
         "BEGIN NOT ATOMIC SELECT 1; END; SELECT 2;",
         DbEngine::Mysql,
@@ -4805,7 +4694,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
     assert_eq!(complex_stmts.len(), 2);
     assert_eq!(complex_stmts[1].sql, "SELECT 99");
 
-    // Standard transactions and CASE expressions still split normally.
     let bare_tx = split_statements_for_engine_with_mysql_mode(
         "BEGIN; SELECT 1; COMMIT;",
         DbEngine::Mysql,
@@ -4869,7 +4757,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         )
         .is_ok()
     );
-    // When outer SET STATEMENT does not assign sql_mode, inner SET SESSION sql_mode still applies.
     assert!(
         validate_mysql_single_statement_batch(
             &[
@@ -4882,7 +4769,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         .is_err()
     );
 
-    // 8. MariaDB bare handler bodies, nested BEGIN NOT ATOMIC, and handler IF blocks (R19-1, R19-4).
     for handler_drop in [
         "BEGIN NOT ATOMIC DECLARE CONTINUE HANDLER FOR SQLEXCEPTION TRUNCATE TABLE students; SELECT 1; END",
         "BEGIN NOT ATOMIC DECLARE EXIT HANDLER FOR SQLSTATE '45000', 1062 DROP TABLE students; SELECT 1; END",
@@ -4948,7 +4834,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         );
     }
 
-    // 9. PostgreSQL multi-dot GUCs, routine SET clauses, and set_config calls (R19-2).
     for pg_multi_or_routine_secret in [
         "SET greendale.app.password = 'greendale-placeholder'",
         "ALTER SYSTEM SET greendale.app.password = \"greendale-placeholder\"",
@@ -4974,7 +4859,6 @@ fn mysql_round17_execute_drift_nbsp_trim_set_statement_and_pg_primary_conninfo()
         );
     }
 
-    // 10. MariaDB dynamic SQL branching & conservative literal fallback (R19-3).
     for dynamic_secret in [
         "EXECUTE IMMEDIATE IF(@flag, 'CREATE USER ''troy''@''localhost'' IDENTIFIED BY ''greendale-placeholder''', 'SELECT 1')",
         "EXECUTE IMMEDIATE CASE WHEN @flag THEN 'CREATE USER ''troy''@''localhost'' IDENTIFIED BY ''greendale-placeholder''' ELSE 'SELECT 1' END",
@@ -5020,7 +4904,6 @@ fn mysql_and_pg_round20_set_config_replace_concat_set_statement_and_version_pres
     let mariadb_11_4 = MysqlQuoteMode::DEFAULT
         .with_server_version(MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
 
-    // 1. PostgreSQL set_config with schema-qualified / quoted / unicode names, named args, and decoded string forms (R20-1).
     for pg_set_config_secret in [
         "SELECT pg_catalog.\"set_config\"('greendale.app.password', 'greendale-placeholder', false)",
         "SELECT U&\"\\0073et_config\"($$greendale.app.password$$, 'greendale-placeholder', false)",
@@ -5049,7 +4932,6 @@ fn mysql_and_pg_round20_set_config_replace_concat_set_statement_and_version_pres
         );
     }
 
-    // 2. MariaDB case-sensitive REPLACE and CONCAT / CHAR(39) evaluation (R20-2).
     for mariadb_dyn_secret in [
         "EXECUTE IMMEDIATE REPLACE('CREATE USER ''troy''@''localhost'' IDENTIFIED BY ''greendale-placeholder''', 'identified by', 'COMMENT')",
         "PREPARE s FROM REPLACE('CREATE USER ''troy''@''localhost'' IDENTIFIED BY ''greendale-placeholder''', 'identified by', 'COMMENT')",
@@ -5081,7 +4963,6 @@ fn mysql_and_pg_round20_set_config_replace_concat_set_statement_and_version_pres
         }
     }
 
-    // 3. Nested 32-fold REPLACE size cap must fail closed without OOM (R20-3 / R22).
     let mut bomb = "'a'".to_owned();
     let pad = "a".repeat(32);
     for _ in 0..7 {
@@ -5098,7 +4979,6 @@ fn mysql_and_pg_round20_set_config_replace_concat_set_statement_and_version_pres
         Some(mariadb_11_4),
     ));
 
-    // 4. MariaDB SET STATEMENT ... FOR compound splitting, validation, and safety (R20-4).
     let set_stmt_compound =
         "SET STATEMENT max_statement_time=1 FOR BEGIN NOT ATOMIC SELECT 1; SELECT 2; END";
     let split_one =
@@ -5151,7 +5031,6 @@ fn mysql_and_pg_round20_set_config_replace_concat_set_statement_and_version_pres
     );
     assert_eq!(split_pair.len(), 2);
 
-    // 5. Dynamic sql_mode assignment preserves known server_version across validation and safety (R20-5).
     let dynamic_m_comment_split = vec![
         "SET SESSION sql_mode = @new_mode".to_owned(),
         "SELECT 3 /*M! ; SELECT 4 */".to_owned(),
@@ -5204,7 +5083,6 @@ fn mysql_and_pg_round21_casts_and_eval_budget_bounds() {
     let mariadb_11_4 = MysqlQuoteMode::DEFAULT
         .with_server_version(MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
 
-    // 1. PostgreSQL truncating & schema-qualified casts in set_config.
     let long_prefix = "a".repeat(54);
     let pg_name_cast = format!(
         "SELECT set_config('{long_prefix}.password_extra'::name, 'greendale-placeholder', false)"
@@ -5248,7 +5126,6 @@ fn mysql_and_pg_round21_casts_and_eval_budget_bounds() {
         );
     }
 
-    // 2. MySQL / MariaDB truncating CAST / CONVERT expressions in dynamic SQL.
     for mysql_cast_secret in [
         "EXECUTE IMMEDIATE CONCAT(CAST('SELECT 1; ''ignored' AS CHAR(9)), 'CREATE USER ''troy''@''localhost'' IDENTIFIED BY ''greendale-placeholder''')",
         "EXECUTE IMMEDIATE CONCAT(CONVERT('SELECT 1; ''ignored', CHAR(9)), 'CREATE USER ''troy''@''localhost'' IDENTIFIED BY ''greendale-placeholder''')",
@@ -5266,7 +5143,6 @@ fn mysql_and_pg_round21_casts_and_eval_budget_bounds() {
         Some(mariadb_11_4),
     ));
 
-    // 3. Per-statement and total evaluation budgets bound work cleanly without starving later statements.
     let base_8k = "a".repeat(8192);
     let mut sixteen_branch = format!("CONCAT('{base_8k}', '0')");
     for bit in 0..4 {
@@ -5303,7 +5179,6 @@ fn mysql_and_pg_round21_casts_and_eval_budget_bounds() {
         Some(mariadb_11_4),
     ));
 
-    // Deep multi-branch SET chaining fails closed cleanly on budget cap.
     let mut fanout_set = "'SELECT 1'".to_owned();
     for lvl in (0..3).rev() {
         let mut branch_expr = fanout_set;
@@ -5321,7 +5196,6 @@ fn mysql_and_pg_round21_casts_and_eval_budget_bounds() {
         Some(mariadb_11_4),
     ));
 
-    // Wide CONCAT inside SET SESSION sql_mode hits MAX_SQL_MODE_EXPR_STEPS cleanly.
     let args: Vec<&str> = (0..300).map(|_| "'STRICT_TRANS_TABLES'").collect();
     let wide_sql_mode = format!("SET SESSION sql_mode = CONCAT({}); SELECT 1;", args.join(", "));
     let stmts = split_statements_for_engine_with_mysql_mode(
@@ -5343,7 +5217,6 @@ fn mysql_and_pg_round22_fail_closed_budget_and_linear_nested_calls() {
     let mariadb_11_4 = MysqlQuoteMode::DEFAULT
         .with_server_version(MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
 
-    // 1. Earlier harmless dynamic statements cannot starve later credential detection.
     let harmless_replaces = "SET @a = REPLACE(CONCAT('greendale', '_dean'), 'dean', 'troy');\n".repeat(12);
     assert!(sql_sets_credentials_with_mysql_mode(
         DbEngine::Mysql,
@@ -5383,7 +5256,6 @@ fn mysql_and_pg_round22_fail_closed_budget_and_linear_nested_calls() {
         Some(mariadb_11_4),
     ));
 
-    // Many benign single-literal statements skip budget cleanly without false positives.
     let benign_mysql = "SET @name = 'Troy Barnes';\n".repeat(500);
     assert!(!sql_sets_credentials_with_mysql_mode(
         DbEngine::Mysql,
@@ -5394,7 +5266,6 @@ fn mysql_and_pg_round22_fail_closed_budget_and_linear_nested_calls() {
     let benign_pg = "SELECT set_config('search_path', 'public', false);\n".repeat(500);
     assert!(!sql_sets_credentials(DbEngine::Postgres, &benign_pg));
 
-    // 2. Deeply nested PostgreSQL calls scan in linear time.
     let mut nested_in_value = "'public'".to_owned();
     for _ in 0..2000 {
         nested_in_value = format!("set_config('search_path', {nested_in_value}, false)");
@@ -5468,7 +5339,6 @@ fn mysql_credentials_fail_closed_at_recursion_depth_limit() {
     assert!(sql_sets_credentials(DbEngine::Mysql, &set_5));
     assert!(sql_sets_credentials(DbEngine::Mysql, &set_6));
 
-    // 5x nested PREPARE p FROM CHAR(...) at the outermost layer.
     let mut nested_prepare = core.to_owned();
     for depth in 0..4 {
         nested_prepare = format!(
@@ -5548,7 +5418,6 @@ fn postgres_set_config_handles_brackets_case_coalesce_and_nested_calls() {
         "SELECT set_config(CASE WHEN ARRAY[1,2] = ARRAY[1,2] THEN 'work_mem' ELSE 'search_path' END, '4MB', false)"
     ));
 
-    // Unmatched brackets must not panic or hang.
     for malformed in [
         "SELECT set_config(], 'x', false)",
         "SELECT set_config([, 'x', false)",
@@ -5605,7 +5474,6 @@ fn batch_credentials_ignores_redundant_whole_buffer_rescan_unless_mismatched() {
         SqlSessionMode::postgres(true),
     ));
 
-    // Mismatched executed_sql_text still triggers a fresh full-buffer scan.
     assert!(batch_sets_credentials_with_session_mode(
         DbEngine::Postgres,
         &["SELECT 1".to_owned()],
@@ -5613,7 +5481,6 @@ fn batch_credentials_ignores_redundant_whole_buffer_rescan_unless_mismatched() {
         SqlSessionMode::postgres(true),
     ));
 
-    // Empty statements slice with credential executed_sql_text must still scan.
     assert!(batch_sets_credentials_with_session_mode(
         DbEngine::Postgres,
         &[],
@@ -5624,7 +5491,6 @@ fn batch_credentials_ignores_redundant_whole_buffer_rescan_unless_mismatched() {
 
 #[test]
 fn postgres_standard_conforming_strings_affects_split_safety_and_credentials() {
-    // Inline transition to scs = off.
     let inline_sql = "SET standard_conforming_strings = off; SELECT 'Troy\\'; Barnes'; SELECT 2;";
     let inline_stmts: Vec<String> = split_statements_for_engine_with_session_mode(
         inline_sql,
@@ -5643,7 +5509,6 @@ fn postgres_standard_conforming_strings_affects_split_safety_and_credentials() {
         ]
     );
 
-    // SET LOCAL reverts at COMMIT and ROLLBACK; RESET and set_config(..., false) transition state.
     let tx_commit_sql = "BEGIN; SET LOCAL standard_conforming_strings = off; SELECT 'Troy\\'; Barnes'; COMMIT; SELECT 'Abed\\' ; SELECT 2;";
     let tx_commit_stmts: Vec<String> = split_statements_for_engine_with_session_mode(
         tx_commit_sql,
@@ -5724,7 +5589,6 @@ fn postgres_standard_conforming_strings_affects_split_safety_and_credentials() {
         ]
     );
 
-    // Live session scs = false for Run All and Run Current, escaped backslash, and U&'...' immunity.
     let live_off = SqlSessionMode::postgres(false);
     let live_sql = "SELECT 'Troy\\'; Barnes'; SELECT 2;";
     let live_stmts: Vec<String> = split_statements_for_engine_with_session_mode(live_sql, DbEngine::Postgres, live_off.clone())
@@ -5759,7 +5623,6 @@ fn postgres_standard_conforming_strings_affects_split_safety_and_credentials() {
     .collect();
     assert_eq!(unicode_escape, vec!["SELECT U&'Troy\\'", "SELECT 2"]);
 
-    // Safety inspection and batch evaluation with scs = false.
     assert_eq!(
         inspect_statement_for_engine_with_session_mode(
             DbEngine::Postgres,
@@ -5794,7 +5657,6 @@ fn postgres_standard_conforming_strings_affects_split_safety_and_credentials() {
         } if statements.iter().any(|s| s.risk == StatementRisk::Destructive)
     ));
 
-    // Credential detection under scs = false.
     assert!(sql_sets_credentials_with_session_mode(
         DbEngine::Postgres,
         "SELECT set_config('greendale.pass\\x77ord', 'greendale-placeholder', false)",
@@ -5885,7 +5747,6 @@ fn postgres_conditional_set_config_and_multi_statement_slice_checks() {
 
 #[test]
 fn postgres_transaction_savepoint_and_reset_default_tracking() {
-    // Cross-run in_transaction = true allows SET LOCAL to activate scs = off immediately.
     let cross_run_mode = SqlSessionMode::postgres_mode(Some(
         PostgresSessionMode::new(true).with_in_transaction(Some(true)),
     ));
@@ -5906,7 +5767,6 @@ fn postgres_transaction_savepoint_and_reset_default_tracking() {
         ]
     );
 
-    // Same-batch BEGIN; SAVEPOINT; SET LOCAL off; ROLLBACK TO SAVEPOINT; restores scs = on.
     let sp_stmts: Vec<String> = split_statements_for_engine_with_session_mode(
         "BEGIN; SAVEPOINT sp1; SET LOCAL standard_conforming_strings = off; ROLLBACK TO SAVEPOINT sp1; SELECT 'Abed\\' ; SELECT 2;",
         DbEngine::Postgres,
@@ -5927,7 +5787,6 @@ fn postgres_transaction_savepoint_and_reset_default_tracking() {
         ]
     );
 
-    // ROLLBACK TO SAVEPOINT targeting an earlier batch savepoint marks mode uncertain and fails closed.
     let prior_sp_mode = SqlSessionMode::postgres_mode(Some(
         PostgresSessionMode::new(true).with_in_transaction(Some(true)),
     ));
@@ -5953,7 +5812,6 @@ fn postgres_transaction_savepoint_and_reset_default_tracking() {
         prior_sp_mode,
     ));
 
-    // Configured reset_val = Some(false) restores scs = off on RESET.
     let reset_off_mode = SqlSessionMode::postgres_mode(Some(
         PostgresSessionMode::new(false).with_reset_val(Some(false)),
     ));
@@ -5975,7 +5833,6 @@ fn postgres_transaction_savepoint_and_reset_default_tracking() {
         ]
     );
 
-    // Unknown reset_val = None on RESET fails closed to Destructive.
     let reset_unknown_mode = SqlSessionMode::postgres_mode(Some(
         PostgresSessionMode::new(false).with_reset_val(None),
     ));
@@ -6073,7 +5930,6 @@ fn mysql_hex_user_variables_detected_for_credentials() {
 fn postgres_array_literal_escapes_aborted_commit_and_savepoint_snapshots() {
     use tb_core::PostgresTxState;
 
-    // 1. PostgreSQL unquoted array backslash escapes, whitespace around quotes, and typed literals.
     for secret_sql in [
         r"SELECT set_config(('{greendale.pass\word}'::text[])[1], 'greendale-placeholder', false)",
         r#"SELECT set_config(('{ "greendale.password" }'::text[])[1], 'greendale-placeholder', false)"#,
@@ -6114,7 +5970,6 @@ fn postgres_array_literal_escapes_aborted_commit_and_savepoint_snapshots() {
         );
     }
 
-    // 2. Aborted transaction rolls back session scs on COMMIT to pre-tx state.
     let aborted_mode = SqlSessionMode::postgres_mode(Some(PostgresSessionMode {
         standard_conforming_strings: false,
         reset_standard_conforming_strings: Some(true),
@@ -6162,7 +6017,6 @@ fn postgres_array_literal_escapes_aborted_commit_and_savepoint_snapshots() {
         aborted_mode.clone(),
     ));
 
-    // ROLLBACK TO SAVEPOINT recovers an aborted transaction back to the savepoint snapshot.
     let aborted_with_sp = SqlSessionMode::postgres_mode(Some(
         PostgresSessionMode {
             standard_conforming_strings: false,
@@ -6192,8 +6046,6 @@ fn postgres_array_literal_escapes_aborted_commit_and_savepoint_snapshots() {
         ]
     );
 
-    // 3. Cross-run named savepoint snapshot accurately restores active scs across ROLLBACK TO,
-    //    and identifiers > 63 bytes truncate at UTF-8 character boundaries matching PostgreSQL.
     let saved_sp_mode = SqlSessionMode::postgres_mode(Some(
         PostgresSessionMode::new(true)
             .with_tx_state(Some(PostgresTxState::InTransaction))
@@ -6357,7 +6209,6 @@ fn postgres_array_literal_escapes_aborted_commit_and_savepoint_snapshots() {
         ]
     );
 
-    // Untracked unquoted non-ASCII savepoint after tracked ASCII sp1 clears sp1 so rollback fails closed.
     let untracked_batch = vec![
         "BEGIN".to_owned(),
         "SET LOCAL standard_conforming_strings = off".to_owned(),
@@ -6384,7 +6235,6 @@ fn postgres_array_literal_escapes_aborted_commit_and_savepoint_snapshots() {
         latin1_mode,
     ));
 
-    // Truncating, padded, or non-text/custom array casts must fail closed or apply exact semantics.
     let non_ascii_name = format!(
         "SELECT set_config('{}.password'::name, 'Troy Barnes', false)",
         "é".repeat(31)
@@ -7354,7 +7204,6 @@ fn composite_fk_where_clause_resolution_and_ddl_deduplicate_properly() {
         Some("\"code\" = 'SPAN-101' AND \"semester\" = 'Fall\\2026'".to_owned())
     );
 
-    // Partial NULL, incomplete components, mismatched targets, and unresolvable FKs are rejected.
     let partial_null_row = vec![
         CellValue::Text("SPAN-101".to_owned()),
         CellValue::Null,
@@ -7366,7 +7215,6 @@ fn composite_fk_where_clause_resolution_and_ddl_deduplicate_properly() {
     let swapped = vec![components[1].clone(), components[0].clone()];
     assert_eq!(build_fk_where_clause(&comp_fk, &swapped), None);
 
-    // Synthesized DDL emits composite FKs once with full column lists.
     let pg_ddl = synthesize_table_ddl("public", "enrollments", &cols, &[], &[]);
     assert_eq!(
         pg_ddl
@@ -7638,7 +7486,6 @@ fn staged_changes_with_sources_maps_aliases_skips_computed_and_checks_composite_
         foreign_key: None,
     };
 
-    // Single-PK query with aliased column + computed column (None source).
     let table_cols = vec![id_col.clone(), name_col.clone()];
     let sources = vec![Some(id_col.clone()), Some(name_col.clone()), None];
     let orig_row = vec![
@@ -7670,7 +7517,6 @@ fn staged_changes_with_sources_maps_aliases_skips_computed_and_checks_composite_
     assert!(after.contains("full_name = 'Abed Nadir'"));
     assert!(!before.contains("TROY BARNES"));
 
-    // Composite PK where query omitted `campus_id` must reject updates/deletes.
     let composite_table_cols = vec![id_col.clone(), campus_col, name_col.clone()];
     let partial_sources = vec![Some(id_col), Some(name_col)];
     let partial_row = vec![CellValue::Int(7), CellValue::Text("Troy Barnes".to_owned())];

@@ -5,7 +5,6 @@ use tb_update::UpdateStatus;
 use crate::platform::{self, Action};
 use crate::state::{AppState, OverlayState};
 
-/// Builds the application Settings modal dialog (`Appearance`, `History`, and `Updates`).
 pub fn build_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let scheme_idx = match s.appearance {

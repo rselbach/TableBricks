@@ -234,8 +234,6 @@ fn classify_projected_expr(
     }
 }
 
-/// Returns `true` if `expr` contains an aggregate function, window function, or set-returning
-/// function whose presence means output rows no longer correspond 1:1 with base table rows.
 fn expr_changes_row_cardinality(expr: &Expr) -> bool {
     match expr {
         Expr::Function(func) => function_changes_row_cardinality(func),
@@ -418,36 +416,36 @@ fn is_aggregate_or_srf_name(lower: &str) -> bool {
     )
 }
 
-/// Builds a [`QueryEditTarget`] from resolved base-table metadata and a per-result-column source
-/// mapping, clearing duplicate source-column projections so every mapped column is unambiguous,
-/// and enriching `display_columns` with table metadata (preserving query aliases in `name`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_query_edit_target(
-    schema: String,
-    table: String,
-    object_kind: DbObjectKind,
-    transaction_support: TableTransactionSupport,
-    table_columns: Vec<ColumnMeta>,
-    foreign_keys: Vec<ForeignKeyRef>,
-    mut raw_column_sources: Vec<Option<ColumnMeta>>,
-    display_columns: &mut [ColumnMeta],
-) -> QueryEditTarget {
-    // Reject duplicate projections of the same source column so UPDATE/WHERE clauses stay unambiguous.
+pub(crate) struct QueryEditTargetInput {
+    pub schema: String,
+    pub table: String,
+    pub object_kind: DbObjectKind,
+    pub transaction_support: TableTransactionSupport,
+    pub table_columns: Vec<ColumnMeta>,
+    pub foreign_keys: Vec<ForeignKeyRef>,
+    pub raw_column_sources: Vec<Option<ColumnMeta>>,
+}
+
+fn clear_duplicate_source_columns(sources: &mut [Option<ColumnMeta>]) {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for src in raw_column_sources.iter().flatten() {
+    for src in sources.iter().flatten() {
         *counts.entry(src.name.clone()).or_insert(0) += 1;
     }
-    for slot in &mut raw_column_sources {
+    for slot in sources {
         if let Some(src) = slot.as_ref()
             && counts.get(&src.name).copied().unwrap_or(0) > 1
         {
             *slot = None;
         }
     }
+}
 
-    for (disp, src_opt) in display_columns.iter_mut().zip(raw_column_sources.iter()) {
+fn enrich_display_columns_preserving_names(
+    display_columns: &mut [ColumnMeta],
+    sources: &[Option<ColumnMeta>],
+) {
+    for (disp, src_opt) in display_columns.iter_mut().zip(sources.iter()) {
         if let Some(src) = src_opt {
-            // Preserve the result column's displayed/aliased name, but enrich all structural metadata.
             disp.data_type = src.data_type.clone();
             disp.udt_name = src.udt_name.clone();
             disp.nullable = src.nullable;
@@ -458,28 +456,38 @@ pub(crate) fn finalize_query_edit_target(
             disp.foreign_key = src.foreign_key.clone();
         }
     }
+}
 
-    let pk_names: Vec<&str> = table_columns
+pub(crate) fn finalize_query_edit_target(
+    mut input: QueryEditTargetInput,
+    display_columns: &mut [ColumnMeta],
+) -> QueryEditTarget {
+    clear_duplicate_source_columns(&mut input.raw_column_sources);
+    enrich_display_columns_preserving_names(display_columns, &input.raw_column_sources);
+
+    let pk_names: Vec<&str> = input
+        .table_columns
         .iter()
         .filter(|c| c.is_primary_key)
         .map(|c| c.name.as_str())
         .collect();
     let has_all_primary_keys = !pk_names.is_empty()
         && pk_names.iter().all(|pk| {
-            raw_column_sources
+            input
+                .raw_column_sources
                 .iter()
                 .flatten()
                 .any(|src| src.name == *pk)
         });
 
     QueryEditTarget {
-        schema,
-        table,
-        object_kind,
-        transaction_support,
-        table_columns,
-        foreign_keys,
-        column_sources: raw_column_sources,
+        schema: input.schema,
+        table: input.table,
+        object_kind: input.object_kind,
+        transaction_support: input.transaction_support,
+        table_columns: input.table_columns,
+        foreign_keys: input.foreign_keys,
+        column_sources: input.raw_column_sources,
         has_all_primary_keys,
     }
 }

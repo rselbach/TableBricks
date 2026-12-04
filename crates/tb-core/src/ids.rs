@@ -15,12 +15,10 @@ impl ConnectionId {
         Self(Uuid::new_v4())
     }
 
-    /// Creates a connection identifier from an existing UUID.
     pub const fn from_uuid(id: Uuid) -> Self {
         Self(id)
     }
 
-    /// Returns the underlying UUID.
     pub const fn as_uuid(self) -> Uuid {
         self.0
     }
@@ -57,12 +55,10 @@ impl SavedQueryId {
         Self(Uuid::new_v4())
     }
 
-    /// Creates a saved query identifier from an existing UUID.
     pub const fn from_uuid(id: Uuid) -> Self {
         Self(id)
     }
 
-    /// Returns the underlying UUID.
     pub const fn as_uuid(self) -> Uuid {
         self.0
     }

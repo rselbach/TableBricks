@@ -366,7 +366,6 @@ impl PgLiveSessionState {
         }
     }
 
-    /// Updates transaction state after a non-editor database query fails (grid page, inspect, etc.).
     fn apply_aux_query_error(&mut self, sqlstate: Option<&str>) {
         let Some(code) = sqlstate else {
             return;
@@ -897,13 +896,15 @@ impl PostgresSession {
             .collect();
 
         Some(crate::query_edit::finalize_query_edit_target(
-            schema,
-            table,
-            object_kind,
-            TableTransactionSupport::Supported,
-            table_columns,
-            foreign_keys,
-            raw_sources,
+            crate::query_edit::QueryEditTargetInput {
+                schema,
+                table,
+                object_kind,
+                transaction_support: TableTransactionSupport::Supported,
+                table_columns,
+                foreign_keys,
+                raw_column_sources: raw_sources,
+            },
             display_columns,
         ))
     }
@@ -3634,7 +3635,6 @@ mod tests {
     fn tracks_pg_live_session_state_across_transactions_savepoints_reset_and_errors() {
         use crate::sql::{PgScsTracker, PostgresSavepointMode, PostgresTxState};
 
-        // 1. Cross-run BEGIN -> SET LOCAL -> SAVEPOINT -> ROLLBACK TO SAVEPOINT -> COMMIT.
         let mut st = PgLiveSessionState::new(true, Some(false));
         st.apply_success("BEGIN", true, true);
         assert_eq!(st.tx_state, Some(PostgresTxState::InTransaction));
@@ -3666,7 +3666,6 @@ mod tests {
         assert!(committed.savepoints.is_empty());
         assert_eq!(committed.session_standard_conforming_strings, Some(true));
 
-        // 2. Configured RESET value = off and AND CHAIN preservation.
         st.apply_success("BEGIN", true, true);
         st.apply_success("SET standard_conforming_strings = on", true, true);
         st.apply_success("RESET standard_conforming_strings", true, false);
@@ -3678,7 +3677,6 @@ mod tests {
         st.apply_success("ROLLBACK", false, false);
         assert_eq!(st.tx_state, Some(PostgresTxState::Idle));
 
-        // 3. CALL / DO mark transaction state uncertain; SQLSTATE 25P02 & 25P01 update tx state.
         st.apply_success("CALL greendale_proc()", false, false);
         assert_eq!(st.tx_state, None);
         st.apply_sqlstate_error(
@@ -3702,7 +3700,6 @@ mod tests {
         );
         assert_eq!(st.tx_state, Some(PostgresTxState::Idle));
 
-        // 4. SQL error inside transaction aborts block while preserving pre_tx_scs; ROLLBACK TO recovers.
         let mut abort_st = PgLiveSessionState::new(true, Some(true));
         abort_st.apply_success("BEGIN", true, true);
         abort_st.apply_success("SET standard_conforming_strings = off", true, false);
@@ -3733,7 +3730,6 @@ mod tests {
         assert_eq!(abort_st.tx_state, Some(PostgresTxState::Idle));
         assert_eq!(abort_st.session_scs, Some(true));
 
-        // 5. Same-active-scs session change during tx (e.g. EXPLAIN ANALYZE SELECT set_config) updates session_scs.
         let mut explain_st = PgLiveSessionState::new(true, Some(true));
         explain_st.apply_success("BEGIN", true, true);
         explain_st.apply_success("SET LOCAL standard_conforming_strings = off", true, false);
@@ -3745,7 +3741,6 @@ mod tests {
         assert_eq!(explain_st.tx_state, Some(PostgresTxState::InTransaction));
         assert_eq!(explain_st.session_scs, Some(false));
 
-        // 6. Failed COMMIT (deferred constraint / serialization) returns PostgreSQL to Idle.
         let mut deferred_st = PgLiveSessionState::new(true, Some(true));
         deferred_st.apply_success("BEGIN", true, true);
         deferred_st.apply_sqlstate_error(
@@ -3763,7 +3758,6 @@ mod tests {
         after_deferred_tracker.apply("SET standard_conforming_strings = off");
         assert_eq!(after_deferred_tracker.active, Some(false));
 
-        // Deferred trigger raising 42601 on COMMIT rolls back to Idle; top-level syntax 42601 keeps Aborted.
         let mut deferred_42601_st = PgLiveSessionState::new(true, Some(true));
         deferred_42601_st.apply_success("BEGIN", true, true);
         deferred_42601_st.apply_success("SET LOCAL standard_conforming_strings = off", true, false);
@@ -3784,8 +3778,6 @@ mod tests {
         after_42601_tracker.apply("SET standard_conforming_strings = off");
         assert_eq!(after_42601_tracker.active, Some(false));
 
-        // Syntax error on COMMIT (42601) keeps transaction Aborted; COMMIT AND CHAIN error returns Idle;
-        // failed PREPARE TRANSACTION fails closed.
         let mut syntax_commit_st = PgLiveSessionState::new(true, Some(true));
         syntax_commit_st.apply_success("BEGIN", true, true);
         syntax_commit_st.apply_sqlstate_error(
@@ -3847,8 +3839,6 @@ mod tests {
         assert_eq!(chain_42601_st.tx_state, Some(PostgresTxState::Idle));
         assert_eq!(chain_42601_st.session_scs, Some(true));
 
-        // Deferred triggers raising 3B001 or 25P02 during COMMIT/COMMIT AND CHAIN also return Idle,
-        // while ROLLBACK TO SAVEPOINT missing (3B001 without error context) still marks Aborted.
         let mut deferred_3b001_st = PgLiveSessionState::new(true, Some(true));
         deferred_3b001_st.apply_success("BEGIN", true, true);
         deferred_3b001_st.apply_success("SET LOCAL standard_conforming_strings = off", true, false);
@@ -3892,8 +3882,6 @@ mod tests {
         );
         assert_eq!(bad_sp_3b001_st.tx_state, Some(PostgresTxState::Aborted));
 
-        // Standalone DO block raising 3B001 / 25P02 / 25P01 carries error context and must not trigger
-        // transaction-state shortcuts.
         let mut do_3b001_st = PgLiveSessionState::new(true, Some(true));
         do_3b001_st.apply_sqlstate_error(
             "DO $$ BEGIN RAISE SQLSTATE '3B001'; END $$",
@@ -3966,7 +3954,6 @@ mod tests {
         );
         assert_eq!(prep_fail_st.tx_state, None);
 
-        // 7. Savepoint identifiers truncate to 63 bytes so prefix-colliding names match newer snapshot.
         let prefix = "g".repeat(60);
         let sp1 = format!("{prefix}abc_first");
         let sp2 = format!("{prefix}abc_second");
@@ -3980,8 +3967,6 @@ mod tests {
         long_sp_tracker.apply(&format!("ROLLBACK TO SAVEPOINT {sp1}"));
         assert_eq!(long_sp_tracker.active, Some(false));
 
-        // 8. LATIN1 SingleByte encoding keeps 32x 'é' + 'a'/'b' (33 bytes) distinct, handles >=63 ASCII prefix
-        // before 'é', and clears stale tracked savepoints when an untracked non-ASCII savepoint occurs.
         let sp_lat1 = format!("\"{}a\"", "é".repeat(32));
         let sp_lat2 = format!("\"{}b\"", "é".repeat(32));
         let mut latin1_st = PgLiveSessionState::new(true, Some(true));
@@ -4031,8 +4016,6 @@ mod tests {
         shadow_63_tracker.apply(&format!("ROLLBACK TO SAVEPOINT {sp_ascii_63}"));
         assert_eq!(shadow_63_tracker.active, Some(false));
 
-        // Untracked non-ASCII savepoint after tracked ASCII sp_pre clears sp_pre so lookup fails closed,
-        // whereas sp_post created *after* the untracked savepoint remains safely restorable.
         let mut untracked_shadow_st = PgLiveSessionState::new(true, Some(true));
         untracked_shadow_st.server_encoding =
             Some(crate::sql::PostgresServerEncoding::from_pg_name("LATIN1"));
@@ -4071,8 +4054,6 @@ mod tests {
         do_st.apply_success("DO $$ BEGIN SET standard_conforming_strings = off; END $$", true, false);
         assert_eq!(do_st.tx_state, None);
 
-        // 9. Auxiliary query errors (grid filters, metadata, FK lookups) abort active transactions
-        //    and preserve pre_tx_scs so a follow-up COMMIT restores the pre-transaction string mode.
         let mut aux_st = PgLiveSessionState::new(true, Some(true));
         aux_st.apply_success("BEGIN", true, true);
         aux_st.apply_success("SET standard_conforming_strings = off", true, false);
@@ -4100,7 +4081,6 @@ mod tests {
         ignore_disconnect_and_client.apply_aux_query_error(None);
         assert_eq!(ignore_disconnect_and_client.tx_state, Some(PostgresTxState::InTransaction));
 
-        // 10. SELECT set_config(...) with uncertain SCS effect preserves tx_state, pre_tx_scs, and savepoints.
         let mut uncertain_tx_st = PgLiveSessionState::new(true, Some(true));
         uncertain_tx_st.apply_success("BEGIN", true, true);
         uncertain_tx_st.apply_success("SAVEPOINT sp1", true, true);
@@ -4251,7 +4231,6 @@ mod tests {
             build_pg_staged_mutation_sql("public", "students", &batch.mutations[0])
                 .expect("build pg sql");
         assert_eq!(op_kind, "update");
-        // Must bind without column length modifiers so Postgres enforces declared lengths cleanly!
         assert!(sql.contains("SET \"code\" = $1::text, \"flags\" = CAST($2::text AS varbit)"));
         assert!(!sql.contains("character varying(8)"));
         assert!(!sql.contains("bit(4)"));
@@ -4261,7 +4240,6 @@ mod tests {
         assert!(sql.contains("\"flags\"::text COLLATE \"C\" = $6::text COLLATE \"C\""));
         assert_eq!(params, vec!["TOO_LONG_VALUE", "10101", "4", "GREENDLE", "cafe", "1010"]);
 
-        // Text PK must also add COLLATE "C" alongside indexable equality so case-insensitive ICU PKs detect drift.
         let mut text_pk_col = cols[1].clone();
         text_pk_col.is_primary_key = true;
         let tp_cols = vec![text_pk_col, cols[3].clone()];
@@ -4368,8 +4346,6 @@ mod tests {
         assert_eq!(fks[1].target_columns, vec!["semester", "code"]);
         assert!(fks[1].is_resolvable());
 
-        // Resolvable single-column FK on `term` wins in the column map over composite FK sharing `term`,
-        // while `course_code` receives the full composite FK and table-level DDL retains all constraints.
         let attached = crate::engine::attach_foreign_keys_to_columns(fks.clone());
         assert_eq!(attached["term"].constraint_name, "fk_term");
         assert_eq!(attached["course_code"].constraint_name, "fk_sections");
@@ -4421,7 +4397,6 @@ mod tests {
         assert_eq!(crate::engine::last_page_offset(51, 50), 50);
         assert_eq!(crate::engine::last_page_offset(120, 50), 100);
 
-        // Unique non-null preferred when no PK, ignoring nullable unique and expression unique.
         let unique_fallback = super::select_pg_stable_order_keys(
             "r",
             false,
@@ -4454,8 +4429,6 @@ mod tests {
             ]
         );
 
-        // Traditional inheritance parent with a PK retains (tableoid, ctid) tie-breakers when readable;
-        // declarative partitioned keeps PK only; roles lacking system column SELECT omit unreadable ties.
         let parent_pk_candidate = [(true, "parent_pkey".to_owned(), 1, vec![Some("id".to_owned())])];
         assert_eq!(
             super::select_pg_stable_order_keys("r", true, true, true, &parent_pk_candidate),
@@ -4486,7 +4459,6 @@ mod tests {
             }]
         );
 
-        // Partitioned table and inherited parent fall back to (tableoid, ctid) when privileged; regular/matview to ctid.
         assert_eq!(
             super::select_pg_stable_order_keys("p", false, true, true, &[]),
             vec![StableOrderKey::System("tableoid"), StableOrderKey::System("ctid")]

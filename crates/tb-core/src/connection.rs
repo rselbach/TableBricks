@@ -233,7 +233,6 @@ impl SafetyPolicy {
     }
 }
 
-/// PostgreSQL TLS verification mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SslMode {
@@ -959,7 +958,6 @@ pub enum ValidationError {
     IncompleteClientCert,
 }
 
-/// Errors returned when parsing a PostgreSQL connection URL.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum UrlParseError {
     #[error("invalid URL: {0}")]

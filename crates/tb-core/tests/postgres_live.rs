@@ -184,7 +184,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(cols[0].name, "student_id");
         assert!(cols[0].is_primary_key);
 
-        // Fetch sorted page 1 (limit 2, offset 0)
         let (page1, page1_logs) = session
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -216,10 +215,8 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(page1.rows[0][9], CellValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
         assert!(matches!(page1.rows[0][11], CellValue::Timestamp { utc: Some(_), .. }));
 
-        // Row 2 has SQL NULL email
         assert_eq!(page1.rows[1][3], CellValue::Null);
 
-        // Fetch page 2 (limit 2, offset 2) -> exact total 4
         let (page2, page2_logs) = session
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -244,7 +241,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert!(page2.total_is_exact);
         assert_eq!(page2.total_rows_estimate, Some(4));
 
-        // #22: Out-of-range offset recovers to last valid page and reports accurate exact total.
         let (oob_page, _) = session
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -276,13 +272,10 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert!(empty_oob.rows.is_empty());
         assert_eq!(empty_oob.total_rows_estimate, Some(0));
         assert!(empty_oob.total_is_exact);
-        // Annie has empty string "" email vs Abed's SQL NULL
         assert_eq!(page2.rows[0][3], CellValue::Text(String::new()));
-        // Jeff has NULL profile and empty bytea
         assert_eq!(page2.rows[1][8], CellValue::Null);
         assert_eq!(page2.rows[1][9], CellValue::Bytes(Vec::new()));
 
-        // WHERE filter + DESC sort
         let (filtered, _) = session
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -300,7 +293,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(filtered.rows.len(), 3);
         assert_eq!(filtered.rows[0][0], CellValue::Int(3));
 
-        // Unknown sort column is rejected at boundary
         let bad_sort = session
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -316,7 +308,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .await;
         assert!(matches!(bad_sort, Err(DbError::InvalidInput(_))));
 
-        // Syntax-broken WHERE filter returns DbError::QueryFailed
         let bad_where = session
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -329,7 +320,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .await;
         assert!(matches!(bad_where, Err(DbError::QueryFailed { .. })));
 
-        // Structure & Indexes introspection
         let (structure, _) = session
             .describe_table("public", "students")
             .await
@@ -352,14 +342,12 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         );
         assert!(structure.stats.ddl.contains("CREATE TABLE \"public\".\"students\""));
 
-        // View DDL introspection
         let (view_struct, _) = session
             .describe_table("public", "active_students_view")
             .await
             .expect("describe_table view");
         assert!(view_struct.stats.ddl.contains("CREATE OR REPLACE VIEW \"public\".\"active_students_view\""));
 
-        // Multi-statement SQL execution with typed column decoding
         let stmts = vec![
             "SELECT student_id, id, full_name, email, enrolled, gpa, profile, badge, created_at FROM public.students ORDER BY student_id".to_owned(),
             "SELECT COUNT(*) AS student_total FROM public.students".to_owned(),
@@ -382,7 +370,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert!(matches!(batch.results[0].rows[0][8], CellValue::Timestamp { utc: Some(_), .. }));
         assert_eq!(batch.results[1].rows[0][0], CellValue::Int(4));
 
-        // Row limit enforcement preserves total_rows_seen & truncated flag
         let (limited, _) = session
             .execute_sql(&[stmts[0].clone()], Some(2))
             .await
@@ -391,7 +378,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert!(limited.results[0].truncated);
         assert_eq!(limited.results[0].total_rows_seen, 4);
 
-        // DML statement reports rows_affected
         let (dml, _) = session
             .execute_sql(
                 &["UPDATE public.students SET enrolled = true WHERE student_id = 4".to_owned()],
@@ -402,7 +388,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert!(!dml.results[0].is_tabular());
         assert_eq!(dml.results[0].rows_affected, Some(1));
 
-        // Syntax error stops subsequent statements cleanly
         let (bad_batch, _) = session
             .execute_sql(
                 &[
@@ -416,7 +401,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(bad_batch.results.len(), 1);
         assert!(bad_batch.results[0].error.is_some());
 
-        // Live out-of-band cancellation via CancelToken
         let shared = std::sync::Arc::new(session);
         let runner = std::sync::Arc::clone(&shared);
         let canceller = std::sync::Arc::clone(&shared);
@@ -436,7 +420,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
 
         shared.ping().await.expect("ping succeeds");
 
-        // 1. Live FK Peek lookup
         let (peek, peek_log) = shared
             .fetch_fk_row(
                 &ForeignKeyRef::single(
@@ -473,7 +456,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .await;
         assert!(matches!(null_peek, Err(DbError::InvalidInput(_))));
 
-        // 2. Live Visual EXPLAIN (FORMAT JSON) & EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
         let join_sql = "SELECT s.full_name, g.room_name FROM public.students s JOIN public.study_groups g ON g.group_id = s.group_id ORDER BY s.student_id";
         let (est_plan, _) = shared
             .explain_sql(join_sql, false)
@@ -491,8 +473,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert!(ana_plan.execution_time_ms.is_some());
         assert!(ana_plan.root.actual_total_time_ms.is_some());
 
-        // 3. Staged transactional commit (UPDATE with apostrophe/jsonb/bytea + INSERT + DELETE)
-        // Update Troy (row 0 of page1) using bound commit batch + raw row snapshot
         let mut staged = StagedChanges::new();
         staged.stage_cell_edit_with_raw(
             0,
@@ -530,7 +510,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         staged.stage_insert_cell_edit(draft, 6, StagedCellValue::Literal("Law".to_owned()));
         staged.stage_insert_cell_edit(draft, 10, StagedCellValue::Literal("1".to_owned()));
 
-        // Delete Jeff (row index 1 of page2, student_id = 4); refetch page2 after DML UPDATE set enrolled = true.
         let (fresh_page2, _) = shared
             .fetch_table_page(&PageRequest {
                 schema: "public".to_owned(),
@@ -555,7 +534,7 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .await
             .expect("commit staged transaction succeeds");
         assert_eq!(tx_out.statements_executed, 3);
-        assert_eq!(tx_logs.len(), 5); // BEGIN + 3 stmts + COMMIT
+        assert_eq!(tx_logs.len(), 5);
 
         let (after_commit, _) = shared
             .fetch_table_page(&PageRequest {
@@ -578,7 +557,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
         assert_eq!(after_commit.rows[3][0], CellValue::Int(5));
         assert_eq!(after_commit.rows[3][2], CellValue::Text("Pierce Hawthorne".to_owned()));
 
-        // 4. Transactional rollback guarantees atomicity when second statement violates PK
         let rollback_stmts = vec![
             "UPDATE \"public\".\"students\" SET \"full_name\" = 'Should Rollback' WHERE \"student_id\" = 1;".to_owned(),
             "INSERT INTO \"public\".\"students\" (\"student_id\", \"id\", \"full_name\", \"major\") VALUES (1, '33333333-3333-4444-5555-666666666666', 'Evil Abed', 'Film');".to_owned(),
@@ -599,7 +577,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .expect("refetch after rollback");
         assert_eq!(after_rollback.rows[0][2], CellValue::Text("Troy 'T-Bone' Barnes".to_owned()));
 
-        // 5. #5: Grid commits run on an isolated connection and do not affect an open editor tx.
         let (ed_tx_batch, _) = shared
             .execute_sql(
                 &[
@@ -635,7 +612,6 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .expect("verify isolation");
         assert_eq!(iso_check.results[0].rows, vec![vec![CellValue::Int(78)]]);
 
-        // 6. #15: Streaming result truncation respects row_limit while reporting exact total_rows_seen.
         let (streamed, _) = shared
             .execute_sql(
                 &["SELECT g FROM generate_series(1, 5000) AS g".to_owned()],
@@ -1129,7 +1105,6 @@ fn live_postgres_prefer_cancel_falls_back_when_tls_disabled_mid_session() {
 
         let shared = Arc::new(prefer_session);
 
-        // Scenario A: server disables TLS ('N' to SSLRequest) while TLS query is active.
         let tag_a = format!("tb_prefer_cancel_n_{}", Uuid::new_v4().simple());
         let sql_a = vec![format!("SELECT pg_sleep(5) /* {tag_a} */")];
         let runner_a = Arc::clone(&shared);
@@ -1148,7 +1123,6 @@ fn live_postgres_prefer_cancel_falls_back_when_tls_disabled_mid_session() {
         assert!(cancel_start_a.elapsed() < Duration::from_secs(3));
         assert!(proxy.state.tls_rejected.load(Ordering::Acquire) >= 1);
 
-        // Scenario B: TLS handshake aborts on cancel, triggering explicit NoTls retry on Prefer session.
         let tag_b = format!("tb_prefer_cancel_abort_{}", Uuid::new_v4().simple());
         let sql_b = vec![format!("SELECT pg_sleep(5) /* {tag_b} */")];
         let runner_b = Arc::clone(&shared);

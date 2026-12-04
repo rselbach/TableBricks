@@ -2,7 +2,6 @@ use rune::{Color, oklch};
 use rune_kit::{Kit, PaletteSeed, Radius};
 use tb_core::{AccentColor, EnvTag};
 
-/// Builds TableBricks's cross-platform OKLCH design tokens for light or dark appearance.
 pub fn kit(dark: bool) -> Kit {
     let seed = if dark {
         PaletteSeed {
@@ -30,7 +29,6 @@ pub fn kit(dark: bool) -> Kit {
     k
 }
 
-/// Visual tokens for connection environment tags and status strips.
 #[derive(Clone, Copy, Debug)]
 pub struct EnvPalette {
     pub strip: Color,
@@ -40,7 +38,6 @@ pub struct EnvPalette {
     pub dot: Color,
 }
 
-/// Resolves semantic colors for an environment tag or user-chosen status color.
 pub fn env_colors(env: EnvTag, color: AccentColor, dark: bool) -> EnvPalette {
     let resolved = match color {
         AccentColor::Neutral => env.default_color(),
@@ -93,7 +90,6 @@ fn neutral_env_palette(dark: bool) -> EnvPalette {
     }
 }
 
-/// Colors for the disconnected or failed banner pill in the workspace toolbar.
 pub fn disconnected_banner_colors(dark: bool) -> EnvPalette {
     if dark {
         EnvPalette {
@@ -114,7 +110,6 @@ pub fn disconnected_banner_colors(dark: bool) -> EnvPalette {
     }
 }
 
-/// Returns the swatch color rendered inside the connection editor's color picker row.
 pub fn swatch_color(color: AccentColor, dark: bool) -> Color {
     match color {
         AccentColor::Neutral => {
@@ -132,7 +127,6 @@ pub fn swatch_color(color: AccentColor, dark: bool) -> Color {
     }
 }
 
-/// Visual tokens for the Environment Spine multi-session rail.
 #[derive(Clone, Copy, Debug)]
 pub struct RailSurfacePalette {
     pub rail_bg: Color,
@@ -140,7 +134,6 @@ pub struct RailSurfacePalette {
     pub pod_border: Color,
 }
 
-/// Resolves surface colors for the outer Environment Spine rail in light or dark mode.
 pub fn rail_surface_colors(dark: bool) -> RailSurfacePalette {
     if dark {
         RailSurfacePalette {
@@ -157,14 +150,12 @@ pub fn rail_surface_colors(dark: bool) -> RailSurfacePalette {
     }
 }
 
-/// Soft environment ink and border tokens for inactive tiles on the Environment Spine rail.
 #[derive(Clone, Copy, Debug)]
 pub struct RailEnvPalette {
     pub soft_fg: Color,
     pub soft_border: Color,
 }
 
-/// Resolves soft environment tint colors for inactive rail tiles.
 pub fn rail_env_colors(env: EnvTag, color: AccentColor, dark: bool) -> RailEnvPalette {
     let resolved = match color {
         AccentColor::Neutral => env.default_color(),
@@ -217,7 +208,6 @@ fn neutral_rail_env_palette(dark: bool) -> RailEnvPalette {
     }
 }
 
-/// Soft rail tile colors for disconnected or failed sessions.
 pub fn disconnected_rail_env_colors(dark: bool) -> RailEnvPalette {
     if dark {
         RailEnvPalette {
@@ -232,7 +222,6 @@ pub fn disconnected_rail_env_colors(dark: bool) -> RailEnvPalette {
     }
 }
 
-/// Visual tokens for the docked auto-update card in the launcher rail and workspace sidebar.
 #[derive(Clone, Copy, Debug)]
 pub struct UpdateCardPalette {
     pub bg: Color,
@@ -244,7 +233,6 @@ pub struct UpdateCardPalette {
     pub accent_fg: Color,
 }
 
-/// Resolves blue accent tokens for the docked auto-update card in dark or light mode.
 pub fn update_card_colors(dark: bool) -> UpdateCardPalette {
     if dark {
         UpdateCardPalette {

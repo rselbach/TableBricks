@@ -24,7 +24,6 @@ use crate::state::{
 use crate::views::table_scroll::wrap_table_hscroll;
 use crate::views::{empty_cta, format_bytes, pill_badge};
 
-/// Builds the draggable horizontal tab strip across the top of the active session's main pane.
 pub fn build_tab_bar(session: &SessionState, k: &Kit, cx: &Cx<AppState>) -> El {
     let c = &k.c;
     let sid = session.id;
@@ -130,7 +129,6 @@ pub fn build_tab_bar(session: &SessionState, k: &Kit, cx: &Cx<AppState>) -> El {
         .child(el().grow(1.0).min_w(0.0).child(strip))
 }
 
-/// Builds the active table/view tab body (`Data | Structure | Indexes`), optional staged banner, and bottom bar.
 pub fn build_table_tab(
     s: &AppState,
     session: &SessionState,
@@ -1262,8 +1260,6 @@ pub(crate) fn mount_inline_cell_editor(
         .caret(c.text_accent, c.text_accent.alpha(0.24))
         .on_edit(AppState::inline_cell_edit_mut)
         .on_submit(|s: &mut AppState, _| s.commit_inline_cell_edit());
-    // Keep the slot path identical across single-line and multi-line states so typing past
-    // the threshold never drops input focus.
     let field_slot = el()
         .key("inline-editor-field-slot")
         .grow(1.0)
@@ -1950,8 +1946,6 @@ pub(crate) fn cell_pill_el(
         .child(text(label).font(font).color(fg))
 }
 
-/// Formats a compact label for a foreign-key action button, disambiguating schema, source columns,
-/// or constraint name when multiple constraints overlap on the same column or target table.
 pub(crate) fn format_fk_choice_label(fk: &ForeignKeyRef, all_fks: &[&ForeignKeyRef], with_arrow: bool) -> String {
     let prefix = if with_arrow { "→ " } else { "" };
     if all_fks.len() == 1 {
@@ -2004,7 +1998,6 @@ pub(crate) fn format_fk_choice_label(fk: &ForeignKeyRef, all_fks: &[&ForeignKeyR
     }
 }
 
-/// Formats a byte preview helper cleanly for external views (used in inspector as well).
 pub fn format_bytes_preview(bytes: &[u8], max_bytes: usize) -> String {
     let shown = bytes.len().min(max_bytes);
     let hex = encode_hex(&bytes[..shown]);

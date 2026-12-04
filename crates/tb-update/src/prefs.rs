@@ -1,5 +1,3 @@
-//! Persistent updater state (`updater.json`): automatic-check preference, last check time, and build floor.
-
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

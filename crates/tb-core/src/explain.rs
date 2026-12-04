@@ -5,7 +5,6 @@ use serde_json::{Map, Value};
 use crate::connection::DbEngine;
 use crate::engine::{CellValue, QueryStatementResult};
 
-/// Errors returned when parsing PostgreSQL `EXPLAIN (FORMAT JSON)` output.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ExplainError {
     #[error("invalid EXPLAIN JSON output: {0}")]
@@ -16,7 +15,6 @@ pub enum ExplainError {
     MissingPlanRoot,
 }
 
-/// Complete parsed execution plan returned by PostgreSQL `EXPLAIN (FORMAT JSON)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExplainPlan {
     pub sql: String,
@@ -27,7 +25,6 @@ pub struct ExplainPlan {
     pub raw_json: String,
 }
 
-/// Single execution operator node inside a PostgreSQL plan tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExplainNode {
     pub node_type: String,

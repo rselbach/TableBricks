@@ -22,7 +22,6 @@ use crate::platform;
 use crate::state::{AppState, OverlayState, Screen};
 use crate::theme;
 
-/// Root Rune view rendering either the Connection Launcher or active Workspace plus modal layers.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = match s.appearance {
         ColorScheme::Dark => true,
@@ -119,7 +118,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     rune_kit::root(base, layer)
 }
 
-/// Formats byte counts cleanly for database and table size readouts.
 pub fn format_bytes(bytes: i64) -> String {
     if bytes < 0 {
         return "0 B".to_owned();
@@ -139,7 +137,6 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
-/// Renders a compact pill badge using custom background, ink, and border colors.
 pub fn pill_badge(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -160,7 +157,6 @@ pub fn pill_badge(
         .child(text(label).font(k.ty.small_medium).color(fg))
 }
 
-/// Renders a compact action link button for empty states.
 pub fn empty_cta(label: &str, k: &Kit, primary: bool, on_press: fn(&mut AppState, &mut rune::Tx)) -> El {
     Button::new(label)
         .variant(if primary {

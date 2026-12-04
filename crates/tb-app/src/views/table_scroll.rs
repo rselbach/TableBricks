@@ -51,10 +51,6 @@ struct HScrollInner {
     thumb_fill: Live<Color>,
 }
 
-/// Live horizontal scroll metrics and thumb state for a virtualized `rune_kit::Table`.
-///
-/// Tracks viewport/row geometry via `tx.live_only()` layout observers so dragging,
-/// trackpad swiping, Shift+wheel scrolling, and arrow navigation never trigger view rebuilds.
 #[derive(Clone)]
 pub struct TableHScroll {
     inner: Rc<HScrollInner>,
@@ -88,8 +84,6 @@ impl fmt::Debug for TableHScroll {
 }
 
 impl TableHScroll {
-    /// Attaches a live layout observer to a mounted table row so horizontal scroll
-    /// deltas update the scrollbar thumb without scheduling a view commit.
     pub fn attach_row(&self, row_el: El) -> El {
         let hscroll = self.clone();
         row_el.on_layout_any(move |rect, tx| {
@@ -414,9 +408,6 @@ fn scroll_from_thumb_x(thumb_x: f32, travel: f32, max_x: f32) -> f32 {
     (thumb_x.clamp(0.0, travel) / travel) * max_x
 }
 
-/// Wraps a `rune_kit::Table` element with horizontal keyboard navigation,
-/// macOS Shift+precise-wheel support, zero-row wheel synchronization, and an
-/// overflow-only bottom scrollbar.
 pub fn wrap_table_hscroll(
     table_key: &str,
     hscroll: &TableHScroll,

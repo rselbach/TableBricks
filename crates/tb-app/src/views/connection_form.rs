@@ -9,7 +9,6 @@ use crate::platform::{self, Action};
 use crate::state::{AppState, ConnectionFormState, ImportUrlState, OpenFormSelect, OverlayState, PasswordPromptState, TestStatus};
 use crate::theme;
 
-/// Builds the modal dialog for creating or editing a database connection.
 pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let is_edit = form.editing_id.is_some();
@@ -575,7 +574,6 @@ fn close_form_select(s: &mut AppState) {
     }
 }
 
-/// Builds the modal for importing a `postgresql://`, `mysql://`, or `sqlite://` connection URL.
 pub fn build_import_url(modal: &ImportUrlState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let input = TextInput::new(&modal.url)
@@ -634,7 +632,6 @@ pub fn build_import_url(modal: &ImportUrlState, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// Builds the modal for prompting a password on `AskEveryTime` connections.
 pub fn build_password_prompt(prompt: &PasswordPromptState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let input = TextInput::new(&prompt.password)
@@ -694,7 +691,6 @@ pub fn build_password_prompt(prompt: &PasswordPromptState, k: &Kit, layer: &mut 
         .build(k, layer);
 }
 
-/// Builds the confirmation dialog before deleting a connection profile.
 pub fn build_delete_confirm(s: &AppState, id: ConnectionId, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let name = s

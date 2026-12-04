@@ -25,8 +25,6 @@ use crate::views::table_grid::{
 };
 use crate::views::table_scroll::wrap_table_hscroll;
 
-/// Builds the full SQL query workbench tab: action bar, syntax-highlighted editor,
-/// draggable vertical splitter, and multi-statement result grids.
 pub fn build_query_tab(
     s: &AppState,
     session: &SessionState,
@@ -1120,7 +1118,6 @@ fn build_result_grid(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_query_row_context_menu(
     session: &SessionState,
     res: &QueryResultTabState,
@@ -1370,7 +1367,6 @@ fn build_error_card(title: &str, message: &str, sql: Option<&str>, is_warning: b
         .child(card)
 }
 
-/// Builds the Save SQL Query modal dialog.
 pub fn build_save_query_modal(modal: &SaveQueryModalState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let name_input = TextInput::new(&modal.name)

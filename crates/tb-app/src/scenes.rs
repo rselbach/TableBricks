@@ -17,10 +17,8 @@ use crate::state::{
 };
 use tb_update::UpdateStatus;
 
-/// Named headless scene entry registered on `AppSpec::scenes`.
 pub type SceneEntry = (&'static str, fn(&mut AppState));
 
-/// Headless scenes registered on `AppSpec::scenes` for deterministic visual and DOM inspection.
 pub const SCENES: &[SceneEntry] = &[
     ("launcher-dark", scene_launcher_dark),
     ("launcher-light", scene_launcher_light),
@@ -57,7 +55,6 @@ pub const SCENES: &[SceneEntry] = &[
     ("workspace-update-downloading", scene_workspace_update_downloading),
 ];
 
-/// Builds deterministic Greendale Community College sample profiles for headless scenes and tests.
 pub fn sample_store_data() -> StoreData {
     let mut local = ConnectionProfile::new_postgres("greendale_local", "127.0.0.1", "troy_barnes");
     local.env = EnvTag::Local;
@@ -93,7 +90,6 @@ pub fn sample_store_data() -> StoreData {
     }
 }
 
-/// Resets `AppState` to an isolated in-memory sample store (never touching disk or live PG).
 pub fn reset_to_sample_state(s: &mut AppState, dark: bool) {
     let mut fresh = AppState::init_in_memory(sample_store_data());
     fresh.appearance = if dark { ColorScheme::Dark } else { ColorScheme::Light };
@@ -694,7 +690,6 @@ fn scene_workspace_fk_peek(s: &mut AppState) {
         sess.inspector_pane.set_open(false);
     }
     if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-        // Bring group_id into the primary visible viewport for clean screenshot & test visibility.
         t.data_table.hide_column("id");
         t.data_table.hide_column("profile");
         t.data_table.hide_column("created_at");

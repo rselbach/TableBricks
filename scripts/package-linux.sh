@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Build and package TableBricks as Linux .deb and .rpm packages with SHA-256 checksums.
-# Usage: scripts/package-linux.sh [--version X.Y.Z] [--release N] [--binary PATH]
-#                                 [--format all|deb|rpm] [--out-dir DIR]
 
 set -euo pipefail
 

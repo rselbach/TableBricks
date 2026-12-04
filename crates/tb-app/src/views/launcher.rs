@@ -11,7 +11,6 @@ use crate::state::AppState;
 use crate::theme;
 use crate::views::{empty_cta, pill_badge, update_card};
 
-/// Builds the integrated Connection Launcher screen.
 pub fn build(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let top_inset = if cx.titlebar_inset() > 0.0 { 38.0 } else { 14.0 };

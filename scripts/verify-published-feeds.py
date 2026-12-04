@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check update feed monotonic build advancement and post-deploy Pages parity."""
 
 from __future__ import annotations
 
@@ -48,7 +47,6 @@ def cache_busted_url(feed_url: str) -> str:
 
 
 def fetch_feed(feed_url: str, max_bytes: int = MAX_FEED_BYTES) -> bytes | None:
-    """Fetch feed_url, returning None on HTTP 404 and failing on other errors."""
     last_error: Exception | None = None
     for attempt in range(3):
         request = urllib.request.Request(

@@ -17,7 +17,6 @@ use crate::state::{
 use crate::theme;
 use crate::views::{empty_cta, inspector, pill_badge, query_editor, session_rail, staged_diff, table_grid, update_card};
 
-/// Builds the full database workspace screen (`SplitView` + environment strip + console).
 pub fn build(
     s: &AppState,
     session: &SessionState,

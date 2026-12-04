@@ -563,8 +563,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Err(err) => return Err(err),
     };
     if existing_meta.is_some() {
-        // Require write permission on the destination before creating a replacement inode.
-        drop(fs::OpenOptions::new().write(true).open(&target)?);
+        require_target_write_permission(&target)?;
     }
     let mut tmp = tempfile::Builder::new()
         .prefix(".tablebricks-")
@@ -597,10 +596,19 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn require_target_write_permission(target: &Path) -> std::io::Result<()> {
+    drop(fs::OpenOptions::new().write(true).open(target)?);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn is_missing_xattr(err: rustix::io::Errno) -> bool {
-    // macOS ENOATTR = 93, Linux ENODATA = 61
-    err == rustix::io::Errno::NOENT || err.raw_os_error() == 93 || err.raw_os_error() == 61
+    matches!(err, rustix::io::Errno::NOENT | rustix::io::Errno::NOATTR)
+}
+
+#[cfg(target_os = "linux")]
+fn is_missing_xattr(err: rustix::io::Errno) -> bool {
+    matches!(err, rustix::io::Errno::NOENT | rustix::io::Errno::NODATA)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -809,7 +817,6 @@ mod tests {
         assert!(legacy.join("history.db-wal").is_file());
         assert!(legacy.join("history.db-shm").is_file());
 
-        // Also test when legacy has all three SQLite files and target already has history.db.
         let legacy2 = root.path().join("legacy2");
         let target2 = root.path().join("target2");
         fs::create_dir_all(&legacy2).expect("legacy2");
@@ -828,7 +835,6 @@ mod tests {
         assert!(legacy2.join("history.db-wal").is_file());
         assert!(legacy2.join("history.db-shm").is_file());
 
-        // When target has no history.db files, all three move together.
         let legacy3 = root.path().join("legacy3");
         let target3 = root.path().join("target3");
         fs::create_dir_all(&legacy3).expect("legacy3");
@@ -855,7 +861,6 @@ mod tests {
         fs::create_dir_all(&external).expect("create external");
         fs::write(external.join("settings.json"), b"external").expect("write external settings");
 
-        // When target is missing, symlinked legacy dir is renamed to target.
         let legacy_absent = root.path().join("legacy-symlink-absent");
         let target_absent = root.path().join("target-symlink-absent");
         symlink(&external, &legacy_absent).expect("create symlink");
@@ -873,7 +878,6 @@ mod tests {
             b"external"
         );
 
-        // When target already exists, symlinked legacy dir and its external target are left untouched.
         let legacy_present = root.path().join("legacy-symlink-present");
         let target_present = root.path().join("target-symlink-present");
         fs::create_dir_all(&target_present).expect("create target_present");

@@ -2090,7 +2090,7 @@ fn eval_pg_set_config_bool_arg(
     let stripped = index.strip_wrapping_parens(range.clone());
     match &index.toks[stripped.clone()] {
         [CredTok::Word(w) | CredTok::DoubleQuoted(w) | CredTok::Number(w)] => parse_pg_bool_guc(w),
-        _ => pg_eval_simple_string_literal(index, range).and_then(|s| parse_pg_bool_guc(&s)),
+        _ => pg_eval_strict_string_literal(index, range).and_then(|s| parse_pg_bool_guc(&s)),
     }
 }
 
@@ -2345,7 +2345,7 @@ fn parse_inline_pg_scs_set_config(toks: &[CredTok]) -> Option<PgScsChange> {
 
     let _: Option<()> = visit_set_config_calls(toks, |call| {
         call_count += 1;
-        let Some(setting_name) = pg_eval_simple_string_literal(&index, call.setting) else {
+        let Some(setting_name) = pg_eval_strict_string_literal(&index, call.setting) else {
             may_touch_scs = true;
             return std::ops::ControlFlow::Break(());
         };
@@ -3456,22 +3456,35 @@ fn strip_leading_block_label_set_mode(toks: &[SetModeTok]) -> &[SetModeTok] {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MysqlSqlModeTransition {
+    Unchanged,
+    Known(MysqlQuoteMode),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConditionalCommentModePolicy {
+    FailClosed,
+    IgnoreConditional,
+}
+
 fn parse_inline_mysql_set_sql_mode_unwrapped(
     unwrapped: &str,
     current_mode: MysqlQuoteMode,
-) -> Option<Option<MysqlQuoteMode>> {
+) -> MysqlSqlModeTransition {
     let raw_toks = tokenize_mysql_set_sql_mode(unwrapped, current_mode);
     let (toks, outer_sets_sql_mode) = strip_mariadb_set_mode_statement_prefix(&raw_toks);
     if outer_sets_sql_mode {
         // MariaDB SET STATEMENT sql_mode=... FOR <stmt> saves sql_mode before the inner
         // statement runs and restores current_mode when it exits (R18-5).
-        return None;
+        return MysqlSqlModeTransition::Unchanged;
     }
     if matches!(
         toks.first(),
         Some(SetModeTok::Word(w)) if w == "EXECUTE" || w == "CALL"
     ) {
-        return Some(None);
+        return MysqlSqlModeTransition::Unknown;
     }
     let compound_toks = strip_leading_block_label_set_mode(toks);
     if matches!(
@@ -3482,7 +3495,7 @@ fn parse_inline_mysql_set_sql_mode_unwrapped(
         matches!(t, SetModeTok::Word(w) if w == "EXECUTE" || w == "CALL")
             || is_session_sql_mode_name(t)
     }) {
-        return Some(None);
+        return MysqlSqlModeTransition::Unknown;
     }
     if !matches!(toks.first(), Some(SetModeTok::Word(w)) if w == "SET")
         || matches!(
@@ -3490,9 +3503,9 @@ fn parse_inline_mysql_set_sql_mode_unwrapped(
             [SetModeTok::Word(a), SetModeTok::Word(b), ..] if a == "SET" && b == "STATEMENT"
         )
     {
-        return None;
+        return MysqlSqlModeTransition::Unchanged;
     }
-    let mut transition: Option<Option<MysqlQuoteMode>> = None;
+    let mut transition = MysqlSqlModeTransition::Unchanged;
     // MySQL comma-separated SET inherits the most recent GLOBAL/PERSIST/SESSION/LOCAL modifier
     // for subsequent unqualified system variables while `@@scope.` and `@user` do not change it.
     let mut inherited_is_session = true;
@@ -3539,55 +3552,53 @@ fn parse_inline_mysql_set_sql_mode_unwrapped(
         if !is_session {
             continue;
         }
-        let next = eval_mysql_sql_mode_expr(rhs, current_mode).map(|mode_str| {
-            MysqlQuoteMode::from_sql_mode(&mode_str).with_server_version(current_mode.server_version)
-        });
-        transition = Some(next);
+        transition = match eval_mysql_sql_mode_expr(rhs, current_mode) {
+            Some(mode_str) => MysqlSqlModeTransition::Known(
+                MysqlQuoteMode::from_sql_mode(&mode_str)
+                    .with_server_version(current_mode.server_version),
+            ),
+            None => MysqlSqlModeTransition::Unknown,
+        };
     }
     transition
 }
 
-/// Inspects a MySQL statement for inline `SET [SESSION|LOCAL] sql_mode` transitions.
-///
-/// When `current_mode.server_version` is known, gates resolve deterministically for that server.
-/// Otherwise, if `conservative_on_conditional` is `true`, any conditional executable comment returns
-/// `Some(None)` so safety and credential checks fail closed without mutating splitter expectations.
 pub(crate) fn parse_inline_mysql_set_sql_mode(
     stmt_sql: &str,
     current_mode: MysqlQuoteMode,
-    conservative_on_conditional: bool,
-) -> Option<Option<MysqlQuoteMode>> {
+    conditional_policy: ConditionalCommentModePolicy,
+) -> MysqlSqlModeTransition {
     if !mysql_stmt_may_touch_sql_mode_text(stmt_sql) {
-        return None;
+        return MysqlSqlModeTransition::Unchanged;
     }
     if let Some(sv) = current_mode.server_version {
-        let mut combined: Option<Option<Option<MysqlQuoteMode>>> = None;
+        let mut combined: Option<MysqlSqlModeTransition> = None;
         for policy in mysql_policies_for_known_server(stmt_sql, sv) {
             let (unwrapped, ended_in_quote, _) =
                 unwrap_mysql_executable_comments_with_policy(stmt_sql, current_mode, policy);
             let res = if ended_in_quote {
-                None
+                MysqlSqlModeTransition::Unchanged
             } else {
                 parse_inline_mysql_set_sql_mode_unwrapped(&unwrapped, current_mode)
             };
             match combined {
                 None => combined = Some(res),
                 Some(prev) if prev == res => {}
-                Some(_) => return Some(None),
+                Some(_) => return MysqlSqlModeTransition::Unknown,
             }
         }
-        return combined.unwrap_or(None);
+        return combined.unwrap_or(MysqlSqlModeTransition::Unchanged);
     }
     let (uncond_sql, uncond_in_quote, saw_conditional) = unwrap_mysql_executable_comments_with_policy(
         stmt_sql,
         current_mode,
         MysqlCommentPolicy::UnconditionalOnly,
     );
-    if saw_conditional && conservative_on_conditional {
-        return Some(None);
+    if saw_conditional && matches!(conditional_policy, ConditionalCommentModePolicy::FailClosed) {
+        return MysqlSqlModeTransition::Unknown;
     }
     if uncond_in_quote {
-        None
+        MysqlSqlModeTransition::Unchanged
     } else {
         parse_inline_mysql_set_sql_mode_unwrapped(&uncond_sql, current_mode)
     }
@@ -3616,10 +3627,14 @@ fn mysql_unparsed_count(
                     unparsed += 1;
                 }
                 if track_inline_sql_mode {
-                    match parse_inline_mysql_set_sql_mode(&stmt.sql, mode, false) {
-                        Some(Some(next)) => active = Some(next),
-                        Some(None) => active = None,
-                        None => {}
+                    match parse_inline_mysql_set_sql_mode(
+                        &stmt.sql,
+                        mode,
+                        ConditionalCommentModePolicy::IgnoreConditional,
+                    ) {
+                        MysqlSqlModeTransition::Known(next) => active = Some(next),
+                        MysqlSqlModeTransition::Unknown => active = None,
+                        MysqlSqlModeTransition::Unchanged => {}
                     }
                 }
             }
@@ -5307,7 +5322,6 @@ fn strip_mariadb_compound_segment_prefix(mut seg: &str, mode: MysqlQuoteMode) ->
             continue;
         }
         let bytes = seg.as_bytes();
-        // Skip optional leading block label `<ident>:` (never `:=`).
         let label_end = if bytes[0] == b'`' {
             let (after, _, closed) = read_quoted_raw(seg, 0, b'`', false);
             closed.then_some(after)
@@ -6016,8 +6030,12 @@ fn split_statements_with_opts(
                             && engine == DbEngine::Mysql
                             && let Some(last_stmt) = out.last()
                         {
-                            match parse_inline_mysql_set_sql_mode(&last_stmt.sql, active_mode, false) {
-                                Some(Some(next_mode)) => {
+                            match parse_inline_mysql_set_sql_mode(
+                                &last_stmt.sql,
+                                active_mode,
+                                ConditionalCommentModePolicy::IgnoreConditional,
+                            ) {
+                                MysqlSqlModeTransition::Known(next_mode) => {
                                     active_mode = next_mode;
                                     allow_single_quote_backslash =
                                         next_mode.allow_single_quote_backslash();
@@ -6028,7 +6046,7 @@ fn split_statements_with_opts(
                                         .server_version
                                         .map_or(MysqlCommentPolicy::UnconditionalOnly, MysqlCommentPolicy::server);
                                 }
-                                Some(None) => {
+                                MysqlSqlModeTransition::Unknown => {
                                     return SplitScanResult {
                                         statements: out,
                                         unclosed: false,
@@ -6039,7 +6057,7 @@ fn split_statements_with_opts(
                                         tail_undelimited: false,
                                     };
                                 }
-                                None => {}
+                                MysqlSqlModeTransition::Unchanged => {}
                             }
                         } else if emitted_stmt
                             && track_inline_sql_mode
@@ -6956,10 +6974,14 @@ pub fn validate_mysql_single_statement_batch(
             );
         }
         if let Some(cur) = active_mode {
-            match parse_inline_mysql_set_sql_mode(stmt, cur, true) {
-                Some(Some(next)) => active_mode = Some(next),
-                Some(None) => active_mode = None,
-                None => {}
+            match parse_inline_mysql_set_sql_mode(
+                stmt,
+                cur,
+                ConditionalCommentModePolicy::FailClosed,
+            ) {
+                MysqlSqlModeTransition::Known(next) => active_mode = Some(next),
+                MysqlSqlModeTransition::Unknown => active_mode = None,
+                MysqlSqlModeTransition::Unchanged => {}
             }
         }
     }
@@ -7030,7 +7052,6 @@ pub fn statement_at_cursor_for_engine_with_session_mode(
     }
 
     for stmt in &stmts {
-        // Treat cursor resting immediately before or on the statement's trailing `;` as inside it.
         let end_with_semi = input[stmt.end_byte..]
             .chars()
             .next()
@@ -7041,7 +7062,6 @@ pub fn statement_at_cursor_for_engine_with_session_mode(
         }
     }
 
-    // If cursor sits after a semicolon on the same line (no newline yet), prefer that statement.
     let last_nl = input[..b].rfind('\n');
     if let Some(stmt) = stmts.iter().rfind(|stmt| stmt.end_byte < b)
         && last_nl.is_none_or(|nl| stmt.end_byte > nl)
@@ -7322,8 +7342,6 @@ trait WordInspect {
     fn word_str(&self) -> Option<&str>;
 }
 
-// Re-structured helper using generic free functions directly on the local enum isn't valid outside format_sql;
-// provide a tiny module-private enum instead? Let's define FormatTok cleanly at module scope!
 #[derive(Clone, Debug)]
 enum FormatTok {
     Space(String),
@@ -8438,7 +8456,6 @@ fn sqlite_attach_sets_credentials(toks: &[CredTok]) -> bool {
         return false;
     }
 
-    // Fallback for malformed/partial ATTACH missing `AS`: suppress if a trailing KEY expression follows.
     (2..toks.len().saturating_sub(1))
         .any(|idx| matches!(&toks[idx], CredTok::Word(w) if w == "KEY"))
 }
@@ -9844,26 +9861,23 @@ fn is_pg_unbounded_text_type_toks(toks: &[CredTok], allow_multiword_sql: bool) -
     }
 }
 
-fn is_pg_non_truncating_text_cast(type_toks: &[CredTok]) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgTextCastScope {
+    UnqualifiedOrPgCatalog,
+    PgCatalogOnly,
+}
+
+fn is_pg_non_truncating_text_cast(type_toks: &[CredTok], scope: PgTextCastScope) -> bool {
     let (has_schema, rest) = match type_toks {
         [schema, CredTok::Punct('.'), tail @ ..] if is_pg_catalog_schema_tok(schema) => {
             (true, tail)
         }
-        _ => (false, type_toks),
+        _ => match scope {
+            PgTextCastScope::UnqualifiedOrPgCatalog => (false, type_toks),
+            PgTextCastScope::PgCatalogOnly => return false,
+        },
     };
     is_pg_unbounded_text_type_toks(rest, !has_schema)
-        || matches!(rest, [CredTok::Word(ty)] if ty == "UNKNOWN")
-        || matches!(rest, [CredTok::DoubleQuoted(ty)] if ty == "unknown")
-}
-
-fn is_pg_catalog_non_truncating_text_cast(type_toks: &[CredTok]) -> bool {
-    let [schema, CredTok::Punct('.'), rest @ ..] = type_toks else {
-        return false;
-    };
-    if !is_pg_catalog_schema_tok(schema) {
-        return false;
-    }
-    is_pg_unbounded_text_type_toks(rest, false)
         || matches!(rest, [CredTok::Word(ty)] if ty == "UNKNOWN")
         || matches!(rest, [CredTok::DoubleQuoted(ty)] if ty == "unknown")
 }
@@ -9884,7 +9898,7 @@ fn pg_expr_is_null(
         return true;
     }
     if let Some((expr_range, ty_range)) = index.pg_split_last_top_level_type_cast(range.clone()) {
-        return is_pg_non_truncating_text_cast(&index.toks[ty_range])
+        return is_pg_non_truncating_text_cast(&index.toks[ty_range], PgTextCastScope::UnqualifiedOrPgCatalog)
             && pg_expr_is_null(index, expr_range, depth + 1);
     }
     if range.len() >= 3
@@ -9893,18 +9907,16 @@ fn pg_expr_is_null(
     {
         let inner = (range.start + 2)..(range.end - 1);
         if let Some(as_idx) = index.find_top_level_kw(inner.clone(), "AS") {
-            return is_pg_non_truncating_text_cast(&index.toks[(as_idx + 1)..inner.end])
-                && pg_expr_is_null(index, inner.start..as_idx, depth + 1);
+            return is_pg_non_truncating_text_cast(
+                &index.toks[(as_idx + 1)..inner.end],
+                PgTextCastScope::UnqualifiedOrPgCatalog,
+            ) && pg_expr_is_null(index, inner.start..as_idx, depth + 1);
         }
     }
     false
 }
 
-/// Evaluates only plain PostgreSQL string literals (with optional wrapping parens,
-/// SQL-standard adjacent literals, or schema-qualified `pg_catalog` identity casts).
-/// Unqualified type names, `N'...'` / `B'...'` typed literals, and any computed expression
-/// return `None` so callers fail closed.
-fn pg_eval_simple_string_literal(
+fn pg_eval_strict_string_literal(
     index: &CredTokIndex<'_>,
     mut range: std::ops::Range<usize>,
 ) -> Option<String> {
@@ -9922,7 +9934,8 @@ fn pg_eval_simple_string_literal(
         if let Some((expr_range, type_range)) =
             index.pg_split_last_top_level_type_cast(range.clone())
         {
-            if is_pg_catalog_non_truncating_text_cast(&index.toks[type_range]) {
+            if is_pg_non_truncating_text_cast(&index.toks[type_range], PgTextCastScope::PgCatalogOnly)
+            {
                 range = expr_range;
                 continue;
             }
@@ -9934,7 +9947,10 @@ fn pg_eval_simple_string_literal(
         {
             let inner = (range.start + 2)..(range.end - 1);
             if let Some(as_idx) = index.find_top_level_kw(inner.clone(), "AS")
-                && is_pg_catalog_non_truncating_text_cast(&index.toks[(as_idx + 1)..inner.end])
+                && is_pg_non_truncating_text_cast(
+                    &index.toks[(as_idx + 1)..inner.end],
+                    PgTextCastScope::PgCatalogOnly,
+                )
             {
                 range = inner.start..as_idx;
                 continue;
@@ -9943,7 +9959,10 @@ fn pg_eval_simple_string_literal(
         }
         if range.len() >= 2
             && matches!(index.toks[range.end - 1], CredTok::Literal(_))
-            && is_pg_catalog_non_truncating_text_cast(&index.toks[range.start..(range.end - 1)])
+            && is_pg_non_truncating_text_cast(
+                &index.toks[range.start..(range.end - 1)],
+                PgTextCastScope::PgCatalogOnly,
+            )
         {
             range = (range.end - 1)..range.end;
             continue;
@@ -9980,7 +9999,7 @@ fn pg_calls_set_config_secret(index: &CredTokIndex<'_>) -> bool {
         if pg_expr_is_null(index, call.value, 0) {
             return std::ops::ControlFlow::Continue(());
         }
-        match pg_eval_simple_string_literal(index, call.setting) {
+        match pg_eval_strict_string_literal(index, call.setting) {
             Some(name) => {
                 let last_seg = name.rsplit('.').next().unwrap_or(&name);
                 if is_pg_secret_guc_name(last_seg) {
@@ -10689,18 +10708,22 @@ pub fn batch_sets_credentials_with_session_mode(
         if engine == DbEngine::Mysql
             && let Some(cur) = active_mysql
         {
-            match parse_inline_mysql_set_sql_mode(stmt, cur, true) {
-                Some(Some(next)) => {
+            match parse_inline_mysql_set_sql_mode(
+                stmt,
+                cur,
+                ConditionalCommentModePolicy::FailClosed,
+            ) {
+                MysqlSqlModeTransition::Known(next) => {
                     if !next.quote_flags_eq(cur) {
                         saw_mysql_mode_change = true;
                     }
                     active_mysql = Some(next);
                 }
-                Some(None) => {
+                MysqlSqlModeTransition::Unknown => {
                     saw_mysql_mode_change = true;
                     active_mysql = None;
                 }
-                None => {}
+                MysqlSqlModeTransition::Unchanged => {}
             }
         } else if engine == DbEngine::Postgres {
             pg_scs.apply(stmt);
@@ -10785,7 +10808,6 @@ mod tests {
         assert_eq!(stmts[0].sql, "SELECT 'a\\';b', `col;1` FROM `tbl`");
         assert!(stmts[1].sql.ends_with("SELECT 2"));
 
-        // Postgres must NOT treat \' as an escape inside single quotes or # as a comment.
         let pg_sql = "SELECT 'a\\' ; SELECT 2;";
         let pg_stmts = split_statements_for_engine(pg_sql, DbEngine::Postgres);
         assert_eq!(pg_stmts.len(), 2);

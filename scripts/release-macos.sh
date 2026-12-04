@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Build, sign, notarize, staple, verify, and package TableBricks as a macOS DMG and update ZIP.
-# Usage: scripts/release-macos.sh [--skip-notarize] [--version X.Y.Z] [--build N]
 
 set -euo pipefail
 
@@ -25,7 +24,6 @@ die() {
   exit 1
 }
 
-# Preserve failing exit status in bash 3.2 (macOS /bin/bash).
 cleanup() {
   local status=$?
   if [[ -n "${MOUNT_POINT}" ]]; then

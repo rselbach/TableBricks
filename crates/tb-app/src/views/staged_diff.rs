@@ -7,7 +7,6 @@ use crate::icons;
 use crate::state::{AppState, QueryResultTabState, QueryTabState, SessionState, TableTabState};
 use crate::views::pill_badge;
 
-/// Builds the docked bottom drawer displaying row diffs, transactional SQL, and commit controls for a table tab.
 pub fn build_drawer(s: &AppState, session: &SessionState, tab: &TableTabState, k: &Kit) -> El {
     let sql_for_copy = tab
         .columns()
@@ -35,7 +34,6 @@ pub fn build_drawer(s: &AppState, session: &SessionState, tab: &TableTabState, k
     )
 }
 
-/// Builds the docked bottom drawer displaying row diffs, transactional SQL, and commit controls for a query result.
 pub fn build_drawer_for_query_result(
     s: &AppState,
     session: &SessionState,

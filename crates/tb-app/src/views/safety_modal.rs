@@ -7,7 +7,6 @@ use crate::icons;
 use crate::state::{AppState, OverlayState, SafetyConfirmModalState};
 use crate::views::pill_badge;
 
-/// Builds the confirmation modal surfaced before running mutating or destructive SQL on protected connections.
 pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let is_prod = modal.env == EnvTag::Production;

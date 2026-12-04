@@ -31,7 +31,6 @@ enum PickerEntry {
     },
 }
 
-/// Builds the modal fuzzy-picker dialog (`Cmd+K`, `Cmd+Shift+K`, or `Cmd+P`).
 pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let items = collect_entries(s, picker, k.dark);

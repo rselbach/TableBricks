@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Build and assemble a signed build/TableBricks.app bundle on macOS.
-# Usage: scripts/bundle-macos-app.sh [--binary PATH] [debug|release]
 
 set -euo pipefail
 

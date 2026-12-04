@@ -1269,13 +1269,15 @@ fn resolve_sqlite_query_edit_target(
     }
 
     Some(crate::query_edit::finalize_query_edit_target(
-        resolved_schema,
-        canonical_table,
-        object_kind,
-        TableTransactionSupport::Supported,
-        meta.columns,
-        meta.foreign_keys,
-        expanded_sources,
+        crate::query_edit::QueryEditTargetInput {
+            schema: resolved_schema,
+            table: canonical_table,
+            object_kind,
+            transaction_support: TableTransactionSupport::Supported,
+            table_columns: meta.columns,
+            foreign_keys: meta.foreign_keys,
+            raw_column_sources: expanded_sources,
+        },
         display_columns,
     ))
 }
@@ -1509,7 +1511,6 @@ fn fetch_column_metas_and_order_sync(
 
     let child_col_names: Vec<String> = raw_cols.iter().map(|(name, _, _, _, _)| name.clone()).collect();
 
-    // Foreign keys grouped by constraint ID and ordered by `seq`.
     let fk_sql = format!(
         "PRAGMA {}.foreign_key_list({})",
         quote_ident(schema),

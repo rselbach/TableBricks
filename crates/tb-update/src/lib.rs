@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! TableBricks's self-updater: signed JSON feed on GitHub Pages, verified resumable
-//! downloads from GitHub Releases, and atomic macOS bundle swap on restart.
-
 pub mod feed;
 pub mod install;
 mod prefs;
@@ -13,13 +10,11 @@ mod updater;
 pub use status::{UpdateAction, UpdateFailure, UpdateSnapshot, UpdateStatus};
 pub use updater::{Config, Host, Installer, MacInstaller, Schedule, Updater};
 
-/// Signed release feed served on GitHub Pages.
 pub const FEED_URL: &str = "https://rselbach.github.io/TableBricks/update.json";
 
 /// Release signing Ed25519 public key (base64).
 pub const PUBLIC_KEY: &str = "2obyIySbPw8xSuXQwzSw2sCbOixUww08jk95se82unc=";
 
-/// TableBricks's macOS bundle identifier.
 pub const BUNDLE_ID: &str = "com.rselbach.tablebricks";
 
 /// Application bundle directory name inside release ZIPs and `/Applications`.

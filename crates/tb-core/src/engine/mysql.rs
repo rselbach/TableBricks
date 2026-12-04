@@ -2233,7 +2233,7 @@ impl MysqlSession {
                 cancel_requested.load(Ordering::Acquire),
             )
         };
-        let mut discard_lease = false;
+        let mut retire_editor_conn = false;
         let mut server_confirmed_cancel = false;
         let mut protocol_dirty = false;
         let mut outcome: Result<(QueryBatchResult, Vec<ExecutedSql>), DbError> = async {
@@ -2296,17 +2296,11 @@ impl MysqlSession {
                             (ProbeOutcome::MappedErr(mapped), Some(failure))
                         }
                     };
-                    // Record disconnect/discard flags BEFORE aborting on cancellation so
-                    // timed-out + cancelled probes still discard the lease and skip reconnect probes (R19-5).
-                    let decision =
-                        decide_mid_batch_probe_after_wait(failure_kind, is_cancel_pending());
-                    if decision.mark_disconnected {
-                        self.disconnected.store(true, Ordering::Release);
-                    }
-                    if decision.discard_lease {
-                        discard_lease = true;
-                    }
-                    if decision.abort_cancelled {
+                    if matches!(
+                        decide_mid_batch_probe_after_wait(failure_kind, is_cancel_pending())
+                            .apply(&self.disconnected, &mut retire_editor_conn),
+                        ProbeControlFlow::AbortCancelled
+                    ) {
                         if results.is_empty() {
                             return Err(DbError::Cancelled);
                         }
@@ -2585,19 +2579,25 @@ impl MysqlSession {
                         });
                         if let Some(cur_expected) = checked_mode {
                             if let Some(cur) = cur_expected {
-                                match crate::sql::parse_inline_mysql_set_sql_mode(stmt, cur, true) {
-                                    Some(Some(next)) => {
+                                match crate::sql::parse_inline_mysql_set_sql_mode(
+                                    stmt,
+                                    cur,
+                                    crate::sql::ConditionalCommentModePolicy::FailClosed,
+                                ) {
+                                    crate::sql::MysqlSqlModeTransition::Known(next) => {
                                         checked_mode = Some(Some(next));
                                         need_mid_batch_mode_recheck = true;
                                     }
-                                    Some(None) => {
+                                    crate::sql::MysqlSqlModeTransition::Unknown => {
                                         checked_mode = Some(None);
                                         need_mid_batch_mode_recheck = true;
                                     }
-                                    None if crate::sql::mysql_stmt_may_touch_sql_mode_text(stmt) => {
+                                    crate::sql::MysqlSqlModeTransition::Unchanged
+                                        if crate::sql::mysql_stmt_may_touch_sql_mode_text(stmt) =>
+                                    {
                                         need_mid_batch_mode_recheck = true;
                                     }
-                                    None => {}
+                                    crate::sql::MysqlSqlModeTransition::Unchanged => {}
                                 }
                             } else {
                                 need_mid_batch_mode_recheck = true;
@@ -2651,9 +2651,8 @@ impl MysqlSession {
                     true,
                     cancelled,
                     is_cancel_pending(),
-                    self.is_disconnected() || discard_lease,
+                    self.is_disconnected() || retire_editor_conn,
                 ) {
-                    // Persist @@SESSION.sql_mode across Run Current calls on the dedicated editor connection.
                     match tokio::time::timeout(
                         PING_TIMEOUT,
                         conn.query_first::<Row, _>(MYSQL_LIVE_SESSION_MODE_SQL),
@@ -2667,14 +2666,14 @@ impl MysqlSession {
                             refreshed_mode = true;
                         }
                         Ok(Ok(None)) | Err(_) => {
-                            discard_lease = true;
+                            retire_editor_conn = true;
                             self.disconnected.store(true, Ordering::Release);
                             self.mysql_quote_mode
                                 .store(MYSQL_QUOTE_MODE_UNKNOWN, Ordering::Release);
                         }
                         Ok(Err(err)) => {
                             drop(self.map_session_err(err));
-                            discard_lease = true;
+                            retire_editor_conn = true;
                             self.mysql_quote_mode
                                 .store(MYSQL_QUOTE_MODE_UNKNOWN, Ordering::Release);
                         }
@@ -2685,7 +2684,6 @@ impl MysqlSession {
                 }
             }
             if batch_may_change_global_sql_mode {
-                // Evict previously pooled idle connections only when global/procedure mode may have changed.
                 self.mysql_grid_quote_mode
                     .store(MYSQL_QUOTE_MODE_UNKNOWN, Ordering::Release);
                 self.evict_idle_conns();
@@ -2703,7 +2701,7 @@ impl MysqlSession {
         .await;
 
         drop(active_guard);
-        let disconnected = self.is_disconnected() || discard_lease;
+        let disconnected = self.is_disconnected() || retire_editor_conn;
         let cancel_requested_flag = cancel_requested.load(Ordering::Acquire);
         let batch_cancelled = is_cancelled()
             || cancel_requested_flag
@@ -2790,10 +2788,33 @@ enum MidBatchProbeFailure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+enum ProbeControlFlow {
+    Continue,
+    AbortCancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MidBatchProbeDecision {
     mark_disconnected: bool,
-    discard_lease: bool,
+    retire_editor_conn: bool,
     abort_cancelled: bool,
+}
+
+impl MidBatchProbeDecision {
+    fn apply(self, disconnected: &AtomicBool, retire_editor_conn: &mut bool) -> ProbeControlFlow {
+        if self.mark_disconnected {
+            disconnected.store(true, Ordering::Release);
+        }
+        if self.retire_editor_conn {
+            *retire_editor_conn = true;
+        }
+        if self.abort_cancelled {
+            ProbeControlFlow::AbortCancelled
+        } else {
+            ProbeControlFlow::Continue
+        }
+    }
 }
 
 fn mysql_stmt_may_touch_global_sql_mode_text(stmt_sql: &str) -> bool {
@@ -2815,12 +2836,12 @@ fn decide_mid_batch_probe_after_wait(
         failure,
         Some(MidBatchProbeFailure::TimedOutOrEmpty | MidBatchProbeFailure::Disconnected)
     );
-    let discard_lease = mark_disconnected;
+    let retire_editor_conn = mark_disconnected;
     let abort_cancelled =
         cancel_pending || matches!(failure, Some(MidBatchProbeFailure::Cancelled));
     MidBatchProbeDecision {
         mark_disconnected,
-        discard_lease,
+        retire_editor_conn,
         abort_cancelled,
     }
 }
@@ -2876,7 +2897,6 @@ impl MysqlSession {
         let kill_sql = format!("KILL QUERY {conn_id}");
         let res = match tokio::time::timeout(PING_TIMEOUT, cancel_conn.query_drop(kill_sql)).await {
             Ok(Ok(())) => Ok(()),
-            // ER_NO_SUCH_THREAD: query completed before KILL QUERY arrived
             Ok(Err(MysqlError::Server(se))) if se.code == 1094 => Ok(()),
             Ok(Err(err)) => Err(map_mysql_err(err)),
             Err(_) => Err(DbError::ConnectionFailed("cancel request timed out".to_owned())),
@@ -3905,13 +3925,15 @@ impl MysqlSession {
             .collect();
 
         Some(crate::query_edit::finalize_query_edit_target(
-            schema,
-            table,
-            object_kind,
-            transaction_support,
-            table_columns,
-            foreign_keys,
-            raw_sources,
+            crate::query_edit::QueryEditTargetInput {
+                schema,
+                table,
+                object_kind,
+                transaction_support,
+                table_columns,
+                foreign_keys,
+                raw_column_sources: raw_sources,
+            },
             display_columns,
         ))
     }
@@ -4380,7 +4402,6 @@ mod tests {
     fn decodes_all_mysql_value_types_for_text_and_binary_protocols() {
         assert_eq!(decode_mysql_cell(&Value::NULL, None, None), CellValue::Null);
 
-        // TINYINT(1) / BIT(1) / BOOLEAN
         let bool_wire = Column::new(ColumnType::MYSQL_TYPE_TINY).with_column_length(1);
         let bool_meta = test_col("enrolled", "tinyint(1)", "tinyint");
         assert_eq!(
@@ -4406,7 +4427,6 @@ mod tests {
             CellValue::Bool(false)
         );
 
-        // Regular integers (TINYINT(4), INT, BIGINT, BIGINT UNSIGNED)
         let tiny_wire = Column::new(ColumnType::MYSQL_TYPE_TINY).with_column_length(4);
         assert_eq!(
             decode_mysql_cell(&Value::Bytes(b"42".to_vec()), Some(&tiny_wire), None),
@@ -4422,7 +4442,6 @@ mod tests {
             CellValue::Numeric(u64::MAX.to_string())
         );
 
-        // Floats & Decimals
         let dbl_wire = Column::new(ColumnType::MYSQL_TYPE_DOUBLE);
         assert_eq!(
             decode_mysql_cell(&Value::Bytes(b"3.75".to_vec()), Some(&dbl_wire), None),
@@ -4438,7 +4457,6 @@ mod tests {
             CellValue::Numeric("3.9500".to_owned())
         );
 
-        // Date, Time, Datetime, Timestamp
         let date_wire = Column::new(ColumnType::MYSQL_TYPE_DATE);
         assert_eq!(
             decode_mysql_cell(&Value::Bytes(b"2026-11-19".to_vec()), Some(&date_wire), None),
@@ -4468,14 +4486,12 @@ mod tests {
             }
         );
 
-        // JSON
         let json_wire = Column::new(ColumnType::MYSQL_TYPE_JSON);
         assert_eq!(
             decode_mysql_cell(&Value::Bytes(br#"{"campus":"Greendale"}"#.to_vec()), Some(&json_wire), None),
             CellValue::Json(r#"{"campus":"Greendale"}"#.to_owned())
         );
 
-        // TEXT vs BLOB (charset 63 = binary)
         let text_wire = Column::new(ColumnType::MYSQL_TYPE_BLOB).with_character_set(45);
         assert_eq!(
             decode_mysql_cell(&Value::Bytes(b"Troy Barnes".to_vec()), Some(&text_wire), None),
@@ -4746,7 +4762,6 @@ mod tests {
                 "expected busy message, got {err:?}"
             );
 
-            // Simulate a dropped 4th connection holding its permit until async reset completes.
             let resetting_permit = held.pop().expect("fourth permit");
             let reset_task = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(45)).await;
@@ -4774,24 +4789,20 @@ mod tests {
         let (_, gen0) = pool.pop();
         assert_eq!(gen0, 0);
 
-        // Returning before eviction succeeds under the active generation.
         assert_eq!(pool.try_return("still_valid", gen0, MYSQL_POOL_MAX), Ok(()));
 
-        // Eviction drains all idle entries and advances the generation.
         let drained = pool.evict();
         assert_eq!(drained, vec!["stale_a", "still_valid"]);
         let (empty, gen1) = pool.pop();
         assert_eq!(empty, None);
         assert_ne!(gen1, gen0);
 
-        // Stale checkout/reset connections from generation 0 are rejected instead of pooled.
         assert_eq!(
             pool.try_return("stale_inflight", gen0, MYSQL_POOL_MAX),
             Err("stale_inflight")
         );
         assert_eq!(pool.pop().0, None);
 
-        // Fresh connections matching generation 1 can still be pooled normally.
         assert_eq!(pool.try_return("fresh", gen1, MYSQL_POOL_MAX), Ok(()));
         assert_eq!(pool.pop().0, Some("fresh"));
     }
@@ -4817,7 +4828,6 @@ mod tests {
         assert_eq!(concise_mdb.flavor, MysqlFlavor::MariaDb);
         assert_eq!(concise_mdb.version_id, 110_402);
 
-        // AtomicU64 packing preserves unknown None as well as every quote flag and server version.
         let unknown = AtomicU64::new(MYSQL_QUOTE_MODE_UNKNOWN);
         assert_eq!(unpack_mysql_quote_mode(unknown.load(Ordering::Acquire)), None);
         assert_eq!(pack_mysql_quote_mode(None), MYSQL_QUOTE_MODE_UNKNOWN);
@@ -4949,21 +4959,29 @@ mod tests {
         assert!(!should_refresh_post_batch_global_mode(true, false, true, false));
         assert!(!should_refresh_post_batch_global_mode(true, false, false, true));
 
-        // R19-5: Cancellation arriving alongside a timed-out/empty mid-batch probe still
-        // marks disconnected and discards the lease before aborting with Cancelled.
+        let timed_out_cancelled =
+            decide_mid_batch_probe_after_wait(Some(MidBatchProbeFailure::TimedOutOrEmpty), true);
         assert_eq!(
-            decide_mid_batch_probe_after_wait(Some(MidBatchProbeFailure::TimedOutOrEmpty), true),
+            timed_out_cancelled,
             MidBatchProbeDecision {
                 mark_disconnected: true,
-                discard_lease: true,
+                retire_editor_conn: true,
                 abort_cancelled: true,
             }
         );
+        let disconnected = AtomicBool::new(false);
+        let mut retire_editor_conn = false;
+        assert_eq!(
+            timed_out_cancelled.apply(&disconnected, &mut retire_editor_conn),
+            ProbeControlFlow::AbortCancelled
+        );
+        assert!(disconnected.load(Ordering::Acquire));
+        assert!(retire_editor_conn);
         assert_eq!(
             decide_mid_batch_probe_after_wait(Some(MidBatchProbeFailure::Disconnected), false),
             MidBatchProbeDecision {
                 mark_disconnected: true,
-                discard_lease: true,
+                retire_editor_conn: true,
                 abort_cancelled: false,
             }
         );
@@ -4971,7 +4989,7 @@ mod tests {
             decide_mid_batch_probe_after_wait(Some(MidBatchProbeFailure::QueryError), false),
             MidBatchProbeDecision {
                 mark_disconnected: false,
-                discard_lease: false,
+                retire_editor_conn: false,
                 abort_cancelled: false,
             }
         );
@@ -4979,7 +4997,7 @@ mod tests {
             decide_mid_batch_probe_after_wait(None, true),
             MidBatchProbeDecision {
                 mark_disconnected: false,
-                discard_lease: false,
+                retire_editor_conn: false,
                 abort_cancelled: true,
             }
         );
@@ -4987,7 +5005,7 @@ mod tests {
             decide_mid_batch_probe_after_wait(Some(MidBatchProbeFailure::Cancelled), true),
             MidBatchProbeDecision {
                 mark_disconnected: false,
-                discard_lease: false,
+                retire_editor_conn: false,
                 abort_cancelled: true,
             }
         );

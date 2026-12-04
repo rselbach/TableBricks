@@ -42,13 +42,11 @@ fn launcher_renders_filters_and_opens_and_dismisses_connection_form() {
     let mut rt = sample_runtime(true);
     rt.frame(0.0);
 
-    // All 4 Greendale sample connections should render in the accessibility tree.
     let tree = rt.accessibility_tree();
     let has_label = |label: &str| tree.nodes.iter().any(|(_, n)| n.label() == Some(label));
     assert!(has_label("greendale_local"));
     assert!(has_label("greendale_prod"));
 
-    // Filter by Production in left rail.
     let (x, y) = rt.find("launcher/filter/Production").expect("Production filter");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -57,7 +55,6 @@ fn launcher_renders_filters_and_opens_and_dismisses_connection_form() {
     assert!(filtered_tree.nodes.iter().any(|(_, n)| n.label() == Some("greendale_prod")));
     assert!(!filtered_tree.nodes.iter().any(|(_, n)| n.label() == Some("greendale_local")));
 
-    // Open New Connection form via Cmd+N and dismiss via Escape.
     rt.key(KeyEvent {
         key: Key::Command('n'),
         mods: Mods {
@@ -78,7 +75,6 @@ fn launcher_renders_filters_and_opens_and_dismisses_connection_form() {
 #[test]
 fn workspace_database_picker_and_pane_toggles_work() {
     let mut rt = sample_runtime(false);
-    // Apply the connected workspace scene directly.
     rt.update(|s, _| {
         let (_, apply) = tb_app::scenes::SCENES
             .iter()
@@ -92,7 +88,6 @@ fn workspace_database_picker_and_pane_toggles_work() {
     assert!(rt.find("workspace-console").is_some());
     assert!(rt.find("inspector-pane-inner").is_some());
 
-    // Toggle console off via Cmd+2.
     rt.key(KeyEvent {
         key: Key::Command('2'),
         mods: Mods {
@@ -104,7 +99,6 @@ fn workspace_database_picker_and_pane_toggles_work() {
     assert!(!rt.state.active_session().expect("session").console_open);
     assert!(rt.find("workspace-console").is_none());
 
-    // Toggle inspector off via Cmd+3.
     rt.key(KeyEvent {
         key: Key::Command('3'),
         mods: Mods {
@@ -115,7 +109,6 @@ fn workspace_database_picker_and_pane_toggles_work() {
     rt.frame(0.0);
     assert!(!rt.state.active_session().expect("session").inspector_pane.is_open());
 
-    // Toggle sidebar off via Cmd+1.
     rt.key(KeyEvent {
         key: Key::Command('1'),
         mods: Mods {
@@ -126,7 +119,6 @@ fn workspace_database_picker_and_pane_toggles_work() {
     rt.frame(0.0);
     assert!(!rt.state.active_session().expect("session").sidebar_pane.is_open());
 
-    // Open Cmd+K database picker, type filter, and select a database.
     rt.key(KeyEvent {
         key: Key::Command('k'),
         mods: Mods {
@@ -141,7 +133,6 @@ fn workspace_database_picker_and_pane_toggles_work() {
     ));
     assert!(rt.find("picker-dialog").is_some());
 
-    // Type "study" to filter down to study_groups_dev and hit Enter.
     rt.key(KeyEvent::from(Key::Text("study".to_owned())));
     rt.frame(0.0);
     rt.key(KeyEvent::from(Key::Enter));
@@ -188,20 +179,17 @@ fn workspace_tabs_open_switch_and_close_via_cmd_w() {
 
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 2);
 
-    // Clicking enrollments in the sidebar opens a 3rd tab without duplicating existing ones.
     let (ex, ey) = rt.find("sidebar/obj/public.enrollments").expect("enrollments item");
     rt.pointer_down(ex, ey);
     rt.pointer_up(ex, ey);
     rt.frame(0.0);
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 3);
 
-    // Clicking enrollments again focuses it rather than opening a 4th tab.
     rt.pointer_down(ex, ey);
     rt.pointer_up(ex, ey);
     rt.frame(0.0);
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 3);
 
-    // Cmd+W closes the active tab and returns focus to neighbor tab.
     rt.key(KeyEvent {
         key: Key::Command('w'),
         mods: Mods {
@@ -218,15 +206,12 @@ fn workspace_data_grid_row_selection_populates_typed_inspector() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");
 
-    // Row 0 is pre-selected in scene: row fields card should be mounted with JSONB & UTC/Local info.
     assert!(rt.find("inspector-row-fields").is_some());
     assert!(rt.find("inspector/row-badge").is_some());
 
     let tree = rt.accessibility_tree();
     assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Copy profile")));
 
-    // Selecting row 1 (Abed Nadir) updates inspector and renders NULL badge for nullable email.
-    // `r-1` spans the full horizontal scroll width, so click inside its visible left cell band.
     let r1 = rt
         .elements()
         .into_iter()
@@ -247,7 +232,6 @@ fn workspace_data_grid_row_selection_populates_typed_inspector() {
     );
     assert!(rt.find("inspector/null/3").is_some(), "email column NULL badge rendered");
 
-    // Clearing row selection returns inspector to table stats.
     rt.update(|s, _| s.clear_active_tab_row_selection());
     rt.frame(0.0);
     assert!(rt.find("inspector-table-stats").is_some());
@@ -344,7 +328,6 @@ fn sql_workbench_opens_formats_and_saves_query() {
 
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 2);
 
-    // Cmd+T opens a new SQL workbench tab and focuses its editor.
     rt.key(KeyEvent {
         key: Key::Command('t'),
         mods: Mods {
@@ -371,7 +354,6 @@ fn sql_workbench_opens_formats_and_saves_query() {
     let editor_key = format!("sql-editor-{tab_id}");
     assert!(rt.find(&editor_key).is_some());
 
-    // Typing SQL and pressing Enter inserts a newline rather than submitting away.
     rt.key(KeyEvent::from(Key::Text("select full_name, gpa".to_owned())));
     rt.frame(0.0);
     rt.key(KeyEvent::from(Key::Enter));
@@ -389,7 +371,6 @@ fn sql_workbench_opens_formats_and_saves_query() {
         .clone();
     assert!(typed.contains('\n'), "plain Enter should insert newline in SQL editor: {typed:?}");
 
-    // Format button uppercases SQL keywords cleanly.
     rt.frame(0.5);
     let (fx, fy) = rt.find("query-format-btn").expect("format button");
     rt.pointer_down(fx, fy);
@@ -408,7 +389,6 @@ fn sql_workbench_opens_formats_and_saves_query() {
     assert!(formatted.contains("FROM"));
     assert!(formatted.contains("WHERE"));
 
-    // Cmd+S opens the Save Query modal; replacing name and submitting saves to library.
     rt.key(KeyEvent {
         key: Key::Command('s'),
         mods: Mods {
@@ -449,11 +429,9 @@ fn sql_workbench_switches_multi_results_and_populates_inspector() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-sql-editor-dark");
 
-    // Pre-selected row 0 populates the right inspector.
     assert!(rt.find("inspector-row-fields").is_some());
     assert!(rt.find("inspector/row-badge").is_some());
 
-    // Selecting row 1 (Abed Nadir) updates inspector and shows email NULL pill.
     let r1 = rt
         .elements()
         .into_iter()
@@ -476,7 +454,6 @@ fn sql_workbench_switches_multi_results_and_populates_inspector() {
     );
     assert!(rt.find("inspector/null/3").is_some());
 
-    // Switching to Result 2 updates active_result and displays active_students table.
     let (tx, ty) = rt.find("query-result-tab-1").expect("result tab 1");
     rt.pointer_down(tx, ty);
     rt.pointer_up(tx, ty);
@@ -507,7 +484,6 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
     let initial_tabs = rt.state.active_session().expect("session").tabs.len();
     assert_eq!(initial_tabs, 3);
 
-    // Click first saved query in sidebar -> opens tab 4.
     let key = format!("sidebar/saved/{}", first_saved.id);
     let (qx, qy) = rt.find(&key).expect("saved query sidebar item");
     rt.pointer_down(qx, qy);
@@ -524,14 +500,12 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
         first_saved.name
     );
 
-    // Clicking the same saved query again focuses it without duplicating.
     let (qx2, qy2) = rt.find(&key).expect("saved query sidebar item");
     rt.pointer_down(qx2, qy2);
     rt.pointer_up(qx2, qy2);
     rt.frame(0.0);
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 4);
 
-    // Switch sidebar to History and open history entry 1.
     let hist_node = rt
         .accessibility_tree()
         .nodes
@@ -568,14 +542,12 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     apply_scene(&mut rt, "workspace-data-grid-dark");
     rt.frame(0.5);
 
-    // Click "+ Row" -> inserts draft row and focuses inline-cell-editor.
     let (ix, iy) = rt.find("table-insert-row-btn").expect("insert row btn");
     rt.pointer_down(ix, iy);
     rt.pointer_up(ix, iy);
     rt.frame(0.5);
     assert!(rt.find("inline-cell-editor").is_some());
 
-    // Clear auto-selected text by typing and submit via Enter.
     rt.key(KeyEvent::from(Key::Text("Señor Chang".to_owned())));
     rt.frame(0.0);
     rt.key(KeyEvent::from(Key::Enter));
@@ -589,7 +561,6 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
         .expect("table tab");
     assert_eq!(tab.staged.insert_count(), 1);
 
-    // Programmatically begin edit on existing row 0 full_name (col 2), enter new value & commit.
     rt.update(|s, tx| {
         s.begin_cell_edit(RowKey::Existing(0), 2, tx);
     });
@@ -599,7 +570,6 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     rt.key(KeyEvent::from(Key::Enter));
     rt.frame(0.1);
 
-    // Mark Jeff Winger (existing row 3) for deletion.
     rt.update(|s, _| {
         s.toggle_delete_row(RowKey::Existing(3));
     });
@@ -615,7 +585,6 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     assert_eq!(tab.staged.delete_count(), 1);
     assert!(rt.find("table-staged-banner").is_some());
 
-    // Press Cmd+S on a table tab with staged changes -> opens staged diff drawer.
     rt.key(KeyEvent {
         key: Key::Command('s'),
         mods: Mods {
@@ -634,7 +603,6 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     );
     assert!(rt.find("staged-diff-drawer").is_some());
 
-    // Switch Unified -> Split diff mode.
     let (sx, sy) = rt
         .find("staged-diff-mode-switch/segment1")
         .expect("Split segment");
@@ -652,7 +620,6 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
         DiffMode::Split
     );
 
-    // Discard staged changes via drawer button.
     let (dx, dy) = rt.find("staged-discard-btn").expect("discard btn");
     rt.pointer_down(dx, dy);
     rt.pointer_up(dx, dy);
@@ -682,7 +649,6 @@ fn inline_cell_editor_closes_on_outside_click() {
         assert!(rt.find("inline-null-btn").is_some());
     };
 
-    // 1. Clicking inside the inline text input keeps the editor open.
     begin_email_edit(&mut rt);
     let (ex, ey) = rt.find("inline-cell-editor").expect("inline cell editor");
     rt.pointer_down(ex, ey);
@@ -699,7 +665,6 @@ fn inline_cell_editor_closes_on_outside_click() {
             .is_some()
     );
 
-    // 2. Clicking empty space below rows closes the editor without staging an edit.
     let data_view = rt
         .elements()
         .into_iter()
@@ -720,7 +685,6 @@ fn inline_cell_editor_closes_on_outside_click() {
     assert!(tab.editing_cell.is_none());
     assert!(tab.staged.is_empty());
 
-    // 3. Clicking an inspector edit button closes col 3 and switches directly to col 2.
     begin_email_edit(&mut rt);
     let (ix, iy) = rt.find("inspector/edit/2").expect("inspector edit full_name");
     rt.pointer_down(ix, iy);
@@ -738,7 +702,6 @@ fn inline_cell_editor_closes_on_outside_click() {
         .expect("editing switched to col 2");
     assert_eq!(editing.col_idx, 2);
 
-    // 4. Clicking the WHERE filter bar closes the editor and gives focus to the filter input.
     let (fx, fy) = rt.find("table-filter-input").expect("table filter input");
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);
@@ -766,7 +729,6 @@ fn inline_cell_editor_closes_on_outside_click() {
         "gpa > 3.0"
     );
 
-    // 5. Clicking in the sidebar closes the editor.
     begin_email_edit(&mut rt);
     let (sx, sy) = rt
         .find("sidebar/obj/public.students/toggle")
@@ -785,7 +747,6 @@ fn inline_cell_editor_closes_on_outside_click() {
             .is_none()
     );
 
-    // 6. With the floating overlay active over `email`, clicking the unobstructed NULL button stages NULL.
     begin_email_edit(&mut rt);
     let (nx, ny) = rt.find("inline-null-btn").expect("inline NULL button");
     rt.pointer_down(nx, ny);
@@ -801,7 +762,6 @@ fn inline_cell_editor_closes_on_outside_click() {
     assert!(tab_after.editing_cell.is_none());
     assert_eq!(tab_after.staged.update_count(), 1);
 
-    // 7. Clicking an open inspector area outside `inline-editor-wrap` closes the editor without staging.
     begin_email_edit(&mut rt);
     let inspector = rt
         .elements()
@@ -838,7 +798,6 @@ fn inline_cell_editor_expands_for_long_and_multiline_values() {
             .rect
     };
 
-    // 1. Editing a 36-char UUID expands horizontally past the column width on a single line.
     rt.update(|s, tx| {
         assert!(s.begin_cell_edit(RowKey::Existing(0), 1, tx));
     });
@@ -866,7 +825,6 @@ fn inline_cell_editor_expands_for_long_and_multiline_values() {
         wrap_rect
     );
 
-    // 2. Escape cancels the floating editor cleanly.
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.1);
     assert!(rt.find("inline-editor-wrap").is_none());
@@ -880,7 +838,6 @@ fn inline_cell_editor_expands_for_long_and_multiline_values() {
             .is_none()
     );
 
-    // 3. Typing a long >70-char string dynamically expands into multi-line mode without losing focus.
     rt.update(|s, tx| {
         assert!(s.begin_cell_edit(RowKey::Existing(0), 2, tx));
     });
@@ -905,7 +862,6 @@ fn inline_cell_editor_expands_for_long_and_multiline_values() {
     assert!(multi_wrap[0] + multi_wrap[2] <= 1272.5);
     assert!(multi_wrap[1] + multi_wrap[3] <= 792.5);
 
-    // 4. Shift+Enter inserts a newline while keeping focus; Enter commits the staged edit.
     rt.key(KeyEvent {
         key: Key::Enter,
         mods: Mods {
@@ -944,7 +900,6 @@ fn milestone4_safety_policies_block_and_gate_production_destructive_writes() {
     apply_scene(&mut rt, "workspace-sql-editor-dark");
     rt.frame(0.5);
 
-    // Set ReadOnly and replace SQL with a DELETE statement -> blocked immediately without modal.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.profile.safety = SafetyPolicy::ReadOnly;
@@ -965,7 +920,6 @@ fn milestone4_safety_policies_block_and_gate_production_destructive_writes() {
         .expect("blocked error");
     assert!(err.contains("Read-Only"), "unexpected block msg: {err}");
 
-    // Production + ConfirmWrites on DELETE without WHERE -> opens SafetyConfirm with destructive gate.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.profile.env = EnvTag::Production;
@@ -983,7 +937,6 @@ fn milestone4_safety_policies_block_and_gate_production_destructive_writes() {
     assert!(rt.find("safety-confirm-modal-dialog").is_some());
     assert!(rt.find("safety-prod-ack").is_some());
 
-    // Toggle Production destructive acknowledgement checkbox and cancel cleanly.
     let (ax, ay) = rt.find("safety-prod-ack").expect("prod ack checkbox");
     rt.pointer_down(ax, ay);
     rt.pointer_up(ax, ay);
@@ -1061,7 +1014,6 @@ fn milestone4_export_modal_switches_formats_and_copies() {
     assert!(rt.find("export-modal-dialog").is_some());
     assert!(rt.find("export-table-name").is_some());
 
-    // Switch to JSON then back to CSV, then SQL INSERT and Copy.
     let (jx, jy) = rt.find("export-format-switch/segment1").expect("JSON segment");
     rt.pointer_down(jx, jy);
     rt.pointer_up(jx, jy);
@@ -1169,7 +1121,6 @@ fn workspace_update_ready_persists_across_tabs_collapse_dot_and_staged_warning()
     assert!(rt.find("update-dock-card").is_some());
     assert!(rt.find("sidebar-toggle-unread").is_some());
 
-    // Switch sidebar to Queries (segment1) and History (segment2); card stays docked.
     for segment_suffix in ["segment1", "segment2"] {
         let seg = rt
             .elements()
@@ -1182,7 +1133,6 @@ fn workspace_update_ready_persists_across_tabs_collapse_dot_and_staged_warning()
         assert!(rt.find("update-dock-card").is_some());
     }
 
-    // Collapse sidebar via Cmd+1 -> toggle keeps attention dot while sidebar closes.
     rt.key(KeyEvent {
         key: Key::Command('1'),
         mods: Mods {
@@ -1194,7 +1144,6 @@ fn workspace_update_ready_persists_across_tabs_collapse_dot_and_staged_warning()
     assert!(!rt.state.active_session().expect("session").sidebar_pane.is_open());
     assert!(rt.find("sidebar-toggle-unread").is_some());
 
-    // Reopen sidebar via Cmd+1.
     rt.key(KeyEvent {
         key: Key::Command('1'),
         mods: Mods {
@@ -1206,7 +1155,6 @@ fn workspace_update_ready_persists_across_tabs_collapse_dot_and_staged_warning()
     assert!(rt.state.active_session().expect("session").sidebar_pane.is_open());
     assert!(rt.find("update-dock-card").is_some());
 
-    // Stage an uncommitted row insert and confirm the staged-edits notice renders in the card.
     let (ix, iy) = rt.find("table-insert-row-btn").expect("insert row btn");
     rt.pointer_down(ix, iy);
     rt.pointer_up(ix, iy);
@@ -1226,7 +1174,6 @@ fn update_card_renders_available_downloading_relaunch_and_os_warning_states() {
     apply_scene(&mut rt, "launcher-dark");
     rt.frame(0.1);
 
-    // Available fallback (e.g. read-only mount) shows manual Download CTA and Notes toggle.
     rt.update(|s, _| {
         s.update.snapshot.status = UpdateStatus::Available {
             version: "0.3.0".to_owned(),
@@ -1244,7 +1191,6 @@ fn update_card_renders_available_downloading_relaunch_and_os_warning_states() {
     rt.frame(0.1);
     assert!(rt.find("update-card-notes").is_some());
 
-    // Downloading scene shows progress bar and percentage.
     apply_scene(&mut rt, "workspace-update-downloading");
     rt.frame(0.2);
     assert!(rt.find("update-dock-card").is_some());
@@ -1253,7 +1199,6 @@ fn update_card_renders_available_downloading_relaunch_and_os_warning_states() {
     assert!(has_text(&rt, "Downloading v0.2.0"));
     assert!(has_text(&rt, "64%"));
 
-    // Relaunch failure after swap tells the user to reopen manually and lights the collapsed dot.
     rt.update(|s, _| {
         s.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::Relaunch {
             version: "0.2.0".to_owned(),
@@ -1265,7 +1210,6 @@ fn update_card_renders_available_downloading_relaunch_and_os_warning_states() {
     assert!(has_text(&rt, "v0.2.0 Installed"));
     assert!(has_text(&rt, "Quit and reopen TableBricks to finish updating."));
 
-    // Startup recovery state when an earlier restart-to-update failed and older build booted.
     rt.update(|s, _| {
         s.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::RelaunchRecovery {
             version: "0.2.0".to_owned(),
@@ -1278,7 +1222,6 @@ fn update_card_renders_available_downloading_relaunch_and_os_warning_states() {
     assert!(rt.find("update-card-retry-btn").is_some());
     assert!(has_text(&rt, "v0.2.0 Update Incomplete"));
 
-    // RequiresNewerOs warning is shown and can be dismissed.
     rt.update(|s, _| {
         s.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::RequiresNewerOs {
             version: "0.9.0".to_owned(),
@@ -1385,7 +1328,6 @@ fn settings_dialog_updates_controls_and_persists_appearance() {
     rt.update(|s, _| s.overlay = OverlayState::Settings);
     rt.frame(0.1);
 
-    // Disabled updater keeps the automatic-updates switch disabled.
     assert!(!rt.state.update.snapshot.automatic);
     let (sw_x, sw_y) = rt
         .find("settings-auto-updates-switch")
@@ -1395,7 +1337,6 @@ fn settings_dialog_updates_controls_and_persists_appearance() {
     rt.frame(0.1);
     assert!(!rt.state.update.snapshot.automatic);
 
-    // Active updater lets the user toggle automatic checks and trigger a manual check.
     rt.update(|s, _| {
         s.update.snapshot.status = UpdateStatus::UpToDate;
         s.update.snapshot.automatic = true;
@@ -1417,7 +1358,6 @@ fn settings_dialog_updates_controls_and_persists_appearance() {
     rt.frame(0.1);
     assert!(rt.state.status_notice.is_some());
 
-    // Appearance changes persist to settings.json when persistence is enabled.
     let dir = tempfile::tempdir().expect("tempdir");
     let settings_path = dir.path().join("settings.json");
     let store_path = dir.path().join("connections.json");
@@ -1447,7 +1387,6 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     apply_scene(&mut rt, "workspace-data-grid-dark");
     rt.frame(0.1);
 
-    // 1. Standard status notice stays visible before 4s, then auto-dismisses past 4s.
     rt.update(|s, _| {
         s.set_notice("Committed 1 change(s) (1 rows affected · 4 ms)", false);
     });
@@ -1463,7 +1402,6 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     rt.frame(0.5);
     assert!(rt.find("tb-notice").is_none());
 
-    // 2. Error notice stays visible longer (~6s) before auto-dismissing.
     rt.update(|s, _| {
         s.set_notice("Failed to commit staged changes", true);
     });
@@ -1474,7 +1412,6 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     assert!(rt.state.status_notice.is_none(), "error notice must auto-dismiss after 6s");
     rt.frame(0.5);
 
-    // 3. Hovering pauses the timer; leaving resumes with remaining/grace duration.
     rt.update(|s, _| {
         s.set_notice("Copied row as JSON", false);
     });
@@ -1493,7 +1430,6 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     rt.frame(0.5);
     assert!(rt.state.status_notice.is_none(), "notice must auto-dismiss after pointer leaves");
 
-    // 4. Clicking the toast body pins it open even after moving the pointer away until closed.
     rt.update(|s, _| {
         s.set_notice("Copied DDL to clipboard", false);
     });
@@ -1523,7 +1459,6 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     assert!(rt.state.status_notice.is_none());
     assert!(rt.find("tb-notice").is_none());
 
-    // 5. Replacing a pinned notice starts a fresh auto-dismiss timer.
     rt.update(|s, _| {
         s.set_notice("Pinned notice", false);
     });
@@ -1553,7 +1488,6 @@ fn connection_form_switches_engines_updates_defaults_and_swaps_sqlite_ui() {
     let mut rt = sample_runtime(true);
     rt.frame(0.0);
 
-    // Open New Connection form via Cmd+N.
     rt.key(KeyEvent {
         key: Key::Command('n'),
         mods: Mods {
@@ -1566,7 +1500,6 @@ fn connection_form_switches_engines_updates_defaults_and_swaps_sqlite_ui() {
     assert!(has_text(&rt, "New PostgreSQL Connection"));
     assert!(rt.find("form-sqlite-path").is_none());
 
-    // Switch to MySQL (segment1) -> default port becomes 3306 and default user becomes root.
     let (mx, my) = rt.find("form-engine/segment1").expect("MySQL engine segment");
     rt.pointer_down(mx, my);
     rt.pointer_up(mx, my);
@@ -1581,7 +1514,6 @@ fn connection_form_switches_engines_updates_defaults_and_swaps_sqlite_ui() {
         other => panic!("expected ConnectionForm, got {other:?}"),
     }
 
-    // Switch to SQLite (segment2) -> shows file path input + Browse button and hides network fields.
     let (sx, sy) = rt.find("form-engine/segment2").expect("SQLite engine segment");
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
@@ -1591,7 +1523,6 @@ fn connection_form_switches_engines_updates_defaults_and_swaps_sqlite_ui() {
     assert!(rt.find("form-sqlite-browse").is_some());
     assert!(rt.find("form-ssl-mode").is_none());
 
-    // Switch back to PostgreSQL (segment0) -> default port/user restored to 5432/postgres.
     let (px, py) = rt.find("form-engine/segment0").expect("PostgreSQL engine segment");
     rt.pointer_down(px, py);
     rt.pointer_up(px, py);
@@ -1613,7 +1544,6 @@ fn import_url_modal_supports_mysql_and_sqlite_urls() {
     let mut rt = sample_runtime(true);
     rt.frame(0.0);
 
-    // 1. Import mysql:// URL.
     rt.key(KeyEvent {
         key: Key::Command('i'),
         mods: Mods {
@@ -1645,7 +1575,6 @@ fn import_url_modal_supports_mysql_and_sqlite_urls() {
     }
     assert!(has_text(&rt, "New MySQL Connection"));
 
-    // 2. Dismiss and import sqlite:// URL.
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.1);
     rt.key(KeyEvent {
@@ -1701,7 +1630,6 @@ fn launcher_displays_engine_badges_and_sqlite_subtitles_for_mixed_connections() 
     assert!(has_label("SQLite"));
     assert!(has_text(&rt, "/tmp/greendale.sqlite3"));
 
-    // Engine catalog helper maps each engine to a distinct 24x24 symbol.
     let pg_icon = tb_app::icons::engine(DbEngine::Postgres);
     let my_icon = tb_app::icons::engine(DbEngine::Mysql);
     let sl_icon = tb_app::icons::engine(DbEngine::Sqlite);
@@ -1709,7 +1637,6 @@ fn launcher_displays_engine_badges_and_sqlite_subtitles_for_mixed_connections() 
     assert_ne!(my_icon.name, sl_icon.name);
     assert_ne!(pg_icon.name, sl_icon.name);
 
-    // Search matches SQLite file path and MySQL engine label.
     rt.update(|s, _| s.launcher_search = rune::TextEdit::new("greendale.sqlite3"));
     rt.frame(0.0);
     assert_eq!(rt.state.filtered_connections().len(), 1);
@@ -1727,11 +1654,9 @@ fn sqlite_workspace_hides_schema_dropdown_and_disables_multi_db_switching() {
     apply_scene(&mut rt, "workspace-sqlite-dark");
     rt.frame(0.2);
 
-    // Schema dropdown is hidden when SQLite has a single `main` schema.
     assert!(rt.find("sidebar-schema").is_none());
     assert!(has_text(&rt, "2 objects"));
 
-    // Toolbar Open database button is disabled for SQLite and clicking it / Cmd+K does not open DB picker.
     let open_db_btn = rt
         .elements()
         .into_iter()
@@ -1754,7 +1679,6 @@ fn sqlite_workspace_hides_schema_dropdown_and_disables_multi_db_switching() {
     rt.frame(0.1);
     assert!(matches!(rt.state.overlay, OverlayState::None));
 
-    // Closing the table tab lands on stage-ready without "Switch Database (⌘K)" CTA.
     rt.key(KeyEvent {
         key: Key::Command('w'),
         mods: Mods {
@@ -1766,7 +1690,6 @@ fn sqlite_workspace_hides_schema_dropdown_and_disables_multi_db_switching() {
     assert!(rt.find("stage-ready").is_some());
     assert!(!has_text(&rt, "Switch Database (⌘K)"));
 
-    // Opening a query tab with a SQLite EXPLAIN plan hides "Run ANALYZE" button.
     rt.key(KeyEvent {
         key: Key::Command('t'),
         mods: Mods {
@@ -1830,8 +1753,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     let grab_x = thumb.rect[0] + thumb.rect[2] * 0.5;
     let right_target_x = track_rect[0] + track_rect[2] - 8.0;
 
-    // 1. Drag scrollbar thumb to the right edge -> rightmost column `group_id` (`c-8`) appears
-    // while frozen `#` column stays pinned at the left edge.
     rt.pointer_down(grab_x, mid_y);
     rt.frame(0.0);
     rt.pointer_move(right_target_x, mid_y);
@@ -1862,7 +1783,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         vp_rect
     );
 
-    // 2. Click left end of track to jump back to start.
     rt.pointer_down(track_rect[0] + 6.0, mid_y);
     rt.pointer_up(track_rect[0] + 6.0, mid_y);
     settle_frames(&mut rt);
@@ -1875,7 +1795,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         thumb_reset.rect
     );
 
-    // 3. Horizontal wheel scrolls content and moves scrollbar thumb in sync.
     let vx = vp_rect[0] + vp_rect[2] * 0.5;
     let vy = vp_rect[1] + vp_rect[3] * 0.5;
     rt.wheel_xy(vx, vy, -280.0, 0.0);
@@ -1889,7 +1808,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         track_rect[0]
     );
 
-    // 4. macOS Shift + precise vertical wheel scrolls horizontally too.
     rt.wheel_event(
         WheelEvent::new(0.0, -240.0)
             .at(vx, vy)
@@ -1907,7 +1825,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         "Shift+precise wheel did not scroll further right: before={thumb_after_wheel}, after={thumb_after_shift_wheel}"
     );
 
-    // 5. Clicking a visible row focuses the grid; Left/Right arrows scroll horizontally without losing row selection.
     let r0 = find_el_by_key(&rt.elements(), "r-0").visible;
     rt.pointer_down(r0[0] + 80.0, r0[1] + r0[3] * 0.5);
     rt.pointer_up(r0[0] + 80.0, r0[1] + r0[3] * 0.5);
@@ -1951,7 +1868,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     );
     assert!(rt.live_only_warnings().is_empty());
 
-    // 5b. Dragging the scrollbar preserves table focus so arrow keys keep working immediately.
     let els_before_drag = rt.elements();
     let bar_after = find_el_by_key(&els_before_drag, "tb-qres-3-0-hscroll-bar").rect;
     let track_after = find_el_by_key(&els_before_drag, "tb-qres-3-0-hscroll-track").rect;
@@ -1976,7 +1892,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         thumb_after_post_drag_left < thumb_after_re_drag - 10.0,
         "Key::Left after scrollbar drag did not scroll: drag={thumb_after_re_drag}, left={thumb_after_post_drag_left}"
     );
-    // Clicking the 4-pt left scrollbar gutter also preserves table focus.
     rt.pointer_down(bar_after[0] + 1.5, bar_mid_y);
     rt.pointer_up(bar_after[0] + 1.5, bar_mid_y);
     settle_frames(&mut rt);
@@ -1986,7 +1901,6 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     );
     assert!(rt.live_only_warnings().is_empty());
 
-    // 6. Narrow Result 2 (`active_students`) omits the horizontal scrollbar.
     let (tab1_x, tab1_y) = rt.find("query-result-tab-1").expect("result tab 1");
     rt.pointer_down(tab1_x, tab1_y);
     rt.pointer_up(tab1_x, tab1_y);
@@ -2027,7 +1941,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
     apply_scene(&mut rt, "workspace-sql-editor-dark");
     settle_frames(&mut rt);
 
-    // 1. Single wide row (mirroring 1-row result panel clipping right-side fields).
     let single_row = vec![vec![
         CellValue::Int(1422876),
         CellValue::Int(1413748),
@@ -2089,8 +2002,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
     assert!(last_cell.visible[2] > 40.0, "organization_id cell not visible: {:?}", last_cell.visible);
     assert!(rt.live_only_warnings().is_empty());
 
-    // 2. Replacing with a zero-row wide result resets horizontal scroll back to the left edge
-    // and still scrolls its header horizontally when dragged/clicked.
     rt.update(|s, _| {
         let q = s
             .active_session_mut()
@@ -2145,7 +2056,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         .expect("0-row content")
         .rect[0];
 
-    // Native horizontal wheel moves both the headers and the scrollbar thumb in sync.
     let vx0 = vp0[0] + vp0[2] * 0.5;
     let vy0 = vp0[1] + 50.0;
     rt.wheel_xy(vx0, vy0, -160.0, 0.0);
@@ -2166,7 +2076,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         "0-row horizontal wheel did not update thumb: start={thumb_zero_start_x}, after={thumb_after_wheel_x}"
     );
 
-    // Option-modified horizontal swipe on a zero-row grid must also stay synced with the thumb.
     rt.wheel_event(
         WheelEvent::new(-120.0, 0.0)
             .at(vx0, vy0)
@@ -2192,7 +2101,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         "0-row Option+horizontal wheel did not update thumb: wheel={thumb_after_wheel_x}, alt_wheel={thumb_after_alt_wheel_x}"
     );
 
-    // Phased horizontal swipe whose middle delta wobbles vertically must keep latching horizontally.
     rt.wheel_event(
         WheelEvent::new(-90.0, -10.0)
             .at(vx0, vy0)
@@ -2236,7 +2144,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         "0-row phased horizontal swipe did not update thumb: before={thumb_after_alt_wheel_x}, after={thumb_after_phased_x}"
     );
 
-    // Clicking the zero-row viewport focuses the grid and Key::Right advances forward from wheel offset.
     rt.pointer_down(vx0, vy0);
     rt.pointer_up(vx0, vy0);
     settle_frames(&mut rt);
@@ -2262,8 +2169,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         "Key::Right did not advance 0-row thumb: phased={thumb_after_phased_x}, key={thumb_after_key_x}"
     );
 
-    // Click the 4-pt left gutter to return to x=0 while preserving table focus, then verify
-    // unphased diagonal swipe latching and Shift+precise momentum conversion on 0-row grids.
     rt.pointer_down(bar_zero_rect[0] + 1.5, mid_y0);
     rt.pointer_up(bar_zero_rect[0] + 1.5, mid_y0);
     settle_frames(&mut rt);
@@ -2281,7 +2186,6 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         "gutter click should reset scroll to start: expected={content0_x}, got={content_at_start_x}"
     );
 
-    // Unphased precise horizontal swipe whose middle delta is vertically dominant must stay latched.
     rt.wheel_event(
         WheelEvent::new(-90.0, -10.0)
             .at(vx0, vy0)
@@ -2454,7 +2358,6 @@ fn launcher_new_connection_respects_and_reconciles_filters() {
     let mut rt = empty_runtime(true);
     rt.frame(0.0);
 
-    // 1. Selecting an environment filter prefills new connection forms with that environment.
     let (dx, dy) = rt.find("launcher/filter/Development").expect("Development filter");
     rt.pointer_down(dx, dy);
     rt.pointer_up(dx, dy);
@@ -2494,7 +2397,6 @@ fn launcher_new_connection_respects_and_reconciles_filters() {
     assert!(rt.find(&format!("launcher/conn/{dev_id}")).is_some());
     assert!(has_text(&rt, "study_room_dev"));
 
-    // 2. Importing a URL whose inferred env differs from the active env filter resets to All Connections.
     let (px, py) = rt.find("launcher/filter/Production").expect("Production filter");
     rt.pointer_down(px, py);
     rt.pointer_up(px, py);
@@ -2529,7 +2431,6 @@ fn launcher_new_connection_respects_and_reconciles_filters() {
     assert!(rt.find(&format!("launcher/conn/{sqlite_id}")).is_some());
     assert!(has_text(&rt, "greendale_campus"));
 
-    // 3. Changing the form's environment away from the active filter reconciles to All Connections on save.
     let (px, py) = rt.find("launcher/filter/Production").expect("Production filter");
     rt.pointer_down(px, py);
     rt.pointer_up(px, py);
@@ -2569,7 +2470,6 @@ fn launcher_new_connection_respects_and_reconciles_filters() {
     assert!(rt.find(&format!("launcher/conn/{staging_id}")).is_some());
     assert!(has_text(&rt, "campus_staging"));
 
-    // 4. A non-matching launcher search is cleared on save so the new connection is immediately visible.
     rt.update(|s, _| s.launcher_search = rune::TextEdit::new("dean_pelton_nonexistent"));
     rt.frame(0.1);
     assert!(rt.find("launcher-empty").is_some());
@@ -3444,10 +3344,7 @@ impl DbSession for MockSession {
                 let clean_raw = sql_stripped.trim_end_matches(';').trim();
                 let upper = sql_stripped.to_ascii_uppercase();
                 let mut stmt_error: Option<String> = None;
-                if self.engine == DbEngine::Mysql
-                    && upper.contains("SQL_MODE")
-                    && (upper.contains("GLOBAL") || upper.contains("PERSIST"))
-                {
+                if self.engine == DbEngine::Mysql && upper.contains("SQL_MODE") {
                     let new_mode = if upper.contains("MSSQL") && upper.contains("NO_BACKSLASH_ESCAPES") {
                         MysqlQuoteMode::MSSQL_AND_NO_BACKSLASH
                     } else if upper.contains("MSSQL") {
@@ -3459,7 +3356,22 @@ impl DbSession for MockSession {
                     } else {
                         MysqlQuoteMode::DEFAULT
                     };
-                    *self.mysql_quote_mode.lock().expect("mysql_quote_mode lock") = Some(new_mode);
+                    if upper.contains("GLOBAL") || upper.contains("PERSIST") {
+                        *self
+                            .mysql_grid_quote_mode
+                            .lock()
+                            .expect("mysql_grid_quote_mode lock") = Some(new_mode);
+                    } else {
+                        let mut grid_guard = self
+                            .mysql_grid_quote_mode
+                            .lock()
+                            .expect("mysql_grid_quote_mode lock");
+                        if grid_guard.is_none() {
+                            *grid_guard = *self.mysql_quote_mode.lock().expect("mysql_quote_mode lock");
+                        }
+                        drop(grid_guard);
+                        *self.mysql_quote_mode.lock().expect("mysql_quote_mode lock") = Some(new_mode);
+                    }
                 }
                 if self.engine == DbEngine::Postgres {
                     let mut guard = self
@@ -3908,8 +3820,6 @@ impl DbSession for MockSession {
             let stmts = batch
                 .render_sql(self.engine)
                 .map_err(|e| DbError::InvalidInput(e.to_string()))?;
-            // PostgreSQL staged commits execute on an isolated backend connection, leaving any
-            // open SQL editor transaction and LOCAL GUC settings untouched.
             let logs = stmts
                 .iter()
                 .map(|sql| ExecutedSql {
@@ -4323,7 +4233,6 @@ fn idle_disconnect_silently_reconnects_in_background_on_table_click() {
     connect_select_db_schema_and_students(&mut rt);
     let connects_before = cluster.connect_count();
 
-    // Simulate the database closing the idle socket while the app sat idle.
     cluster.latest_session().set_disconnected(true);
 
     let (cx, cy) = rt
@@ -4343,7 +4252,6 @@ fn idle_disconnect_silently_reconnects_in_background_on_table_click() {
             .is_some_and(|t| t.object_name == "courses" && t.page.is_some() && t.structure.is_some())
     });
 
-    // Concurrent FetchTablePage + DescribeTable coalesced into a single reconnect targeting the active DB.
     assert_eq!(cluster.connect_count(), connects_before + 1);
     assert_eq!(
         cluster.connect_calls().last().and_then(|(_, db)| db.as_deref()),
@@ -4367,7 +4275,6 @@ fn half_open_disconnect_silently_reconnects_for_reads_sql_and_staged_commit() {
 
     connect_select_db_schema_and_students(&mut rt);
 
-    // 1. Half-open drop on table page read (is_disconnected() is false, wire query fails with Disconnected).
     let mut connects = cluster.connect_count();
     let stale_read = cluster.latest_session();
     stale_read.set_half_open(true);
@@ -4385,7 +4292,6 @@ fn half_open_disconnect_silently_reconnects_for_reads_sql_and_staged_commit() {
     assert_eq!(cluster.connect_count(), connects + 1);
     connects = cluster.connect_count();
 
-    // 2. Half-open drop on read-only SQL execution retries transparently and succeeds.
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.1);
     cluster.latest_session().set_half_open(true);
@@ -4414,7 +4320,6 @@ fn half_open_disconnect_silently_reconnects_for_reads_sql_and_staged_commit() {
     assert_eq!(qtab.results[0].statement.rows.len(), 1);
     connects = cluster.connect_count();
 
-    // 3. Half-open drop before staged commit runs pre-flight ping, reconnects before BEGIN, and executes tx once.
     let students_tab_id = rt
         .state
         .active_session()
@@ -4450,7 +4355,6 @@ fn half_open_disconnect_silently_reconnects_for_reads_sql_and_staged_commit() {
     assert_eq!(cluster.latest_session().tx_calls.load(Ordering::Acquire), 1);
     connects = cluster.connect_count();
 
-    // 4. Half-open drop before mutating SQL runs pre-flight ping, reconnects, and executes UPDATE once.
     let query_tab_id = rt
         .state
         .active_session()
@@ -4493,7 +4397,6 @@ fn failed_silent_reconnect_and_manual_reconnect_restores_database_schema_and_tab
     connect_select_db_schema_and_students(&mut rt);
     let connects_before = cluster.connect_count();
 
-    // Drop session AND reject reconnect while server is unreachable.
     cluster.latest_session().set_disconnected(true);
     cluster.set_fail_connect(Some(DbError::ConnectionFailed("Connection refused".to_owned())));
 
@@ -4511,7 +4414,6 @@ fn failed_silent_reconnect_and_manual_reconnect_restores_database_schema_and_tab
                 .is_some_and(|s| matches!(s.status, ConnectionState::Disconnected { .. }))
     });
 
-    // Only one silent reconnect attempt happened for concurrent FetchTablePage + DescribeTable.
     assert_eq!(cluster.connect_count(), connects_before + 1);
     match &rt.state.active_session().expect("session").status {
         ConnectionState::Disconnected { reason: Some(reason) } => {
@@ -4520,7 +4422,6 @@ fn failed_silent_reconnect_and_manual_reconnect_restores_database_schema_and_tab
         other => panic!("expected Disconnected with Connection refused, got {other:?}"),
     }
 
-    // Bring server back online and click the Reconnect button in the disconnected stage.
     cluster.set_fail_connect(None);
     let stage_rect = rt
         .elements()
@@ -4591,7 +4492,6 @@ fn explicit_disconnect_stays_disconnected_and_reconnect_restores_context() {
     rt.frame(0.2);
     assert!(rt.find("stage-disconnected").is_some());
 
-    // Any in-flight or stray reload while explicitly disconnected must NOT silently reconnect.
     rt.update(|s, _| s.reload_active_tab());
     std::thread::sleep(Duration::from_millis(50));
     rt.frame(0.1);
@@ -4676,7 +4576,6 @@ fn ask_every_time_password_prompt_reconnects_in_place_preserving_context() {
 
     let original_sid = rt.state.active_session().expect("session").id;
 
-    // Disconnect clears session_password; triggering Reconnect opens PasswordPrompt targeting original_sid.
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::Disconnect, tx));
     });
@@ -4746,7 +4645,6 @@ fn superseded_write_does_not_execute_on_switched_database_or_disconnect_it() {
     std::thread::sleep(Duration::from_millis(20));
     rt.frame(0.02);
 
-    // Switch database while DB A's preflight ping is still pending and destined to fail.
     rt.update(|s, tx| s.select_database("postgres".to_owned(), tx));
 
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
@@ -4759,7 +4657,6 @@ fn superseded_write_does_not_execute_on_switched_database_or_disconnect_it() {
         })
     });
 
-    // Pump additional frames past DB A's ping delay to ensure delayed events do not drop DB B.
     let settle_until = Instant::now() + Duration::from_millis(150);
     while Instant::now() < settle_until {
         rt.frame(0.02);
@@ -4783,7 +4680,6 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // Part A: Mid-flight drop after preflight ping passes must NOT replay uncertain SQL like nextval.
     let seq_sess = cluster.latest_session();
     seq_sess.set_fail_next_sql(true);
     let connects_before = cluster.connect_count();
@@ -4807,7 +4703,6 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
     assert_eq!(cluster.connect_count(), connects_before);
     assert_eq!(seq_sess.sql_calls.load(Ordering::Acquire), 1);
 
-    // Part B: Cancelling a query while silent reconnect is in progress prevents dispatch onto replacement.
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::Reconnect, tx));
     });
@@ -4851,7 +4746,6 @@ fn mid_flight_sql_does_not_replay_and_cancel_during_reconnect_skips_dispatch() {
     }
     assert_eq!(cluster.latest_session().sql_calls.load(Ordering::Acquire), 0);
 
-    // Part C: Cancelling during pre-dispatch checkout/ping skips wire SQL dispatch and targets req key.
     let connects_before_c = cluster.connect_count();
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::Reconnect, tx));
@@ -4967,7 +4861,6 @@ fn mysql_pool_replacement_auth_failure_prompts_ask_every_time() {
 
     let original_sid = rt.state.active_session().expect("session").id;
 
-    // Simulate rotated DB password causing replacement checkout auth failure on dead pool socket.
     cluster.set_expected_password(Some("new_secret"));
     let stale_sess = cluster.latest_session();
     stale_sess.set_half_open(true);
@@ -5073,7 +4966,6 @@ fn disconnect_and_manual_reconnect_ignores_stale_query_from_reused_slot() {
     std::thread::sleep(Duration::from_millis(20));
     rt.frame(0.02);
 
-    // Explicit disconnect drops worker entry, then manual reconnect creates a fresh entry with new req ID.
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::Disconnect, tx));
     });
@@ -5117,7 +5009,6 @@ fn pre_dispatch_disconnect_reconnects_write_once_and_failed_db_switch_keeps_prio
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // Part A: Pre-dispatch disconnect (MySQL checked-out socket ping failure) reconnects and runs UPDATE once.
     let before_s5 = cluster.connect_count();
     let pre_drop_sess = cluster.latest_session();
     pre_drop_sess.set_fail_next_pre_dispatch(true);
@@ -5140,7 +5031,6 @@ fn pre_dispatch_disconnect_reconnects_write_once_and_failed_db_switch_keeps_prio
     assert_eq!(pre_drop_sess.sql_calls.load(Ordering::Acquire), 0);
     assert_eq!(cluster.latest_session().sql_calls.load(Ordering::Acquire), 1);
 
-    // Part B: Failed DB switch preserves prior connected DB and active_connect_req_id so subsequent SQL works.
     cluster.set_fail_connect(Some(DbError::ConnectionFailed("permission denied".to_owned())));
     rt.update(|s, tx| s.select_database("postgres".to_owned(), tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
@@ -5170,7 +5060,6 @@ fn pre_dispatch_disconnect_reconnects_write_once_and_failed_db_switch_keeps_prio
             .is_some_and(|q| !q.running && q.results.first().is_some_and(|r| !r.statement.rows.is_empty()))
     });
 
-    // Part C: EXPLAIN ANALYZE from DB A superseded by DB switch must not execute on DB B.
     let db_a = cluster.latest_session();
     db_a.set_ping_delay(Duration::from_millis(120));
     db_a.set_half_open(true);
@@ -5341,7 +5230,6 @@ fn queued_db_b_success_preserved_when_db_c_fails() {
             .is_some()
     });
 
-    // Request DB B and wait for the worker to finish installing B and queuing its event BEFORE pumping UI frames.
     rt.update(|s, tx| s.select_database("greendale_idp_dev".to_owned(), tx));
     let wait_deadline = Instant::now() + Duration::from_secs(3);
     while cluster.connect_count() < 2 {
@@ -5419,7 +5307,6 @@ fn background_disconnect_of_db_a_does_not_drop_in_flight_switch_to_db_b() {
         s.select_database("greendale_idp_dev".to_owned(), tx);
     });
 
-    // DB A's mid-flight disconnect reaches the UI before DB B's connect finishes.
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.find("stage-disconnected").is_some()
             && rt
@@ -5429,7 +5316,6 @@ fn background_disconnect_of_db_a_does_not_drop_in_flight_switch_to_db_b() {
     });
     db_b_gate.release();
 
-    // DB B's switch still completes cleanly and transitions the session back to Connected on B.
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.active_session().is_some_and(|s| {
             s.pending_db_switch_req.is_none()
@@ -5774,7 +5660,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
             .is_some()
     });
 
-    // 1. Open Settings modal, verify HISTORY card, toggle recording OFF, and verify settings.json persistence.
     rt.update(|s, _| s.open_settings());
     rt.frame(0.1);
     assert!(rt.find("settings-history-card").is_some());
@@ -5801,7 +5686,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
     rt.frame(0.1);
     assert!(matches!(rt.state.overlay, OverlayState::None));
 
-    // 2. Empty History sidebar explains when recording is paused, action bar shows History Off, and executed SQL is not recorded.
     rt.update(|s, tx| {
         if let Some(sess) = s.active_session_mut() {
             sess.sidebar_tab = SidebarTab::History;
@@ -5834,7 +5718,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         CellValue::Int(1)
     );
 
-    // Reload from worker QueryStore to prove nothing was persisted either (wait until sentinel clears).
     let session_id = session.id;
     rt.update(|s, _| {
         if let Some(sess) = s.active_session_mut() {
@@ -5870,7 +5753,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
             .is_empty()
     );
 
-    // 3. Re-enable global recording in Settings, then verify per-tab isolation & credential exclusion labels.
     rt.update(|s, _| s.open_settings());
     rt.frame(0.1);
     let (sw_x, sw_y) = rt
@@ -5905,7 +5787,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("tab 2 active");
     assert_ne!(tab1_id, tab2_id);
 
-    // Disable history in tab 1 only; global setting remains true.
     rt.update(|s, _| {
         s.active_session_mut().expect("session").active_tab = Some(tab1_id);
     });
@@ -5926,7 +5807,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
             .record_query_history
     );
 
-    // Toggle tab 2 off then back on; tab 1 must stay off while tab 2 records.
     rt.update(|s, _| {
         s.active_session_mut().expect("session").active_tab = Some(tab2_id);
     });
@@ -5944,7 +5824,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
     rt.frame(0.05);
     assert!(has_text(&rt, "History On"));
 
-    // Switch back to tab 1, verify it stays "History Off", and run SQL that must NOT be recorded.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.active_tab = Some(tab1_id);
@@ -5969,7 +5848,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         "tab 1 override off must not record queries even after tab 2 toggled on"
     );
 
-    // Switch to tab 2 ("History On") and run a normal query -> recorded.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.active_tab = Some(tab2_id);
@@ -5989,7 +5867,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         "SELECT 20 AS abed;"
     );
 
-    // Credential-setting SQLite pragmas (plain, bracketed, quoted) display "History Skipped" and are excluded from history.
     for cred_sql in [
         "PRAGMA key = 'greendale-top-secret';",
         "PRAGMA [key] = 'greendale-bracket';",
@@ -6028,8 +5905,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         );
     }
 
-    // Multi-statement buffer with a normal query at caret and credential SQL later shows "History: Current Only",
-    // switching to "History Skipped" when moving the caret to the credential statement.
     let mixed_sql = "SELECT 1;\nPRAGMA [key] = 'greendale-placeholder';";
     rt.update(|s, _| {
         let tab = s
@@ -6077,7 +5952,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
             .is_some_and(|t| !t.running)
     });
 
-    // User still sees the detailed backend error in the editor/console, while persisted history stores only "Query failed".
     let session = rt.state.active_session().expect("session");
     let raw_err = session
         .active_query_tab()
@@ -6094,7 +5968,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
     assert_eq!(session.query_history.len(), 2);
     assert_eq!(session.query_history[0].error.as_deref(), Some("Query failed"));
 
-    // Verify the persisted SQLite QueryStore rows contain only "SELECT 20 AS abed;" and the redacted failure.
     rt.update(|s, _| {
         if let Some(sess) = s.active_session_mut() {
             sess.query_history.clear();
@@ -6119,7 +5992,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
     assert!(!stored_err.contains("greendale_secret_salaries"));
     assert!(!stored_err.contains("no such table"));
 
-    // 4. Failed settings save surfaces an error toast and banner inside Settings modal, then clears on retry.
     let blocked_settings_path = dir.path().join("blocked_settings_dir");
     std::fs::create_dir_all(&blocked_settings_path).expect("create blocking directory");
     rt.update(|s, _| {
@@ -6157,7 +6029,6 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
     assert!(rt.state.status_notice.is_none(), "recovery save must clear settings failure toast");
     assert!(rt.find("settings-save-error").is_none());
 
-    // Unrelated status notices remain visible across a settings recovery save.
     rt.update(|s, _| {
         s.settings_path = blocked_settings_path_recovery_check(dir.path());
     });
@@ -6267,8 +6138,6 @@ fn mysql_no_backslash_escapes_run_current_uses_live_session_mode() {
         assert_eq!(batches[0], vec!["SELECT 2".to_owned()]);
     }
 
-    // SET SESSION sql_mode does not persist across pooled COM_RESET_CONNECTION resets,
-    // so live session mysql_quote_mode stays at @@GLOBAL.sql_mode.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("query tab");
@@ -6298,10 +6167,13 @@ fn mysql_no_backslash_escapes_run_current_uses_live_session_mode() {
     });
     assert_eq!(
         rt.state.active_session().and_then(|s| s.mysql_quote_mode()),
+        Some(MysqlQuoteMode::DEFAULT)
+    );
+    assert_eq!(
+        rt.state.active_session().and_then(|s| s.mysql_grid_quote_mode()),
         Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES)
     );
 
-    // Switching @@GLOBAL.sql_mode updates the pooled connection mode.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("query tab");
@@ -6318,9 +6190,13 @@ fn mysql_no_backslash_escapes_run_current_uses_live_session_mode() {
     rt.pointer_down(btn_x, btn_y);
     rt.pointer_up(btn_x, btn_y);
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
-        rt.state.active_session().and_then(|s| s.mysql_quote_mode())
+        rt.state.active_session().and_then(|s| s.mysql_grid_quote_mode())
             == Some(MysqlQuoteMode::DEFAULT)
     });
+    assert_eq!(
+        rt.state.active_session().and_then(|s| s.mysql_quote_mode()),
+        Some(MysqlQuoteMode::DEFAULT)
+    );
 
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
@@ -6350,7 +6226,6 @@ fn mysql_no_backslash_escapes_run_current_uses_live_session_mode() {
                 .is_some_and(|s| s.sql_calls.load(Ordering::Acquire) == 4)
     });
 
-    // Inline SET SESSION sql_mode followed by multiple statements via Run All splits all 3 statements.
     let inline_batch = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 'Troy\\'; SELECT 2; -- '";
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
@@ -6388,6 +6263,12 @@ fn mysql_no_backslash_escapes_run_current_uses_live_session_mode() {
             "SELECT 'Troy\\'".to_owned(),
             "SELECT 2".to_owned(),
         ]
+    );
+    drop(batches);
+    drop(sessions);
+    assert_eq!(
+        rt.state.active_session().and_then(|s| s.mysql_quote_mode()),
+        Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES)
     );
 }
 
@@ -6432,7 +6313,6 @@ fn mysql_stale_query_completion_after_db_switch_does_not_overwrite_quote_mode() 
         .and_then(|s| s.active_tab)
         .expect("query tab");
 
-    // Hold DB A's execution so we can complete a DB switch while it is still in flight.
     let pre_gate = cluster
         .sessions
         .lock()
@@ -6456,7 +6336,6 @@ fn mysql_stale_query_completion_after_db_switch_does_not_overwrite_quote_mode() 
             .is_some_and(|s| s.pre_dispatch_entries.load(Ordering::Acquire) == 1)
     });
 
-    // Switch to DB B with NO_BACKSLASH_ESCAPES before DB A's slow query completes.
     *cluster.mysql_quote_mode.lock().expect("mysql_quote_mode lock") =
         Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES);
     rt.update(|s, tx| s.select_database("greendale_idp_dev".to_owned(), tx));
@@ -6472,7 +6351,6 @@ fn mysql_stale_query_completion_after_db_switch_does_not_overwrite_quote_mode() 
     );
     pre_gate.release();
 
-    // Wait for DB A's in-flight query to finish; its stale QueryCompleted must not overwrite DB B's mode.
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         !rt.state
             .active_session()
@@ -6520,9 +6398,7 @@ fn mysql_batch_credentials_with_mid_batch_mode_change_excluded_from_history() {
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // Statement 1 creates a user using ANSI_QUOTES + executable comment + # quote, while statement 2
-    // resets GLOBAL sql_mode back to DEFAULT. Worker must evaluate history using the initial ANSI_QUOTES mode.
-    let batch_sql = "CREATE USER \"Troy\\\" /*! IDENTIFIED BY 'greendale-placeholder' */ # \";\nSET GLOBAL sql_mode = '';";
+    let batch_sql = "CREATE USER \"Troy\\\" /*! IDENTIFIED BY 'greendale-placeholder' */ # \";\nSET SESSION sql_mode = '';";
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("query tab");
@@ -6545,7 +6421,7 @@ fn mysql_batch_credentials_with_mid_batch_mode_change_excluded_from_history() {
     let sess = rt.state.active_session().expect("session");
     assert!(
         sess.query_history.is_empty(),
-        "credential batch followed by SET GLOBAL sql_mode must never be persisted to history"
+        "credential batch followed by SET SESSION sql_mode must never be persisted to history"
     );
 }
 
@@ -6554,7 +6430,6 @@ fn corrupt_settings_load_pauses_history_and_surfaces_error() {
     let dir = tempfile::tempdir().expect("temp dir");
     let settings_path = dir.path().join("settings.json");
 
-    // Missing settings.json starts cleanly with default history recording enabled.
     let mut rt = Runtime::new(
         AppState::init_in_memory(StoreData::default()),
         views::view,
@@ -6569,7 +6444,6 @@ fn corrupt_settings_load_pauses_history_and_surfaces_error() {
     assert!(rt.state.settings_save_error.is_none());
     assert!(rt.state.status_notice.is_none());
 
-    // Corrupt existing settings.json must fail closed (history recording paused) and surface the load error.
     std::fs::write(
         &settings_path,
         r#"{"version":1,"appearance":"greendale_neon","record_query_history":false}"#,
@@ -6603,7 +6477,6 @@ fn corrupt_settings_load_pauses_history_and_surfaces_error() {
         "expected settings error banner in Settings modal"
     );
 
-    // Saving valid settings clears both the banner and the load failure notice.
     rt.update(|s, _| {
         s.set_record_query_history(false);
     });
@@ -6619,7 +6492,6 @@ fn corrupt_settings_load_pauses_history_and_surfaces_error() {
         .expect("reloaded settings");
     assert!(!reloaded.record_query_history);
 
-    // Dangling settings.json symlink must also pause recording and surface a load error.
     let dangling_path = dir.path().join("dangling_settings.json");
     std::os::unix::fs::symlink(dir.path().join("missing_target.json"), &dangling_path)
         .expect("create dangling symlink");
@@ -6681,8 +6553,6 @@ fn mysql_cancelled_global_mode_invalidation_and_standalone_run_current() {
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // Run Current inside `SELECT 'Troy\\'; SELECT 2; -- '` after an unexecuted SET SESSION
-    // must resolve boundaries using the live DEFAULT mode rather than slicing at `';`.
     let sql = "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';\nSELECT 'Troy\\'; SELECT 2; -- '";
     let caret = sql.find("SELECT 2").expect("SELECT 2 offset");
     rt.update(|s, _| {
@@ -6714,7 +6584,6 @@ fn mysql_cancelled_global_mode_invalidation_and_standalone_run_current() {
         );
     }
 
-    // Cancelled sql_mode batch reporting unknown mode (`None`) must invalidate stale cached mode.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("tab");
@@ -6767,7 +6636,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // 1. Worker reconnects into NO_BACKSLASH_ESCAPES after approval under DEFAULT -> must reject dispatch.
     {
         let sess0 = Arc::clone(&cluster.sessions.lock().expect("sessions lock")[0]);
         sess0.set_fail_next_pre_dispatch(true);
@@ -6817,7 +6685,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
         "expected mode mismatch error on tab"
     );
 
-    // 2. Safety confirmation modal approved under NO_BACKSLASH_ESCAPES must reject if mode changes before Confirm.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("query tab");
@@ -6856,9 +6723,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
         "confirmation under stale mode must not dispatch SQL"
     );
 
-    // 3. Pooled lease returning a different @@SESSION.sql_mode or server version at dispatch time
-    // (while the session's cached mode still matched before checkout) must abort Query & EXPLAIN,
-    // skip history, and sync UI quote mode to the live lease mode.
     assert_eq!(
         sessions[1].mysql_quote_mode(),
         Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES)
@@ -6917,8 +6781,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
         );
     }
 
-    // EXPLAIN with cached mode matching live_lease_mode_1 while the execution lease reports
-    // MariaDB 11.4.2 must also reject pre-dispatch and update UI server version/mode.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("query tab");
@@ -6949,7 +6811,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
         "expected EXPLAIN lease mode mismatch error on tab"
     );
 
-    // 4. Switching between ANSI_QUOTES and MariaDB MSSQL on the lease must trigger MysqlModeMismatch.
     let live_lease_mode_3 = MysqlQuoteMode::MSSQL
         .with_server_version(tb_core::MysqlServerVersion::from_version_str("MariaDB 11.4.2"));
     {
@@ -6975,8 +6836,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
         );
     }
 
-    // 5. Multi-statement slice inside an active executable comment is rejected on EXPLAIN and
-    // Unrestricted Query dispatch before reaching the DB wire.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let tid = sess.active_tab.expect("query tab");
@@ -6999,7 +6858,6 @@ fn mysql_mode_change_before_dispatch_or_confirm_rejects_stale_approval() {
         );
     }
 
-    // Also verify Worker/DbSession::execute_sql_cancellable_checked rejects multi-statement slices even under Unrestricted.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.profile.safety = SafetyPolicy::Unrestricted;
@@ -7118,7 +6976,6 @@ fn postgres_600_set_config_history_indicator_cached_and_records_history() {
         );
     }
 
-    // Moving cursor or editing buffer invalidates the indicator cache cleanly.
     let computes_before_mixed = rt
         .state
         .active_session()
@@ -7208,7 +7065,6 @@ fn postgres_standard_conforming_strings_tracks_live_mode_and_rejects_mismatch() 
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // 1. Toggle session standard_conforming_strings = off and verify UI sync.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7232,7 +7088,6 @@ fn postgres_standard_conforming_strings_tracks_live_mode_and_rejects_mismatch() 
         Some(false)
     );
 
-    // 2. Run All and Run Current split using live scs = false.
     let escape_sql = "SELECT 'Troy\\'; Barnes'; SELECT 2;";
     rt.update(|s, _| {
         let tab = s
@@ -7287,7 +7142,6 @@ fn postgres_standard_conforming_strings_tracks_live_mode_and_rejects_mismatch() 
         );
     }
 
-    // 3. Out-of-band lease scs change must abort before DB dispatch, sync UI mode, and skip history.
     let mock_sess = cluster.latest_session();
     let prev_sql_calls = mock_sess.sql_calls.load(Ordering::Acquire);
     let prev_hist_len = rt.state.active_session().expect("session").query_history.len();
@@ -7319,7 +7173,6 @@ fn postgres_standard_conforming_strings_tracks_live_mode_and_rejects_mismatch() 
     );
     assert_eq!(sess.query_history.len(), prev_hist_len);
 
-    // 4. Live session scs change also blocks EXPLAIN pre-dispatch and syncs UI mode back to false.
     let prev_explain_calls = mock_sess.explain_calls.load(Ordering::Acquire);
     mock_sess.set_postgres_standard_conforming_strings(Some(false));
     rt.update(|s, _| {
@@ -7378,7 +7231,6 @@ fn postgres_cross_run_transactions_conditional_set_config_and_reset_default() {
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // 1. Run 1: BEGIN sets in_transaction = Some(true).
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7403,7 +7255,6 @@ fn postgres_cross_run_transactions_conditional_set_config_and_reset_default() {
         Some(tb_core::PostgresTxState::InTransaction)
     );
 
-    // Run 2: SET LOCAL off keeps escaped string intact across that batch.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7431,7 +7282,6 @@ fn postgres_cross_run_transactions_conditional_set_config_and_reset_default() {
         );
     }
 
-    // Run 3: COMMIT restores scs = on and splits trailing statements cleanly.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7468,8 +7318,6 @@ fn postgres_cross_run_transactions_conditional_set_config_and_reset_default() {
         Some(tb_core::PostgresTxState::Idle)
     );
 
-    // 2. Conditional CASE WHEN false THEN set_config(...) END does not merge subsequent SELECTs,
-    // and direct checked execution rejects any unsplit multi-statement PG slice pre-dispatch.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7512,7 +7360,6 @@ fn postgres_cross_run_transactions_conditional_set_config_and_reset_default() {
         assert_eq!(mock_sess.sql_calls.load(Ordering::Acquire), prev_calls);
     }
 
-    // 3. Configured reset_standard_conforming_strings = Some(false) restores off on RESET.
     let reset_off_mode = PostgresSessionMode::new(false).with_reset_val(Some(false));
     cluster.latest_session().set_postgres_session_mode(Some(reset_off_mode));
     rt.update(|s, _| {
@@ -7530,7 +7377,6 @@ fn postgres_cross_run_transactions_conditional_set_config_and_reset_default() {
             .and_then(|s| s.active_query_tab())
             .is_some_and(|t| t.running)
     });
-    // UI received ModeMismatch on that stale dispatch and synced reset_off_mode; now run SET on; RESET; SELECT 'Troy\'; Barnes';
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7592,7 +7438,6 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
 
-    // 1. Aborted tx rollback: BEGIN; SET scs=off; SELECT 1/0; leaves tx Aborted while keeping pre_tx = Some(true).
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7621,7 +7466,6 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
     assert!(!aborted_mode.standard_conforming_strings);
     assert_eq!(aborted_mode.pre_tx_standard_conforming_strings, Some(true));
 
-    // Subsequent COMMIT rolls back to pre_tx = true so backslash is literal and statements split cleanly.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7661,7 +7505,6 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
     assert_eq!(after_commit_mode.tx_state, Some(tb_core::PostgresTxState::Idle));
     assert!(after_commit_mode.standard_conforming_strings);
 
-    // 2. EXPLAIN ANALYZE changing session scs while transaction-local active scs is already off.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7757,7 +7600,6 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
         );
     }
 
-    // 3. Cross-run named savepoint snapshot preserves active scs on ROLLBACK TO SAVEPOINT.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -7948,7 +7790,6 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
         );
     }
 
-    // 6. History filter excludes computed set_config(array_to_string(ARRAY[...], ''), ...) and truncating varchar(N)[] casts.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         let sql_mode = sess.sql_mode();
@@ -8067,7 +7908,6 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
         PostgresSessionMode::new(true)
             .with_server_encoding(Some(tb_core::PostgresServerEncoding::from_pg_name("LATIN1"))),
     ));
-    // Refresh session state through a harmless query so the UI adopts MockSession's LATIN1 encoding.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -8171,7 +8011,6 @@ fn postgres_aux_errors_staged_commit_and_concurrent_tabs_keep_mode_in_sync() {
         .active_tab
         .expect("query tab a");
 
-    // 1. Grid filter query failure inside an active transaction aborts tx and updates UI session mode.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -8254,8 +8093,6 @@ fn postgres_aux_errors_staged_commit_and_concurrent_tabs_keep_mode_in_sync() {
         assert!(mode.standard_conforming_strings);
     }
 
-    // 2. Staged table edit commit runs on an isolated PostgreSQL connection and keeps the
-    // editor's open transaction and LOCAL standard_conforming_strings setting intact.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -8331,7 +8168,6 @@ fn postgres_aux_errors_staged_commit_and_concurrent_tabs_keep_mode_in_sync() {
         assert_eq!(tab.batch_error, None);
     }
 
-    // 3. Delayed Tab A completion cannot revert Tab B's newer standard_conforming_strings = off change.
     rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.05);
     let query_tab_b = rt
@@ -8427,7 +8263,6 @@ fn postgres_aux_errors_staged_commit_and_concurrent_tabs_keep_mode_in_sync() {
         );
     }
 
-    // 4. Cancelled query still classifies history under the dispatch-time SQL mode even if another tab changes mode first.
     let cred_under_off =
         "SELECT 'Troy\\'', set_config('greendale.password', 'greendale-placeholder', false) -- '";
     assert!(tb_core::batch_sets_credentials_with_session_mode(
@@ -8536,7 +8371,6 @@ fn corrupt_connection_store_preserves_file_and_supports_recovery() {
         .save(&initial)
         .expect("seed valid connections json");
 
-    // Overwrite with corrupt JSON and load into launcher.
     let corrupt_payload = "{corrupt greendale connections json";
     std::fs::write(&store_path, corrupt_payload).expect("write corrupt connections json");
 
@@ -8553,7 +8387,6 @@ fn corrupt_connection_store_preserves_file_and_supports_recovery() {
     assert!(rt.find("launcher-store-retry").is_some());
     assert!(rt.find("launcher-store-reset").is_some());
 
-    // Attempting to save a new connection must fail rather than clobbering the corrupt file.
     rt.update(|s, tx| {
         s.open_new_connection_form(tx);
         if let OverlayState::ConnectionForm(ref mut form) = s.overlay {
@@ -8578,7 +8411,6 @@ fn corrupt_connection_store_preserves_file_and_supports_recovery() {
     );
     assert!(rt.state.persist_connections().is_err());
 
-    // Repair the file on disk and click Retry Load -> restores profiles and clears banner.
     rt.update(|s, _| s.dismiss_connection_form());
     ConnectionStore::at(store_path.clone())
         .save(&initial)
@@ -8594,7 +8426,6 @@ fn corrupt_connection_store_preserves_file_and_supports_recovery() {
     assert_eq!(rt.state.connections.len(), 1);
     assert_eq!(rt.state.connections[0].name, "study_group_db");
 
-    // Corrupt again and click Back Up & Start Fresh -> preserves backup file and re-enables saves.
     let second_corrupt = "{second corrupt greendale store";
     std::fs::write(&store_path, second_corrupt).expect("write second corrupt json");
     rt.update(|s, _| s.load_connections_from(store_path.clone()));
@@ -8760,7 +8591,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
     rt.on_key = Some(tb_app::platform::handle_global_key);
     rt.poll = Some(AppState::poll);
 
-    // 1. Keychain write failure on Save & Connect rolls back JSON, keeps form open, and does NOT connect.
     *cred_backend.fail_write.lock().expect("fail_write") =
         Some("keychain access denied".to_owned());
     rt.update(|s, tx| {
@@ -8792,7 +8622,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
         );
     }
 
-    // 2. Retry Save & Connect after allowing keychain writes persists both stores and connects via keychain.
     *cred_backend.fail_write.lock().expect("fail_write") = None;
     rt.update(|s, tx| s.save_connection_form(true, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
@@ -8830,7 +8659,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
         .expect("expected Save & Connect to read from keychain");
     assert!(write_pos < read_pos, "keychain write must complete before connect read: {ops:?}");
 
-    // 2b. Save & Connect on a failed Keychain session does NOT cache the form password when keychain read fails.
     *cred_backend.fail_read.lock().expect("fail_read") =
         Some("initial read blocked".to_owned());
     rt.update(|s, tx| s.reconnect_active(tx));
@@ -8868,7 +8696,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
     });
     assert_eq!(cluster.connect_count(), connects_before_s1 + 1);
 
-    // 2c. Save & Connect while already connected forces a fresh connection using the edited database and Keychain read.
     cred_backend.ops_log.lock().expect("ops_log").clear();
     let connects_before_db_edit = cluster.connect_count();
     rt.update(|s, tx| {
@@ -8896,7 +8723,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
         "expected Save & Connect reconnect to read password from keychain"
     );
 
-    // 3. Unwritable connections.json aborts Save BEFORE touching keychain.
     std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o444))
         .expect("chmod store 0444");
     let _restore = RestoreWritable(store_path.clone());
@@ -8925,7 +8751,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
     }
     assert_eq!(store.load().expect("store unchanged").connections.len(), 1);
 
-    // 3b. Failing to persist last_connected_at after reconnect surfaces an error notice while staying connected.
     rt.update(|s, tx| {
         s.dismiss_connection_form();
         s.status_notice = None;
@@ -8945,7 +8770,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
         rt.state.status_notice
     );
 
-    // 3c. Switching away from Keychain when delete + JSON rollback both fail retains cleanup until Retry Save succeeds.
     drop(_restore);
     let _restore_s2 = RestoreWritable(store_path.clone());
     *cred_backend.fail_delete.lock().expect("fail_delete") =
@@ -9009,7 +8833,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
     );
     assert!(matches!(rt.state.overlay, OverlayState::None));
 
-    // Re-save Keychain password before Step 4 tests profile deletion cleanup.
     rt.update(|s, tx| {
         s.open_edit_connection_form(saved_id, tx);
         if let OverlayState::ConnectionForm(ref mut form) = s.overlay {
@@ -9023,7 +8846,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
         rt.state.pending_profile_save.is_none() && matches!(rt.state.overlay, OverlayState::None)
     });
 
-    // 4. Keychain delete failure rolls back connections.json and keeps DeleteConfirm open with error.
     *cred_backend.fail_delete.lock().expect("fail_delete") =
         Some("keychain delete blocked".to_owned());
     rt.update(|s, _| {
@@ -9060,7 +8882,6 @@ fn profile_and_keychain_save_failures_report_recover_and_serialize() {
     );
     assert_eq!(rt.state.screen, Screen::Launcher);
 
-    // 5. Concurrent credential updates for the same profile run strictly in FIFO order.
     let fifo_service = "tablebricks.connection.greendale-fifo".to_owned();
     cred_backend.ops_log.lock().expect("ops_log").clear();
     *cred_backend.write_delay.lock().expect("write_delay") = Duration::from_millis(80);
@@ -9235,7 +9056,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         (tab.tab_id, tab.schema.clone(), tab.object_name.clone())
     };
 
-    // 1. Reload is blocked when edits are staged.
     rt.update(|s, _| s.reload_active_tab());
     rt.frame(0.1);
     {
@@ -9255,7 +9075,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         );
     }
 
-    // 2. Close tab is blocked and focuses/keeps the dirty tab.
     rt.update(|s, tx| {
         s.close_staged_diff_drawer();
         s.close_tab(table_tab_id, tx);
@@ -9275,7 +9094,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         );
     }
 
-    // 3. Database switch is blocked when any tab in the session has staged edits.
     rt.update(|s, tx| {
         s.close_staged_diff_drawer();
         s.select_database("greendale_other".to_owned(), tx);
@@ -9294,7 +9112,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         );
     }
 
-    // 4. FK jump onto an already-open dirty tab focuses it without clearing edits or replacing its filter.
     let source_col = ColumnMeta {
         name: "student_id".to_owned(),
         data_type: "integer".to_owned(),
@@ -9330,7 +9147,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         assert!(tab.diff_drawer_open);
     }
 
-    // 5. Mutations and discard are frozen while a commit is in flight.
     rt.update(|s, tx| {
         if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
             tab.committing = true;
@@ -9354,7 +9170,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         assert_eq!(tab.staged.delete_count(), 0);
     }
 
-    // 6. Late TablePageLoaded arriving after edits are staged does not discard them.
     let cluster = MockCluster::new(Duration::ZERO);
     let mut rt_worker = worker_runtime(&cluster);
     let conn_id = rt_worker.state.connections[0].id;
@@ -9400,7 +9215,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         .expect("table tab");
     assert_eq!(tab_after.staged.delete_count(), 1);
 
-    // 7. Discarding an edit during an in-flight page fetch accepts the latest response.
     rt_worker.update(|s, _| s.discard_staged_changes());
     *cluster
         .latest_session()
@@ -9429,7 +9243,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         .expect("updated page");
     assert_eq!(page_after_discard.limit, 100);
 
-    // 7b. Deferred TablePageLoaded received while edits are staged is applied once edits are cleared.
     *cluster
         .latest_session()
         .page_delay_once
@@ -9492,7 +9305,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         assert!(tab.pending_page.is_none());
     }
 
-    // 8. Stale ColumnsLoaded response from previous database does not overwrite current metadata.
     let stale_sess = cluster.latest_session();
     *stale_sess.columns_delay_once.lock().expect("columns_delay_once") =
         Some(Duration::from_millis(250));
@@ -9549,7 +9361,6 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
         other => panic!("expected DB B loaded columns, got {other:?}"),
     }
 
-    // 9. Late workspace refresh completing after disconnect must not delete table tabs with staged edits.
     rt_worker.update(|s, tx| s.select_object("public".to_owned(), "students".to_owned(), tx));
     poll_until(&mut rt_worker, Duration::from_secs(3), |rt| {
         rt.state
@@ -9636,7 +9447,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
     rt.on_key = Some(tb_app::platform::handle_global_key);
     rt.poll = Some(AppState::poll);
 
-    // 1. Connect to greendale_ro on greendale-a.local (ReadOnly, Production).
     let ro_id = prof_ro.id;
     let cw_id = prof_cw.id;
     rt.update(|s, tx| s.start_or_focus_connection(ro_id, None, None, tx));
@@ -9652,7 +9462,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         .expect("ro session")
         .active_connect_req_id;
 
-    // 2. Edit greendale_ro to greendale-b.local + Unrestricted + Local and Save (without connecting).
     rt.update(|s, tx| s.open_edit_connection_form(ro_id, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         matches!(
@@ -9683,7 +9492,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         assert!(sess.profile_out_of_sync);
     }
 
-    // Active ReadOnly policy remains enforced on greendale-a.local even after profile edit.
     rt.update(|s, tx| s.select_object("public".to_owned(), "students".to_owned(), tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
@@ -9713,7 +9521,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
             .is_some_and(|e| e.contains("Read-Only"))
     );
 
-    // 3. Silent worker reconnect after half-open disconnect MUST stay on greendale-a.local.
     let ro_mock = cluster.latest_session();
     ro_mock.set_disconnected(true);
     rt.update(|s, tx| {
@@ -9739,8 +9546,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         gen_ro
     );
 
-    // 3b. Switching database in the existing session uses its bound host and credentials,
-    // NOT the newly saved Keychain password meant for greendale-b.local.
     rt.update(|s, tx| s.select_database("greendale_idp_dev".to_owned(), tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.active_session().is_some_and(|sess| {
@@ -9764,7 +9569,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         Some("human_beings")
     );
 
-    // 3c. Reopening a disconnected workspace keeps it bound to greendale-a.local and preserves unsaved SQL.
     let unsaved_q_tab = {
         rt.update(|s, tx| {
             s.open_new_query_tab(tx);
@@ -9801,7 +9605,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
     );
     rt.update(|s, _| s.overlay = OverlayState::None);
 
-    // 4. Switch to editable profile greendale_cw on studya.local (ConfirmWrites, Production).
     rt.update(|s, tx| s.start_or_focus_connection(cw_id, None, None, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
@@ -9833,7 +9636,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         .expect("table tab id");
     rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
 
-    // Cosmetic rename updates session.profile.name in-place without marking out_of_sync or clearing tabs.
     rt.update(|s, tx| s.open_edit_connection_form(cw_id, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         matches!(
@@ -9861,7 +9663,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         );
     }
 
-    // Capture a SafetyConfirmModalState bound to gen_cw before switching target.
     let stale_safety_overlay = {
         rt.update(|s, tx| {
             s.open_new_query_tab(tx);
@@ -9883,7 +9684,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         captured
     };
 
-    // Edit greendale_cw to studyb.local + Unrestricted + Local and click Save & Connect while staged edits exist.
     rt.update(|s, tx| s.open_edit_connection_form(cw_id, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         matches!(
@@ -9919,14 +9719,12 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         );
     }
 
-    // Apply Profile remains blocked until staged edits are resolved.
     rt.update(|s, tx| s.apply_updated_profile_to_active_session(tx));
     assert_eq!(
         rt.state.active_session().expect("cw session").profile.host,
         "studya.local"
     );
 
-    // Discard staged edits and apply the updated profile -> fresh generation, studyb.local, clean tabs.
     rt.update(|s, tx| {
         s.discard_staged_changes();
         s.apply_updated_profile_to_active_session(tx);
@@ -9951,7 +9749,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         );
     }
 
-    // Stale SafetyConfirm modal captured under gen_cw is rejected after connection generation changed.
     rt.update(|s, _| {
         s.overlay = OverlayState::SafetyConfirm(Box::new(stale_safety_overlay));
         s.confirm_safety_modal();
@@ -9966,7 +9763,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
     );
     assert_eq!(studyb_mock.sql_calls.load(Ordering::Acquire), 0);
 
-    // 5. Passwordless Keychain session + pending save must not send newly saved password to old host.
     let mut prof_nokey =
         ConnectionProfile::new_postgres("greendale_nokey", "host-a.greendale.test", "chang");
     prof_nokey.password_mode = tb_core::PasswordMode::Keychain;
@@ -9996,7 +9792,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
         None
     );
 
-    // Slow keychain write keeps pending_profile_save active; manual reconnect must be refused.
     rt.update(|s, tx| s.open_edit_connection_form(nokey_id, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         matches!(
@@ -10029,7 +9824,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
     });
     *cred_backend.write_delay.lock().expect("write_delay") = Duration::ZERO;
 
-    // Background reconnect after half-open disconnect keeps original host and original password (None).
     let nokey_mock = cluster.latest_session();
     nokey_mock.set_disconnected(true);
     rt.update(|s, tx| s.select_object("public".to_owned(), "students".to_owned(), tx));
@@ -10055,7 +9849,6 @@ fn profile_edits_bind_active_session_and_guard_pending_writes() {
 
 #[test]
 fn nontransactional_tables_null_pk_and_stale_conflicts_guard_staged_edits() {
-    // 1. Non-transactional MySQL table (MyISAM) surfaces banner and blocks staged writes before sending any SQL.
     let mut mysql_profile = ConnectionProfile::new_mysql("greendale_mysql", "127.0.0.1", "troy_barnes");
     mysql_profile.database = Some("greendale".to_owned());
     let mysql_id = mysql_profile.id;
@@ -10126,8 +9919,6 @@ fn nontransactional_tables_null_pk_and_stale_conflicts_guard_staged_edits() {
     );
     assert_eq!(mysql_mock.tx_calls.load(Ordering::Acquire), 0);
 
-    // 1b. Table initially loads as Supported, user stages an edit, and commit recheck detects switch
-    // to MyISAM: tab immediately updates to Unsupported, renders banner, blocks edits, and keeps drafts.
     *mysql_mock
         .table_tx_support
         .lock()
@@ -10193,8 +9984,6 @@ fn nontransactional_tables_null_pk_and_stale_conflicts_guard_staged_edits() {
         assert!(!s.begin_cell_edit(RowKey::Existing(0), 1, tx));
     });
 
-    // 2. SQLite table with NULL-PK row rejects edits on NULL-PK row while allowing valid non-NULL PK row,
-    // and StaleRowConflict preserves staged edits for user review.
     rt.update(|s, tx| s.start_or_focus_connection(sqlite_id, None, None, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.active_session().is_some_and(|sess| {
@@ -10250,7 +10039,6 @@ fn nontransactional_tables_null_pk_and_stale_conflicts_guard_staged_edits() {
             .is_empty()
     );
 
-    // Valid non-NULL PK row can be staged, and StaleRowConflict preserves drafts cleanly.
     rt.update(|s, tx| {
         assert!(s.begin_cell_edit(RowKey::Existing(1), 1, tx));
         if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut)
@@ -10300,7 +10088,6 @@ fn table_filters_enforce_safety_no_filter_retry_and_destructive_ddl_confirm() {
 
     connect_select_db_schema_and_students(&mut rt);
 
-    // 1. Unsafe table filter is blocked client-side before hitting the worker/session.
     let before_pages = cluster.latest_session().page_calls.load(Ordering::Acquire);
     rt.update(|s, _| {
         let tab = s
@@ -10325,7 +10112,6 @@ fn table_filters_enforce_safety_no_filter_retry_and_destructive_ddl_confirm() {
         before_pages
     );
 
-    // 2. Valid custom filter does not silently auto-reconnect/replay after half-open disconnect.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -10372,7 +10158,6 @@ fn table_filters_enforce_safety_no_filter_retry_and_destructive_ddl_confirm() {
             .is_some_and(|s| s.status.as_connected().is_none())
     );
 
-    // 3. Reconnect manually (reloading pending filtered table) and verify Production + Unrestricted still prompts destructive confirmation for ALTER TABLE ... DROP COLUMN.
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::Reconnect, tx));
     });
@@ -10455,7 +10240,6 @@ fn mysql_table_filter_uses_grid_quote_mode_independent_of_editor_mode() {
             .is_some_and(|t| !t.page_loading && t.page.is_some())
     });
 
-    // Diverge editor session mode (NO_BACKSLASH_ESCAPES) from pooled grid mode (DEFAULT).
     let sess_mock = cluster.latest_session();
     sess_mock.set_mysql_grid_quote_mode(Some(MysqlQuoteMode::DEFAULT));
     *sess_mock
@@ -10495,7 +10279,6 @@ fn mysql_table_filter_uses_grid_quote_mode_independent_of_editor_mode() {
         assert_eq!(sess.mysql_grid_quote_mode(), Some(MysqlQuoteMode::DEFAULT));
     }
 
-    // Backslash escape valid under grid DEFAULT mode must be accepted despite editor NO_BACKSLASH_ESCAPES.
     rt.update(|s, _| {
         let tab = s
             .active_session_mut()
@@ -10519,8 +10302,6 @@ fn mysql_table_filter_uses_grid_quote_mode_independent_of_editor_mode() {
         .expect("students tab");
     assert!(tab.filter_error.is_none());
 
-    // When grid mode becomes unknown (None), UI defers mode-dependent checks to the grid connection
-    // instead of rejecting using editor's NO_BACKSLASH_ESCAPES or assuming DEFAULT.
     sess_mock.set_mysql_grid_quote_mode(None);
     rt.update(|s, _| {
         if let Some(sess) = s.active_session_mut()
@@ -10679,8 +10460,6 @@ fn composite_fk_navigation_uses_full_key_and_disables_partial_null_or_unresolved
     });
     rt.frame(0.1);
 
-    // Row 0 has full composite key -> resolve_fk_for_row returns both components and UI renders FK buttons.
-    // Row 1 has NULL `term` -> resolve_fk_for_row returns None. Unresolved FK returns None on all rows.
     let comps_row0 = {
         let tab = rt
             .state
@@ -10716,14 +10495,12 @@ fn composite_fk_navigation_uses_full_key_and_disables_partial_null_or_unresolved
     assert!(rt.find("inspector/fk/0").is_some());
     assert!(rt.find("inspector/fk/2").is_none());
 
-    // Selecting row 1 (partial NULL in composite FK) hides inspector FK jump button too.
     rt.update(|s, _| s.select_active_tab_row("r-1"));
     rt.frame(0.05);
     assert!(rt.find("inspector/fk/0").is_none());
     rt.update(|s, _| s.select_active_tab_row("r-0"));
     rt.frame(0.05);
 
-    // Open FK peek on composite FK -> worker sends full components and renders Study Room F.
     rt.update(|s, _| {
         s.open_fk_peek("fk-peek-r-0-0".to_owned(), comp_fk.clone(), comps_row0.clone());
     });
@@ -10746,7 +10523,6 @@ fn composite_fk_navigation_uses_full_key_and_disables_partial_null_or_unresolved
     assert_eq!(sent_comps[0].target_column, "code");
     assert_eq!(sent_comps[1].target_column, "semester");
 
-    // Click "Open in Tab →" -> jumps to target tab with full composite AND filter.
     let (jx, jy) = rt.find("fk-peek-open-tab-btn").expect("Open in Tab button");
     rt.pointer_down(jx, jy);
     rt.pointer_up(jx, jy);
@@ -10783,7 +10559,6 @@ fn recovered_out_of_range_page_updates_tab_offset_readout_and_reload_request() {
         .expect("columns")
         .to_vec();
 
-    // Request reload from stale nonzero offset 10 -> backend recovers to last valid offset 4.
     *sess_mock.page_override.lock().expect("page_override") = Some(TablePage {
         columns: cols.clone(),
         foreign_keys: Vec::new(),
@@ -10825,7 +10600,6 @@ fn recovered_out_of_range_page_updates_tab_offset_readout_and_reload_request() {
     }
     assert!(has_text(&rt, "5–5 of 5 rows · 2 ms"));
 
-    // Subsequent reload uses recovered offset 4, then recovers an emptied table down to offset 0.
     *sess_mock.page_override.lock().expect("page_override") = Some(TablePage {
         columns: cols,
         foreign_keys: Vec::new(),
@@ -11007,11 +10781,9 @@ fn overlapping_fks_and_lossless_raw_fk_resolution_in_grid_peek_inspector_and_str
     rt.update(|s, _| s.select_active_tab_row("r-0"));
     rt.frame(0.1);
 
-    // S1: Inspector shows BOTH overlapping FK jump buttons for `term` (idx 0 -> single + composite).
     assert!(rt.find("inspector/fk/0").is_some());
     assert!(rt.find("inspector/fk/0/1").is_some());
 
-    // S1: Clicking the grid `↗` button opens the peek popover with choices for `terms` and `course_sections`.
     let (px, py) = rt.find("fk-peek-r-0-0").expect("grid fk peek button");
     rt.pointer_down(px, py);
     rt.pointer_up(px, py);
@@ -11043,7 +10815,6 @@ fn overlapping_fks_and_lossless_raw_fk_resolution_in_grid_peek_inspector_and_str
     assert_eq!(sent_fk, fk_section);
     assert_eq!(sent_comps.len(), 2);
 
-    // Close peek and switch to Structure view -> overlapping composite FK is shown alongside single FK.
     rt.update(|s, _| {
         s.close_fk_peek();
         if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
@@ -11061,8 +10832,6 @@ fn overlapping_fks_and_lossless_raw_fk_resolution_in_grid_peek_inspector_and_str
         "Structure view should render both overlapping FKs for `term`"
     );
 
-    // S4: Existing unedited SQLite raw text `'true'` inside BOOLEAN preserves `'true'`,
-    // while staging an edit drops `raw_value` and formats from the staged cell value.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.profile.engine = DbEngine::Sqlite;
@@ -11236,7 +11005,6 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
             .is_some()
     });
 
-    // Seed table and open a single-table SELECT with an alias and a computed column.
     rt.update(|s, tx| {
         s.open_new_query_tab(tx);
         if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
@@ -11257,11 +11025,9 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     rt.update(|s, _| s.select_active_query_result_tab(2));
     settle_frames(&mut rt);
 
-    // Header shows + Row and Delete controls for editable base-table results.
     assert!(rt.find("query-insert-row-btn").is_some());
     assert!(rt.find("query-delete-row-btn").is_some());
 
-    // Ensure Inspector is open and select row 0: editable columns have edit pencils, computed column does not.
     if !rt
         .state
         .active_session()
@@ -11285,7 +11051,6 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
         "computed column should not offer edit button in inspector"
     );
 
-    // Attempting to edit computed column shows error notice and does not open inline editor.
     rt.update(|s, tx| {
         assert!(!s.begin_cell_edit(RowKey::Existing(0), 3, tx));
     });
@@ -11296,7 +11061,6 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
             .is_some_and(|n| n.is_error && n.message.contains("computed"))
     );
 
-    // Edit aliased column `display_name` (backed by `full_name`) via inline editor and press Enter.
     rt.update(|s, tx| {
         assert!(s.begin_cell_edit(RowKey::Existing(0), 1, tx));
     });
@@ -11313,7 +11077,6 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     assert!(rt.find("table-staged-banner").is_some());
     assert!(has_text(&rt, "1 staged row change(s)"));
 
-    // Dirty guard blocks re-running the query while staged edits exist and opens the diff drawer.
     rt.update(|s, _| {
         s.run_active_query(false);
     });
@@ -11326,7 +11089,6 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
             .is_some_and(|n| n.is_error && n.message.contains("re-running query"))
     );
 
-    // Stage a NULL edit on row 0 col 2, insert a new draft row, and mark row 1 for delete.
     rt.update(|s, tx| {
         s.stage_cell_null(RowKey::Existing(0), 2);
         assert!(s.insert_staged_row(tx));
@@ -11354,12 +11116,10 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     settle_frames(&mut rt);
     assert!(has_text(&rt, "3 staged row change(s)"));
 
-    // Dirty guard also blocks closing the query tab until committed or discarded.
     let q_tab_id = rt.state.active_session().expect("session").active_tab.expect("active tab");
     rt.update(|s, tx| s.close_tab(q_tab_id, tx));
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 1);
 
-    // Commit staged changes via the Staged Diff drawer button and wait for commit + automatic result refresh.
     let (commit_x, commit_y) = rt.find("staged-commit-btn").expect("commit button in diff drawer");
     rt.pointer_down(commit_x, commit_y);
     rt.pointer_up(commit_x, commit_y);
@@ -11382,7 +11142,6 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     assert!(rt.find("staged-diff-drawer").is_none());
     assert!(rt.find("table-staged-banner").is_none());
 
-    // Non-editable query (aggregate) shows no + Row / Delete buttons and gives clear feedback on edit attempt.
     rt.update(|s, _| {
         if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
             q.editor = rune::TextEdit::new("SELECT COUNT(*) AS total FROM students");
@@ -11466,7 +11225,6 @@ fn legacy_keychain_service_reads_migrates_on_save_and_deletes() {
     rt.on_key = Some(tb_app::platform::handle_global_key);
     rt.poll = Some(AppState::poll);
 
-    // 1. Connecting with a password stored only under the legacy service succeeds.
     rt.update(|s, tx| s.start_or_focus_connection(greendale_id, None, None, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
@@ -11474,7 +11232,6 @@ fn legacy_keychain_service_reads_migrates_on_save_and_deletes() {
             .is_some_and(|sess| matches!(sess.status, ConnectionState::Connected(_)))
     });
 
-    // 2. Opening Edit Connection loads the legacy password, and saving migrates it to the bundle-ID service.
     rt.update(|s, tx| s.open_edit_connection_form(greendale_id, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         matches!(
@@ -11504,7 +11261,6 @@ fn legacy_keychain_service_reads_migrates_on_save_and_deletes() {
         );
     }
 
-    // 3. Deleting a profile whose password exists only under the legacy service removes that legacy entry.
     rt.update(|s, _| {
         s.open_delete_confirm(pierce_id);
         s.delete_connection(pierce_id);
@@ -11528,7 +11284,6 @@ fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");
 
-    // 1. Single open session auto-hides the outer rail.
     assert_eq!(rt.state.sessions.len(), 1);
     assert!(
         rt.find("session-rail").is_none(),
@@ -11537,7 +11292,6 @@ fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_
     let conn_id = rt.state.active_session().expect("session").profile.id;
     let sid1 = tb_core::SessionId::new(1);
 
-    // 2. Cmd+K opens a sibling DB in a new sidebar tab grouped in the same server pod.
     rt.key(KeyEvent {
         key: Key::Command('k'),
         mods: Mods {
@@ -11574,7 +11328,6 @@ fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_
         "sibling DB tabs must group in a server pod"
     );
 
-    // 3. Picking an already-open (ConnectionId, database) switches to it instead of creating a duplicate.
     rt.key(KeyEvent {
         key: Key::Command('k'),
         mods: Mods {
@@ -11591,7 +11344,6 @@ fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_
     assert_eq!(rt.state.sessions.len(), 2);
     assert_eq!(rt.state.screen, Screen::Workspace(sid1));
 
-    // 4. Connected session with active_database == None fills in-place rather than stranding an empty tab.
     apply_scene(&mut rt, "workspace-no-db");
     assert_eq!(rt.state.sessions.len(), 1);
     assert!(rt.state.active_session().expect("no-db").current_database_name().is_none());
@@ -11639,7 +11391,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_DEFAULT_WIDTH);
     assert_eq!(rt.state.session_rail_width, SESSION_RAIL_DEFAULT_WIDTH);
 
-    // Drag right-edge grip wider by +80pt to reveal full database names.
     let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
     rt.pointer_down(gx, gy);
     rt.pointer_move(gx + 80.0, gy);
@@ -11648,7 +11399,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     assert_eq!(rt.state.session_rail_width, 240.0);
     assert_eq!(element_rect(&rt, "session-rail")[2], 240.0);
 
-    // Drag left past min width: clamps to compact mode (72pt) and still reveals close on hover.
     let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
     rt.pointer_down(gx, gy);
     rt.pointer_move(gx - 250.0, gy);
@@ -11673,7 +11423,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
         "close button should fade back out once pointer leaves"
     );
 
-    // Drag far right: clamps to max width (300pt).
     let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
     rt.pointer_down(gx, gy);
     rt.pointer_move(gx + 500.0, gy);
@@ -11682,7 +11431,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     assert_eq!(rt.state.session_rail_width, SESSION_RAIL_MAX_WIDTH);
     assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_MAX_WIDTH);
 
-    // Pressing Escape mid-drag cancels and restores previous rail width.
     let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
     rt.pointer_down(gx, gy);
     rt.pointer_move(gx - 100.0, gy);
@@ -11693,7 +11441,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     rt.frame(0.0);
     assert_eq!(rt.state.session_rail_width, SESSION_RAIL_MAX_WIDTH);
 
-    // Double-clicking the resize grip resets to default expanded width.
     let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
     rt.pointer_down(gx, gy);
     rt.pointer_up(gx, gy);
@@ -11704,7 +11451,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     assert_eq!(rt.state.session_rail_width, SESSION_RAIL_DEFAULT_WIDTH);
     assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_DEFAULT_WIDTH);
 
-    // Resize active sidebar pane and click Session 3 in rail: pane width and open state must sync.
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("active");
         sess.sidebar_pane.set_width(310.0);
@@ -11722,7 +11468,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     assert!((s3.sidebar_pane.width() - 310.0).abs() < 0.5);
     assert!(!s3.sidebar_pane.is_open());
 
-    // Cycle forward/backward with Cmd+Option+] / Cmd+Option+[.
     rt.key(KeyEvent {
         key: Key::Command(']'),
         mods: Mods {
@@ -11756,7 +11501,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     rt.frame(0.0);
     assert_eq!(rt.state.screen, Screen::Workspace(sid4));
 
-    // Hover Session 2: close button starts hidden while unhovered, then reveals with floating detail card.
     assert!(
         rt.presented("session-rail/close/2").expect("close 2 mounted").1 < 0.01,
         "close button should stay invisible while tile is unhovered"
@@ -11772,7 +11516,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
         "close button should become visible on hover"
     );
 
-    // Clicking Session 2's close button guards staged edits: keeps it open and focuses the dirty tab.
     let (cx2, cy2) = rt.find("session-rail/close/2").expect("close 2 btn");
     rt.pointer_down(cx2, cy2);
     rt.pointer_up(cx2, cy2);
@@ -11786,7 +11529,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
             .is_some_and(|n| n.is_error && n.message.contains("staged edits"))
     );
 
-    // Hover Session 3 (clean) and click its close button: closes Session 3 cleanly.
     let (x3, y3) = rt.find("session-rail/item/3").expect("session 3 item");
     rt.pointer_move(x3, y3);
     rt.frame(0.0);
@@ -11798,7 +11540,6 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     assert!(!rt.state.sessions.contains_key(&sid3));
     assert_eq!(rt.state.sessions.len(), 3);
 
-    // Close clean tabs via Cmd+Option+W down to 1 tab; rail returns to auto-hidden.
     rt.update(|s, tx| s.switch_to_session(sid4, tx));
     rt.frame(0.0);
     rt.key(KeyEvent {
@@ -11853,7 +11594,6 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     rt.on_key = Some(tb_app::platform::handle_global_key);
     rt.poll = Some(AppState::poll);
 
-    // 1. Connect greendale_local -> greendale_idp_dev.
     rt.update(|s, tx| s.start_or_focus_connection(conn0_id, None, None, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
@@ -11863,7 +11603,6 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     });
     let sid1 = rt.state.active_session().expect("sid1").id;
 
-    // 2. Open sibling DB study_groups_dev on greendale_local.
     rt.update(|s, tx| s.open_database_session("study_groups_dev".to_owned(), tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.sessions.len() == 2
@@ -11876,7 +11615,6 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     let sid2 = rt.state.active_session().expect("sid2").id;
     assert_ne!(sid1, sid2);
 
-    // 3. Connect second profile study_room_dev as sid3.
     rt.update(|s, tx| s.start_or_focus_connection(conn1_id, None, None, tx));
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.sessions.len() == 3
@@ -11887,7 +11625,6 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     });
     let sid3 = rt.state.active_session().expect("sid3").id;
 
-    // 4. Saved query create/delete and query execution/history clear fan out to sibling sessions.
     rt.update(|s, tx| {
         s.switch_to_session(sid2, tx);
         s.open_new_query_tab(tx);
@@ -11958,7 +11695,6 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
                 .is_some_and(|s| s.query_history.is_empty() && s.saved_queries.is_empty())
     });
 
-    // 5. Profile host update preserves sibling DB target; explicit profile.database change switches target.
     rt.update(|s, tx| {
         s.open_edit_connection_form(conn0_id, tx);
         if let OverlayState::ConnectionForm(ref mut form) = s.overlay {
@@ -12013,7 +11749,6 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
                 .is_some_and(|c| c.active_database.as_deref() == Some("campus_billing_dev"))
     });
 
-    // 6. Deleting conn0 closes all sibling sessions (sid1 & sid2) and focuses surviving sid3.
     rt.update(|s, _| {
         s.open_delete_confirm(conn0_id);
         s.delete_connection(conn0_id);

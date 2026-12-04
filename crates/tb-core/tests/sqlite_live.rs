@@ -93,14 +93,12 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
 
     let rt = Runtime::new().expect("create tokio runtime");
     rt.block_on(async {
-        // Missing file must return ConnectionFailed and MUST NOT create a new empty file.
         let missing_path = dir.path().join("does_not_exist.db");
         let missing_profile = ConnectionProfile::new_sqlite("Missing", &missing_path);
         let missing_err = connect_session(&missing_profile, None, None).await;
         assert!(matches!(missing_err, Err(DbError::ConnectionFailed(_))));
         assert!(!missing_path.exists(), "missing SQLite file must not be auto-created");
 
-        // test_connection & connect_session dispatch
         let profile = ConnectionProfile::new_sqlite("Greendale", &db_path);
         let info = test_connection(&profile, None)
             .await
@@ -129,18 +127,15 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(init_logs.len(), 1);
         session.ping().await.expect("ping succeeds");
 
-        // list_databases
         let (dbs, _) = session.list_databases().await.expect("list_databases");
         assert_eq!(dbs.len(), 1);
         assert_eq!(dbs[0].name, "greendale.sqlite3");
         assert!(dbs[0].owner.is_empty());
         assert!(dbs[0].size_bytes.is_some_and(|sz| sz > 0));
 
-        // list_schemas (main initially)
         let (schemas, _) = session.list_schemas().await.expect("list_schemas");
         assert_eq!(schemas.first().map(|s| (s.name.as_str(), s.is_system)), Some(("main", false)));
 
-        // list_objects excludes sqlite_sequence from AUTOINCREMENT
         let (objects, _) = session.list_objects("main").await.expect("list_objects");
         let obj_summary: Vec<_> = objects.iter().map(|o| (o.name.as_str(), o.kind)).collect();
         assert_eq!(
@@ -154,7 +149,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             ]
         );
 
-        // list_columns
         let (cols, _) = session.list_columns("main", "students").await.expect("list_columns");
         assert_eq!(cols.len(), 13);
         assert_eq!(cols[0].name, "student_id");
@@ -164,7 +158,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(cols[3].name, "email");
         assert!(cols[3].nullable);
 
-        // fetch_table_page: page 1 (limit 2, offset 0) -> COUNT(*) exact total = 4
         let (page1, page1_logs) = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -179,13 +172,12 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             })
             .await
             .expect("fetch page 1");
-        assert_eq!(page1_logs.len(), 2); // SELECT + COUNT(*)
+        assert_eq!(page1_logs.len(), 2);
         assert_eq!(page1.rows.len(), 2);
         assert!(page1.has_more);
         assert!(page1.total_is_exact);
         assert_eq!(page1.total_rows_estimate, Some(4));
 
-        // Verify typed CellValues on Troy Barnes (row 0) and Abed Nadir (row 1)
         assert_eq!(page1.rows[0][0], CellValue::Int(1));
         assert!(matches!(page1.rows[0][1], CellValue::Uuid(_)));
         assert_eq!(page1.rows[0][2], CellValue::Text("Troy Barnes".to_owned()));
@@ -199,11 +191,9 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(page1.rows[0][10], CellValue::Time("14:30:00".to_owned()));
         assert!(matches!(page1.rows[0][11], CellValue::Timestamp { utc: Some(_), .. }));
 
-        // Abed has NULL email and text 'true' boolean
         assert_eq!(page1.rows[1][3], CellValue::Null);
         assert_eq!(page1.rows[1][4], CellValue::Bool(true));
 
-        // Page 2 (limit 2, offset 2) -> !has_more, exact total = 4
         let (page2, page2_logs) = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -223,7 +213,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert!(!page2.has_more);
         assert!(page2.total_is_exact);
         assert_eq!(page2.total_rows_estimate, Some(4));
-        // Annie has empty string email, naive datetime (utc: None)
         assert_eq!(page2.rows[0][3], CellValue::Text(String::new()));
         assert_eq!(
             page2.rows[0][11],
@@ -232,12 +221,10 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
                 utc: None
             }
         );
-        // Jeff has enrolled = 0 -> Bool(false), NULL profile, empty blob
         assert_eq!(page2.rows[1][4], CellValue::Bool(false));
         assert_eq!(page2.rows[1][7], CellValue::Null);
         assert_eq!(page2.rows[1][8], CellValue::Bytes(Vec::new()));
 
-        // Filter + DESC sort
         let (filtered, _) = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -255,7 +242,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(filtered.rows.len(), 3);
         assert_eq!(filtered.rows[0][0], CellValue::Int(3));
 
-        // Unknown sort column rejected
         let bad_sort = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -271,7 +257,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             .await;
         assert!(matches!(bad_sort, Err(DbError::InvalidInput(_))));
 
-        // Syntax-broken WHERE filter rejected
         let bad_where = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -284,7 +269,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             .await;
         assert!(matches!(bad_where, Err(DbError::QueryFailed { .. })));
 
-        // Empty table columns handled cleanly
         let (missing_tbl_page, _) = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -300,7 +284,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert!(missing_tbl_page.rows.is_empty());
         assert!(!missing_tbl_page.has_more);
 
-        // describe_table on students (PK, single-col UNIQUE, implicit FK target col, indexes, DDL, row count)
         let (structure, _) = session
             .describe_table("main", "students")
             .await
@@ -321,7 +304,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert!(structure.stats.ddl.contains("CREATE TABLE students"));
         assert!(structure.stats.ddl.contains("CREATE INDEX idx_students_name"));
 
-        // describe_table on enrollments (composite unique index does NOT mark single columns as unique)
         let (enroll_struct, _) = session
             .describe_table("main", "enrollments")
             .await
@@ -332,7 +314,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(stu_fk.target_table, "students");
         assert_eq!(stu_fk.target_column(), Some("student_id"));
 
-        // describe_table on courses (TEXT PRIMARY KEY creates sqlite_autoindex with is_primary)
         let (courses_struct, _) = session
             .describe_table("main", "courses")
             .await
@@ -345,7 +326,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
                 .any(|i| i.is_primary && i.columns == ["course_code"])
         );
 
-        // describe_table on view
         let (view_struct, _) = session
             .describe_table("main", "active_students_view")
             .await
@@ -353,7 +333,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(view_struct.stats.estimated_rows, None);
         assert!(view_struct.stats.ddl.contains("CREATE VIEW active_students_view"));
 
-        // fetch_fk_row (text PK and int PK + NULL guard)
         let (group_peek, peek_log) = session
             .fetch_fk_row(
                 group_fk,
@@ -399,7 +378,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             .await;
         assert!(matches!(null_peek, Err(DbError::InvalidInput(_))));
 
-        // explain_sql: SCAN vs SEARCH with index
         let (scan_plan, scan_log) = session
             .explain_sql("SELECT * FROM students WHERE email = 'troy@greendale.edu'", false)
             .await
@@ -418,7 +396,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(search_plan.root.relation_name.as_deref(), Some("students"));
         assert_eq!(search_plan.root.index_name.as_deref(), Some("idx_students_name"));
 
-        // EXPLAIN QUERY PLAN run through execute_sql is also parseable by ExplainPlan::try_extract_from_result
         let (eqp_batch, _) = session
             .execute_sql(
                 &["EXPLAIN QUERY PLAN SELECT * FROM students WHERE full_name = 'Troy Barnes'".to_owned()],
@@ -430,11 +407,9 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             ExplainPlan::try_extract_from_result(&eqp_batch.results[0]).expect("extract sqlite EXPLAIN");
         assert_eq!(extracted_plan.root.node_type, "SEARCH");
 
-        // Empty transaction rejected cleanly
         let empty_tx_err = session.execute_transaction(&[]).await;
         assert!(matches!(empty_tx_err, Err(DbError::InvalidInput(_))));
 
-        // execute_sql: multi-statement batch + row_limit + inferred types + error stop
         let (batch, exec_logs) = session
             .execute_sql(
                 &[
@@ -453,7 +428,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(batch.results[1].columns[0].data_type, "integer");
         assert_eq!(batch.results[1].rows[0][0], CellValue::Int(4));
 
-        // execute_sql DML + error stopping batch
         let (dml_batch, _) = session
             .execute_sql(
                 &[
@@ -469,7 +443,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(dml_batch.results[0].rows_affected, Some(1));
         assert!(dml_batch.results[1].error.is_some());
 
-        // Staged edits transaction commit + rollback on error
         let mut staged = StagedChanges::new();
         staged.stage_cell_edit(
             0,
@@ -498,7 +471,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         staged.stage_insert_cell_edit(draft, 11, StagedCellValue::Literal("2026-11-21T10:00:00Z".to_owned()));
         staged.stage_insert_cell_edit(draft, 12, StagedCellValue::Literal("1".to_owned()));
 
-        // Refresh Jeff's row snapshot after earlier SQL UPDATE (student_id = 4) before staging delete
         let (page2_fresh, _) = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -555,7 +527,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
         assert_eq!(after_commit.rows[3][0], CellValue::Int(5));
         assert_eq!(after_commit.rows[3][2], CellValue::Text("Pierce Hawthorne".to_owned()));
 
-        // Transaction rollback on constraint violation (2nd statement violates PK)
         let rollback_err = session
             .execute_transaction(&[
                 "UPDATE \"main\".\"students\" SET \"full_name\" = 'Evil Troy' WHERE \"student_id\" = 1;".to_owned(),
@@ -580,7 +551,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             CellValue::Text("Troy 'T-Bone' Barnes".to_owned())
         );
 
-        // ReadOnly safety policy opens SQLite with SQLITE_OPEN_READ_ONLY
         let mut ro_profile = ConnectionProfile::new_sqlite("Greendale RO", &db_path);
         ro_profile.safety = SafetyPolicy::ReadOnly;
         let (ro_session, _) = connect_session(&ro_profile, None, None)
@@ -605,7 +575,6 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
             .await;
         assert!(matches!(ro_tx, Err(DbError::InvalidInput(_))));
 
-        // Live query cancellation via InterruptHandle
         let shared = Arc::clone(&session);
         let canceller = Arc::clone(&session);
         let cancel_task = tokio::spawn(async move {
@@ -696,7 +665,6 @@ fn live_sqlite_cancellation_is_scoped_to_matching_query() {
             .await
             .expect("create log table");
 
-        // 1. Cancelling a waiting Query B (key 102) MUST NOT interrupt running Query A (key 101).
         let long_sql_a = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 8000000) SELECT count(*) FROM c".to_owned();
         let flag_a = Arc::new(AtomicBool::new(false));
         let flag_b = Arc::new(AtomicBool::new(false));
@@ -736,7 +704,6 @@ fn live_sqlite_cancellation_is_scoped_to_matching_query() {
         assert!(!batch_a.cancelled, "query A must not be interrupted by cancelling query B");
         assert_eq!(batch_a.results[0].rows[0][0], CellValue::Int(8_000_000));
 
-        // 2. Cancelling active Query C (key 103) interrupts Query C cleanly without breaking subsequent queries.
         let long_sql_c = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500000000) SELECT count(*) FROM c".to_owned();
         let flag_c = Arc::new(AtomicBool::new(false));
         let sess_c = Arc::clone(&shared);
@@ -767,7 +734,6 @@ fn live_sqlite_cancellation_is_scoped_to_matching_query() {
         assert!(!batch_d.cancelled);
         assert_eq!(batch_d.results[0].rows[0][0], CellValue::Int(42));
 
-        // 3. Setting cancel_flag on queued Query E behind execute_transaction prevents E from running.
         let sess_tx = Arc::clone(&shared);
         let tx_task = tokio::spawn(async move {
             sess_tx
@@ -820,8 +786,6 @@ fn live_sqlite_cancellation_is_scoped_to_matching_query() {
             CellValue::Text("Annie Edison".to_owned())
         );
 
-        // 4. Dropping an unkeyed query future while running MUST keep conn_gate held until cleanup,
-        // so a subsequently queued & cancelled keyed INSERT still cancels cleanly without executing.
         let unkeyed_sess = Arc::clone(&shared);
         let unkeyed_handle = tokio::spawn(async move {
             let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 6000000) SELECT count(*) FROM c".to_owned();
@@ -881,7 +845,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             .await
             .expect("connect sqlite");
 
-        // 1. NULL PK rows in ordinary SQLite table must be rejected instead of corrupting sibling NULL rows.
         session
             .execute_sql(
                 &[
@@ -935,8 +898,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             Err(tb_core::StagingError::NullPrimaryKey { .. })
         ));
 
-        // 2. Boolean-declared PK with mixed SQLite storage classes (Integer 1 vs Text 'true') decodes
-        // both to CellValue::Bool(true), so raw identity binding must update/delete ONLY the selected row.
         session
             .execute_sql(
                 &[
@@ -1050,7 +1011,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             vec![CellValue::Text("integer".to_owned()), CellValue::Text("troy_int".to_owned())]
         );
 
-        // 3. Optimistic concurrency rejects stale update and stale delete and rolls back whole batch.
         session
             .execute_sql(
                 &[
@@ -1091,7 +1051,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             .build_commit_batch(DbEngine::Sqlite, "main", "roster", &roster_page.columns)
             .expect("build stale update batch");
 
-        // Another connection mutates a non-edited column (`note`) concurrently!
         session
             .execute_sql(
                 &["UPDATE roster SET note = 'concurrent_edit' WHERE id = 1".to_owned()],
@@ -1120,7 +1079,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             ]
         );
 
-        // Concurrent delete before staged delete must fail with StaleRowConflict (not 0 rows ok).
         let mut stale_del = StagedChanges::new();
         stale_del.toggle_delete_row_with_raw(1, &roster_page.rows[1], roster_page.raw_row(1));
         let stale_del_batch = stale_del
@@ -1136,8 +1094,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             "expected StaleRowConflict on deleted row, got {del_conflict:?}"
         );
 
-        // 4. COLLATE NOCASE PK and text columns must still use BINARY comparison so case-only
-        // concurrent changes are caught as stale conflicts rather than silently overwriting.
         session
             .execute_sql(
                 &[
@@ -1240,7 +1196,6 @@ fn live_sqlite_staged_mutations_enforce_typed_identity_null_pk_rejection_and_opt
             ]
         );
 
-        // 5. Embedded NUL bytes in SQLite Copy SQL render via char(0) with zero raw NUL bytes and execute cleanly.
         session
             .execute_sql(
                 &[
@@ -1515,7 +1470,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
         assert_eq!(shorthand_fk.source_columns, vec!["shorthand_code", "shorthand_term"]);
         assert_eq!(shorthand_fk.target_columns, vec!["course_code", "term"]);
 
-        // Unresolvable constraints: arity mismatch on shorthand, PK-less parent, missing parent.
         for (idx, name) in [(6, "bad_arity_code"), (7, "pkless_code"), (8, "missing_parent_id")] {
             let unresolved = structure.columns[idx]
                 .foreign_key
@@ -1537,7 +1491,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
             .await
             .expect("fetch signups page");
 
-        // Troy Barnes -> Spring + SPAN-101 must resolve to Room 202 (not Study Room F).
         let troy_explicit = resolve_fk_lookup_components(term_fk, &page.columns, &page.rows[0])
             .expect("resolve explicit composite FK for Troy");
         let (troy_peek, peek_log) = session
@@ -1562,10 +1515,8 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
             CellValue::Text("Cafeteria".to_owned())
         );
 
-        // Partial NULL in Abed's shorthand composite FK disables client resolution.
         assert_eq!(resolve_fk_lookup_components(shorthand_fk, &page.columns, &page.rows[1]), None);
 
-        // Engine also rejects partial component slice and unresolvable FKs directly.
         assert!(matches!(
             session.fetch_fk_row(term_fk, &troy_explicit[..1]).await,
             Err(DbError::InvalidInput(_))
@@ -1587,7 +1538,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
             assert!(matches!(direct_err, Err(DbError::InvalidInput(_))));
         }
 
-        // S1/S4/S5 regressions: overlapping single + composite FKs, raw TEXT inside BOOLEAN column, and non-unique parent targets.
         session
             .execute_sql(
                 &[
@@ -1640,7 +1590,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
             .await
             .expect("seed S1/S4/S5 regression tables");
 
-        // S1: Overlapping single + composite FKs are all retained on TableStructure and TablePage.
         let (overlap_struct, _) = session
             .describe_table("main", "overlap_signups")
             .await
@@ -1667,7 +1616,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
                 .any(|fk| fk.is_composite() && fk.target_table == "course_sections")
         );
 
-        // S4: Lossless RawCellValue resolves SQLite TEXT 'true' inside a BOOLEAN column to 'Text True'.
         let (bool_page, _) = session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -1699,7 +1647,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
             CellValue::Text("Text True".to_owned())
         );
 
-        // S5: Explicit FK referencing non-unique parent column(s) is unresolvable and rejected by fetch_fk_row.
         let (bad_target_struct, _) = session
             .describe_table("main", "invalid_target_fk")
             .await
@@ -1726,7 +1673,6 @@ fn live_sqlite_composite_fk_navigation_and_unresolvable_shorthands() {
             .await;
         assert!(matches!(err, Err(DbError::InvalidInput(_))));
 
-        // Round 2 fixes: generated stored parent column FK + SQLite REAL infinity FK.
         session
             .execute_sql(
                 &[
@@ -1921,8 +1867,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
             .await
             .expect("connect sqlite readonly");
 
-        // 1. PK-less table orders stably by _rowid_, including under ReadOnly authorizer,
-        //    and appends _rowid_ as tie-breaker when sorting on non-unique `category`.
         let (ro_heap, ro_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -1954,7 +1898,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert!(ro_npk_logs[0].sql.contains("ORDER BY \"k\" COLLATE \"BINARY\" ASC, _rowid_ ASC"));
         assert_eq!(ro_nullable_pk.rows.len(), 3);
 
-        // User column literally named `_rowid_` falls back to `rowid`, including generated `_rowid_`.
         let (shadow_page, shadow_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -1989,7 +1932,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert!(gen_logs[0].sql.contains("ORDER BY rowid ASC"));
         assert_eq!(gen_page.rows.len(), 2);
 
-        // When nullable PK has all rowid aliases shadowed by user columns, fall back to non-null UNIQUE `id`.
         let (tied_p0, tied_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2016,7 +1958,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert_eq!(tied_p0.rows[0][5], CellValue::Int(10));
         assert_eq!(tied_p1.rows[0][5], CellValue::Int(20));
 
-        // S3: BINARY unique index on NOCASE column distinguishes `'A'` and `'a'` under both default and column sorts.
         let (bin_p0, bin_p0_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2077,7 +2018,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         );
         assert_ne!(bin_sort_p0.rows[0][0], bin_sort_p1.rows[0][0]);
 
-        // Nullable UNIQUE is skipped in favor of `_rowid_`; non-null UNIQUE orders by `code`.
         let (_, nu_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2105,7 +2045,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert!(nnu_logs[0].sql.contains("ORDER BY \"code\" COLLATE \"BINARY\" ASC"));
         assert_eq!(nnu_page.rows[0][0], CellValue::Text("A-1".to_owned()));
 
-        // WITHOUT ROWID orders by PK column cleanly, and VIEW queries without error.
         let (wr_page, wr_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2133,8 +2072,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
             .expect("view page");
         assert_eq!(view_page.rows.len(), 5);
 
-        // 2. Out-of-range offset recovery scenarios on heap_items (5 rows):
-        // 2a. Exact boundary offset == total (offset 5, limit 2 -> last page offset 4, exact total 5).
         let (exact_boundary, _) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2152,7 +2089,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert!(exact_boundary.total_is_exact);
         assert!(!exact_boundary.has_more);
 
-        // 2b. Far out-of-range offset (offset 20, limit 2 -> offset 4, exact total 5).
         let (far_oob, _) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2169,7 +2105,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert_eq!(far_oob.total_rows_estimate, Some(5));
         assert!(far_oob.total_is_exact);
 
-        // 2c. Filtered out-of-range recovery (3 matching rows -> offset 2, 1 row, exact total 3).
         let (filtered_oob, _) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2186,7 +2121,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert_eq!(filtered_oob.total_rows_estimate, Some(3));
         assert!(filtered_oob.total_is_exact);
 
-        // 2d. Empty filtered nonzero offset recovers to offset 0, exact total 0.
         let (filtered_empty, _) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
@@ -2203,7 +2137,6 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert_eq!(filtered_empty.total_rows_estimate, Some(0));
         assert!(filtered_empty.total_is_exact);
 
-        // 2e. Shrink to 1 row, then 0 rows via RW session and verify recovery.
         let mut rw_profile = ro_profile.clone();
         rw_profile.safety = SafetyPolicy::Unrestricted;
         let (rw_session, _) = connect_session(&rw_profile, None, None)
@@ -2277,7 +2210,6 @@ fn sqlite_query_results_resolve_edit_target_and_commit_mutations() {
             .await
             .expect("seed tables");
 
-        // 1. Simple SELECT with alias + computed expression resolves edit_target & commits UPDATE + INSERT + DELETE.
         let (batch, _) = session
             .execute_sql(
                 &["SELECT student_id, full_name AS display_name, nickname, UPPER(full_name) AS shout FROM students ORDER BY student_id".to_owned()],
@@ -2346,7 +2278,6 @@ fn sqlite_query_results_resolve_edit_target_and_commit_mutations() {
             ]
         );
 
-        // 2. Duplicate source column projection disables both duplicate slots.
         let (dup_batch, _) = session
             .execute_sql(&["SELECT student_id, full_name, full_name AS dup_name FROM students".to_owned()], None)
             .await
@@ -2356,7 +2287,6 @@ fn sqlite_query_results_resolve_edit_target_and_commit_mutations() {
         assert!(dup_target.source_column(1).is_none());
         assert!(dup_target.source_column(2).is_none());
 
-        // 3. Partial composite PK marks has_all_primary_keys = false.
         let (partial_pk_batch, _) = session
             .execute_sql(&["SELECT student_id, score FROM composite_scores".to_owned()], None)
             .await
@@ -2368,7 +2298,6 @@ fn sqlite_query_results_resolve_edit_target_and_commit_mutations() {
         assert!(!partial_target.has_all_primary_keys);
         assert!(partial_target.table_has_primary_key());
 
-        // 4. Views report DbObjectKind::View; JOINs & aggregates have edit_target = None.
         let (view_batch, _) = session
             .execute_sql(&["SELECT * FROM active_students".to_owned()], None)
             .await

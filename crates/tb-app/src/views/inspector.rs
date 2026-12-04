@@ -27,7 +27,6 @@ struct SelectedRowView {
     clear_help: &'static str,
 }
 
-/// Builds the right-hand inspector showing either typed row fields or table/query metadata details.
 pub fn build(session: &SessionState, k: &Kit) -> El {
     let c = &k.c;
     let active_table = session.active_table_tab();

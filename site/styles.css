@@ -70,7 +70,6 @@ button {
   padding: 0 32px;
 }
 
-/* 4-Brick Top Hairline */
 .brick-stripe {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -82,7 +81,6 @@ button {
 .brick-stripe span:nth-child(3) { background: var(--red); }
 .brick-stripe span:nth-child(4) { background: var(--yellow); }
 
-/* Minimal Navbar */
 .site-header {
   position: sticky;
   top: 0;
@@ -127,7 +125,6 @@ button {
   color: var(--ink);
 }
 
-/* Hero (Variation B Split) */
 .hero {
   padding: 48px 0 56px;
 }
@@ -163,7 +160,6 @@ button {
   border: 1px solid var(--border);
 }
 
-/* Unified Download Card */
 .dl-card {
   background: var(--card);
   border: 1px solid var(--border);
@@ -280,7 +276,6 @@ button {
   background: var(--subtle);
 }
 
-/* Hero Screenshot + Theme Toggle */
 .hero-shot-bar {
   display: flex;
   align-items: center;
@@ -319,7 +314,6 @@ button {
   color: #FFFFFF;
 }
 
-/* Screenshot Frame */
 .shot-frame {
   display: block;
   width: 100%;
@@ -344,7 +338,6 @@ button {
   height: auto;
 }
 
-/* 4-Brick Highlight Strip */
 .highlight-strip {
   background: var(--card);
   border-top: 1px solid var(--border);
@@ -375,7 +368,6 @@ button {
   flex-shrink: 0;
 }
 
-/* 2x2 Feature Screenshots Grid (Variation C) */
 .features {
   padding: 56px 0 64px;
 }
@@ -415,7 +407,6 @@ button {
   color: var(--muted);
 }
 
-/* Quiet Footer */
 .site-footer {
   background: var(--card);
   border-top: 1px solid var(--border);
@@ -453,7 +444,6 @@ button {
   color: var(--ink);
 }
 
-/* Lightbox Modal */
 .lightbox {
   position: fixed;
   inset: 0;
@@ -513,7 +503,6 @@ button {
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
 }
 
-/* Responsive */
 @media (max-width: 900px) {
   .hero-grid,
   .features-grid {

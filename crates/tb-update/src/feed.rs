@@ -1,5 +1,3 @@
-//! Signed update feed envelope, identity verification, and update decision logic.
-
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -12,10 +10,8 @@ use serde::{Deserialize, Serialize};
 /// Prefix of every signed feed message for domain separation.
 pub const SIGNING_CONTEXT: &[u8] = b"tablebricks-update-feed-v1\n";
 
-/// Supported feed schema version.
 pub const SCHEMA: u32 = 1;
 
-/// Supported release channel.
 pub const CHANNEL: &str = "stable";
 
 /// Archive kind installed by the in-app updater (ZIP holding `TableBricks.app`).
@@ -36,14 +32,12 @@ pub const MAX_HIGHLIGHTS: usize = 8;
 /// Maximum byte length of a single release highlight line.
 pub const MAX_HIGHLIGHT_LEN: usize = 200;
 
-/// Signed JSON envelope published on GitHub Pages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Envelope {
     pub payload: String,
     pub signature: String,
 }
 
-/// Verified release payload describing a published TableBricks build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub schema: u32,
@@ -59,7 +53,6 @@ pub struct Release {
     pub artifacts: Vec<Artifact>,
 }
 
-/// One downloadable artifact inside a [`Release`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
     pub os: String,
@@ -72,7 +65,6 @@ pub struct Artifact {
 }
 
 impl Release {
-    /// Returns the artifact matching `os`, `arch`, and `kind`.
     pub fn artifact(&self, os: &str, arch: &str, kind: &str) -> Option<&Artifact> {
         self.artifacts
             .iter()
@@ -80,7 +72,6 @@ impl Release {
     }
 }
 
-/// Allowed origins for release artifacts and HTTP redirects.
 #[derive(Debug, Clone)]
 pub struct Origins {
     pub artifact_prefixes: Vec<String>,
@@ -89,7 +80,6 @@ pub struct Origins {
 }
 
 impl Origins {
-    /// TableBricks's GitHub Releases and Pages hosts.
     pub fn github() -> Self {
         Self {
             artifact_prefixes: [
@@ -110,7 +100,6 @@ impl Origins {
         }
     }
 
-    /// Reports whether `url` is valid as a direct release artifact URL.
     pub fn allows_artifact(&self, url: &str) -> bool {
         let Ok(parsed) = Url::parse(url) else {
             return false;
@@ -134,7 +123,6 @@ impl Origins {
                 .any(|seg| seg.is_empty() || seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
     }
 
-    /// Reports whether `url` may be followed as an HTTP redirect target.
     pub fn allows_redirect(&self, url: &Url) -> bool {
         self.allows_scheme(url)
             && (!self.https_only || url.port().is_none())
@@ -154,7 +142,6 @@ impl Origins {
     }
 }
 
-/// Why a feed failed verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedError {
     Malformed(String),
@@ -353,7 +340,6 @@ impl Ord for OsVersion {
     }
 }
 
-/// Description of the running TableBricks installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Install {
     pub build: u64,
@@ -361,7 +347,6 @@ pub struct Install {
     pub replaceable: bool,
 }
 
-/// Action decided for a verified [`Release`] against the running [`Install`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     UpToDate,
@@ -370,7 +355,6 @@ pub enum Decision {
     DownloadOnly(Artifact),
 }
 
-/// Evaluates whether `release` is newer than `install` and compatible with the host OS.
 pub fn decide(release: &Release, install: &Install) -> Decision {
     if release.build <= install.build {
         return Decision::UpToDate;

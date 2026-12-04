@@ -971,7 +971,6 @@ fn classify_unparsed_statement(
         };
     }
 
-    // Fail-closed on unparseable engine-specific statements so guardrails cannot be bypassed.
     StatementInspection {
         sql: trimmed.to_owned(),
         risk: StatementRisk::WriteDml,
@@ -1164,10 +1163,14 @@ pub fn evaluate_sql_safety_for_engine_with_session_mode(
         if engine == DbEngine::Mysql
             && let Some(cur) = active_mysql
         {
-            match crate::sql::parse_inline_mysql_set_sql_mode(trimmed, cur, true) {
-                Some(Some(next)) => active_mysql = Some(next),
-                Some(None) => active_mysql = None,
-                None => {}
+            match crate::sql::parse_inline_mysql_set_sql_mode(
+                trimmed,
+                cur,
+                crate::sql::ConditionalCommentModePolicy::FailClosed,
+            ) {
+                crate::sql::MysqlSqlModeTransition::Known(next) => active_mysql = Some(next),
+                crate::sql::MysqlSqlModeTransition::Unknown => active_mysql = None,
+                crate::sql::MysqlSqlModeTransition::Unchanged => {}
             }
         } else if engine == DbEngine::Postgres {
             pg_scs.apply(trimmed);

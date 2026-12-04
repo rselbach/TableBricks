@@ -8,7 +8,6 @@ use crate::platform::{self, Action};
 use crate::state::QueryTabState;
 use crate::views::pill_badge;
 
-/// Builds the Visual EXPLAIN pane (operator tree + proportional bars, or formatted JSON).
 pub fn build_explain_pane(tab: &QueryTabState, supports_analyze: bool, k: &Kit) -> El {
     let c = &k.c;
 

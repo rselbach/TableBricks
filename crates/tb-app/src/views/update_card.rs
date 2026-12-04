@@ -6,7 +6,6 @@ use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, UpdateCardPalette};
 
-/// Builds the docked sidebar/rail update card when an update state needs user attention.
 pub fn build(s: &AppState, k: &Kit) -> Option<El> {
     let c = &k.c;
     let pal = theme::update_card_colors(k.dark);

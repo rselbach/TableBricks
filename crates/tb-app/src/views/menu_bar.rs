@@ -7,14 +7,8 @@ use crate::icons;
 use crate::platform::{self, Action, MENU_BAR_MENUS, MenuContext, MenuNode};
 use crate::state::{AppState, OverlayState};
 
-/// Height of the in-window application menu bar on Linux and Windows.
 pub const MENU_BAR_HEIGHT: f32 = 28.0;
 
-/// Builds the in-window application menu bar (`File`, `Edit`, `View`, `Connection`, `Query`, `Go`, `Help`).
-///
-/// While a top-level dropdown is open, the bar mounts in `layer` above the menu scrim so hovering
-/// or clicking sibling top-level menus switches smoothly, while returning a fixed-height spacer
-/// for normal document flow.
 pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let ctx = MenuContext::from_state(s);
@@ -199,7 +193,6 @@ fn node_to_entry(node: MenuNode) -> MenuEntry {
     }
 }
 
-/// Builds the About TableBricks dialog used by `Help > About TableBricks` on Linux and Windows.
 pub fn build_about_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
 

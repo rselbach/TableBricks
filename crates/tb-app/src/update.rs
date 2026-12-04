@@ -1,5 +1,3 @@
-//! Bridges `tb_update::Updater` with Rune UI state, events, and shutdown hooks.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -9,7 +7,6 @@ use tb_update::{
     Config, Host, MacInstaller, Schedule, UpdateSnapshot, UpdateStatus, Updater,
 };
 
-/// UI-facing auto-update state owned by [`crate::state::AppState`].
 #[derive(Clone, Debug)]
 pub struct UpdateUiState {
     pub snapshot: UpdateSnapshot,
@@ -34,7 +31,6 @@ impl Default for UpdateUiState {
     }
 }
 
-/// Events emitted by [`tb_update::Host`] onto the UI thread.
 #[derive(Clone, Debug)]
 pub enum UpdateHostEvent {
     Changed(UpdateSnapshot),
@@ -89,7 +85,6 @@ impl Host for BridgeHost {
     }
 }
 
-/// Owns the running [`Updater`] instance for packaged macOS builds.
 pub struct UpdateBridge {
     updater: Updater,
     event_rx: mpsc::Receiver<UpdateHostEvent>,
@@ -98,7 +93,6 @@ pub struct UpdateBridge {
 }
 
 impl UpdateBridge {
-    /// Starts the updater when running inside a signed `TableBricks.app` bundle.
     pub fn start(runtime: &tokio::runtime::Handle) -> Option<Self> {
         let bundle = tb_update::install::detect_running_bundle()?;
         let public_key = tb_update::feed::verifying_key(tb_update::PUBLIC_KEY).ok()?;
@@ -201,7 +195,6 @@ fn update_state_dir() -> Option<PathBuf> {
     tb_core::data_local_dir().map(|dir| dir.join("updates"))
 }
 
-/// Returns whether a status transition after a manual check settled into an actionable notice.
 pub fn manual_check_notice(status: &UpdateStatus) -> Option<(String, bool)> {
     match status {
         UpdateStatus::UpToDate => Some(("TableBricks is up to date.".to_owned(), false)),

@@ -79,7 +79,6 @@ fn menu_actions_drive_settings_appearance_edit_delete_and_workspace_transitions(
     rt.poll = Some(AppState::poll);
     rt.frame(0.0);
 
-    // Settings open and dismiss.
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::OpenSettings, tx));
     });
@@ -92,7 +91,6 @@ fn menu_actions_drive_settings_appearance_edit_delete_and_workspace_transitions(
     rt.frame(0.0);
     assert!(rt.find("settings-modal-dialog").is_none());
 
-    // Appearance actions update AppState and MenuContext.
     rt.update(|s, tx| {
         assert!(dispatch_action(
             s,
@@ -115,7 +113,6 @@ fn menu_actions_drive_settings_appearance_edit_delete_and_workspace_transitions(
     assert_eq!(rt.state.appearance, ColorScheme::System);
     assert_eq!(MenuContext::from_state(&rt.state).appearance, ColorScheme::System);
 
-    // Edit > Delete forwards Key::Delete to the focused text field.
     rt.update(|s, _| {
         s.launcher_search = TextEdit::new("greendale");
     });
@@ -137,7 +134,6 @@ fn menu_actions_drive_settings_appearance_edit_delete_and_workspace_transitions(
         rt.state.launcher_search.text
     );
 
-    // Transition into a workspace session, edit connection, then return to launcher.
     rt.update(|s, _| {
         let sid = s.alloc_session_id();
         let mut session = SessionState::new(sid, s.connections[0].clone(), RequestId::new(1));
@@ -163,7 +159,6 @@ fn menu_actions_drive_settings_appearance_edit_delete_and_workspace_transitions(
     assert!(rt.find("launcher-screen").is_some());
     assert!(!MenuContext::from_state(&rt.state).in_workspace);
 
-    // ToggleFullScreen and CloseWindow handle cleanly.
     rt.update(|s, tx| {
         assert!(dispatch_action(s, Action::ToggleFullScreen, tx));
         assert!(dispatch_action(s, Action::CloseWindow, tx));
@@ -183,7 +178,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     rt.poll = Some(AppState::poll);
     rt.frame(0.0);
 
-    // Menu bar mounts with all 7 top-level menus on Linux.
     assert!(rt.find("app-menu-bar").is_some());
     for slug in ["file", "edit", "view", "connection", "query", "go", "help"] {
         assert!(
@@ -192,7 +186,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
         );
     }
 
-    // Clicking File opens the File menu dropdown; hovering View switches smoothly across the bar.
     let (fx, fy) = rt.find("menubar/btn/file").expect("File button");
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);
@@ -207,7 +200,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     assert_eq!(rt.state.menu_bar.open_menu, Some(2));
     assert!(rt.find("View/ToggleFullScreen").is_some());
 
-    // Clicking File > Settings opens the Settings dialog and closes the menu bar.
     rt.pointer_move(fx, fy);
     rt.frame(0.0);
     assert_eq!(rt.state.menu_bar.open_menu, Some(0));
@@ -221,7 +213,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     rt.frame(0.0);
     assert!(rt.find("settings-modal-dialog").is_none());
 
-    // Keyboard activation: F10 opens File, Right moves to Edit, Left returns to File, F10 closes.
     rt.key(KeyEvent::from(Key::Function(10)));
     rt.frame(0.0);
     assert_eq!(rt.state.menu_bar.open_menu, Some(0));
@@ -235,7 +226,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     rt.frame(0.0);
     assert_eq!(rt.state.menu_bar.open_menu, None);
 
-    // Alt+H opens Help, and clicking About TableBricks opens the About dialog.
     rt.key(KeyEvent {
         key: Key::Text("h".to_owned()),
         mods: Mods {
@@ -255,7 +245,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     rt.frame(0.0);
     assert!(rt.find("about-modal-dialog").is_none());
 
-    // Clicking Edit > Select All and Edit > Delete from the menu bar restores focus to the text field.
     rt.update(|s, _| {
         s.launcher_search = TextEdit::new("greendale");
     });
@@ -290,7 +279,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
         rt.state.launcher_search.text
     );
 
-    // View > Appearance > Light submenu updates appearance and closes the menu.
     let (vx, vy) = rt.find("menubar/btn/view").expect("View button");
     rt.pointer_down(vx, vy);
     rt.pointer_up(vx, vy);
@@ -307,7 +295,6 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     assert_eq!(rt.state.appearance, ColorScheme::Light);
     assert_eq!(rt.state.menu_bar.open_menu, None);
 
-    // Clicking outside on the scrim dismisses an open menu.
     rt.pointer_down(vx, vy);
     rt.pointer_up(vx, vy);
     rt.frame(0.0);
@@ -356,7 +343,6 @@ fn linux_native_shortcuts_work_with_real_ctrl_cmd_modifiers() {
     assert!(tab_ids.len() >= 2);
     let first_tab = rt.state.active_session().expect("session").active_tab;
 
-    // Ctrl+PageDown and Ctrl+PageUp cycle workspace tabs.
     rt.key(KeyEvent {
         key: Key::PageDown,
         mods: linux_ctrl,
@@ -372,7 +358,6 @@ fn linux_native_shortcuts_work_with_real_ctrl_cmd_modifiers() {
     rt.frame(0.0);
     assert_eq!(rt.state.active_session().expect("session").active_tab, first_tab);
 
-    // Ctrl+Tab and Ctrl+Shift+Tab also cycle workspace tabs.
     rt.key(KeyEvent {
         key: Key::Tab,
         mods: linux_ctrl,
@@ -387,7 +372,6 @@ fn linux_native_shortcuts_work_with_real_ctrl_cmd_modifiers() {
     rt.frame(0.0);
     assert_eq!(rt.state.active_session().expect("session").active_tab, first_tab);
 
-    // Ctrl+B toggles the sidebar.
     let sidebar_before = rt.state.active_session().expect("session").sidebar_pane.is_open();
     rt.key(KeyEvent {
         key: Key::Command('b'),
@@ -399,7 +383,6 @@ fn linux_native_shortcuts_work_with_real_ctrl_cmd_modifiers() {
         sidebar_before
     );
 
-    // Ctrl+K opens the database picker (previously broken when mods.ctrl was true).
     rt.key(KeyEvent {
         key: Key::Command('k'),
         mods: linux_ctrl,
@@ -410,7 +393,6 @@ fn linux_native_shortcuts_work_with_real_ctrl_cmd_modifiers() {
     rt.frame(0.0);
     assert!(rt.find("picker-dialog").is_none());
 
-    // Ctrl+F4 closes the active tab.
     let tabs_before = rt.state.active_session().expect("session").tabs.len();
     rt.key(KeyEvent {
         key: Key::Function(4),

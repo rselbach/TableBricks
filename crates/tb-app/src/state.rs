@@ -42,7 +42,6 @@ pub const SESSION_RAIL_DEFAULT_WIDTH: f32 = 160.0;
 pub const SESSION_RAIL_MAX_WIDTH: f32 = 300.0;
 pub const SESSION_RAIL_EXPANDED_THRESHOLD: f32 = 118.0;
 
-/// Countdown state for the transient status toast banner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatusNoticeTimer {
     Pending { duration: f64 },
@@ -51,7 +50,6 @@ pub enum StatusNoticeTimer {
     Pinned,
 }
 
-/// Active status toast message and its auto-dismiss lifecycle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatusNotice {
     pub message: String,
@@ -60,14 +58,12 @@ pub struct StatusNotice {
     pub timer: StatusNoticeTimer,
 }
 
-/// Active top-level screen in TableBricks's single-window shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Launcher,
     Workspace(SessionId),
 }
 
-/// Active sidebar section inside a workspace session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SidebarTab {
     #[default]
@@ -96,7 +92,6 @@ impl SidebarTab {
     }
 }
 
-/// Loading state for an expanded object's columns in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColumnLoadState {
     Loading(RequestId),
@@ -104,7 +99,6 @@ pub enum ColumnLoadState {
     Error(String),
 }
 
-/// Catalog state populated once a session connects to a database.
 #[derive(Clone, Debug)]
 pub struct ConnectedData {
     pub server_version: String,
@@ -121,7 +115,6 @@ pub struct ConnectedData {
     pub selected_object: Option<(String, String)>,
 }
 
-/// Connection lifecycle state machine driving toolbar status, sidebar state, and actions.
 #[derive(Clone, Debug)]
 pub enum ConnectionState {
     Disconnected { reason: Option<String> },
@@ -147,7 +140,6 @@ impl ConnectionState {
     }
 }
 
-/// Asynchronous test status in the connection editor dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TestStatus {
     Idle,
@@ -156,7 +148,6 @@ pub enum TestStatus {
     Err(String),
 }
 
-/// Tracks which `Select` dropdown inside the connection form is currently open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpenFormSelect {
     #[default]
@@ -167,7 +158,6 @@ pub enum OpenFormSelect {
     SslMode,
 }
 
-/// Editable fields and validation state for creating or editing a database connection.
 #[derive(Clone, Debug)]
 pub struct ConnectionFormState {
     pub editing_id: Option<ConnectionId>,
@@ -397,7 +387,6 @@ fn non_empty_opt(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Which quick palette overlay is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerKind {
     Database,
@@ -405,7 +394,6 @@ pub enum PickerKind {
     QuickJump,
 }
 
-/// State for `Cmd+K`, `Cmd+Shift+K`, and `Cmd+P` modal pickers.
 #[derive(Clone, Debug)]
 pub struct PickerState {
     pub kind: PickerKind,
@@ -423,14 +411,12 @@ impl PickerState {
     }
 }
 
-/// Modal state for importing a connection URL (`postgresql://`, `mysql://`, or `sqlite://`) into a new connection form.
 #[derive(Clone, Debug)]
 pub struct ImportUrlState {
     pub url: TextEdit,
     pub error: Option<String>,
 }
 
-/// Modal state for prompting a password when `PasswordMode::AskEveryTime` is used.
 #[derive(Clone, Debug)]
 pub struct PasswordPromptState {
     pub session_id: Option<SessionId>,
@@ -443,7 +429,6 @@ pub struct PasswordPromptState {
     pub error: Option<String>,
 }
 
-/// Modal state for saving or naming a SQL query in the local SQLite library.
 #[derive(Clone, Debug)]
 pub struct SaveQueryModalState {
     pub session_id: SessionId,
@@ -455,7 +440,6 @@ pub struct SaveQueryModalState {
     pub error: Option<String>,
 }
 
-/// Action held until the user confirms a safety guardrail dialog.
 #[derive(Clone, Debug)]
 pub enum PendingProtectedAction {
     ExecuteSql {
@@ -470,7 +454,6 @@ pub enum PendingProtectedAction {
     },
 }
 
-/// Modal state for confirming mutating or destructive SQL on protected connections.
 #[derive(Clone, Debug)]
 pub struct SafetyConfirmModalState {
     pub session_id: SessionId,
@@ -485,7 +468,6 @@ pub struct SafetyConfirmModalState {
     pub pending: PendingProtectedAction,
 }
 
-/// Modal state for previewing and exporting tabular rows as CSV, JSON, or SQL INSERT.
 #[derive(Clone, Debug)]
 pub struct ExportModalState {
     pub engine: DbEngine,
@@ -497,7 +479,6 @@ pub struct ExportModalState {
     pub format: ExportFormat,
 }
 
-/// Active modal dialog overlay. At most one modal is open at a time.
 #[derive(Clone, Debug, Default)]
 pub enum OverlayState {
     #[default]
@@ -514,14 +495,12 @@ pub enum OverlayState {
     About,
 }
 
-/// Deferred edit key queued by the in-window menu bar so focus returns to the prior control first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingMenuKey {
     pub event: KeyEvent,
     pub ready: bool,
 }
 
-/// Interactive state for the in-window application menu bar shown on Linux and Windows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MenuBarState {
     pub open_menu: Option<usize>,
@@ -567,7 +546,6 @@ pub const CONSOLE_DEFAULT_HEIGHT: f32 = 184.0;
 pub const CONSOLE_MIN_HEIGHT: f32 = 96.0;
 pub const CONSOLE_MIN_STAGE_HEIGHT: f32 = 320.0;
 
-/// One SQL query entry recorded in a workspace session's bottom console log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleLogEntry {
     pub timestamp: String,
@@ -587,7 +565,6 @@ impl ConsoleLogEntry {
     }
 }
 
-/// Active sub-view within a table or view workspace tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TableViewMode {
     #[default]
@@ -614,14 +591,12 @@ impl TableViewMode {
     }
 }
 
-/// Distinguishes loaded page rows (`0..page.rows.len()`) from staged draft inserts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKey {
     Existing(usize),
     Draft(DraftRowId),
 }
 
-/// Inline editor session for one cell in a table tab.
 #[derive(Clone, Debug)]
 pub struct ActiveCellEdit {
     pub row_key: RowKey,
@@ -631,7 +606,6 @@ pub struct ActiveCellEdit {
     pub set_default: bool,
 }
 
-/// Live or loading state for a foreign-key peek popover anchored next to a cell.
 #[derive(Clone, Debug)]
 pub struct FkPeekState {
     pub anchor_key: String,
@@ -644,7 +618,6 @@ pub struct FkPeekState {
     pub error: Option<String>,
 }
 
-/// Interactive state for one open table or view tab (`Data | Structure | Indexes` + inspector state).
 pub struct TableTabState {
     pub engine: DbEngine,
     pub schema: String,
@@ -960,7 +933,6 @@ impl TableTabState {
         }
     }
 
-    /// Returns the effective cell preview (applying pending staged values) for display & inspector.
     pub fn effective_cell(&self, row_key: RowKey, col_idx: usize) -> CellValue {
         let Some(cols) = self.columns() else {
             return CellValue::Null;
@@ -989,7 +961,6 @@ impl TableTabState {
         }
     }
 
-    /// Recomputes `diff_state` from pending `staged` row changes and transactional SQL.
     pub fn rebuild_diff_state(&mut self) {
         if self.staged.is_empty() {
             self.diff_state.set_files(Vec::new());
@@ -1027,7 +998,6 @@ impl TableTabState {
     }
 }
 
-/// Row-limit presets offered in the SQL workbench action bar.
 pub const QUERY_LIMIT_OPTIONS: &[(Option<usize>, &str)] = &[
     (Some(100), "Limit 100"),
     (Some(500), "Limit 500"),
@@ -1036,7 +1006,6 @@ pub const QUERY_LIMIT_OPTIONS: &[(Option<usize>, &str)] = &[
     (None, "No limit"),
 ];
 
-/// One statement result pane rendered under the SQL editor.
 pub struct QueryResultTabState {
     pub statement: QueryStatementResult,
     pub pending_statement: Option<QueryStatementResult>,
@@ -1369,7 +1338,6 @@ struct HistoryIndicatorCache {
     buffer_excluded: Option<bool>,
 }
 
-/// Interactive state for one SQL query workbench tab (editor, live timer, multi-result grids).
 pub struct QueryTabState {
     pub tab_id: TabId,
     pub title: String,
@@ -1650,13 +1618,11 @@ impl QueryTabState {
     }
 }
 
-/// Content variants hosted inside a workspace tab.
 pub enum TabContent {
     Table(Box<TableTabState>),
     Query(Box<QueryTabState>),
 }
 
-/// A tab open inside a [`SessionState`].
 pub struct WorkspaceTab {
     pub id: TabId,
     pub content: TabContent,
@@ -1780,14 +1746,12 @@ impl WorkspaceTab {
     }
 }
 
-/// Parses a `TabId::to_string()` formatted key (`"tab-12"`) back into [`TabId`].
 pub fn parse_tab_id(raw: &str) -> Option<TabId> {
     raw.strip_prefix("tab-")
         .and_then(|num| num.parse::<u64>().ok())
         .map(TabId::new)
 }
 
-/// Preserved database, schema, and object selection used to restore workspace context on reconnect.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconnectContext {
     pub active_database: Option<String>,
@@ -1795,7 +1759,6 @@ pub struct ReconnectContext {
     pub selected_object: Option<(String, String)>,
 }
 
-/// Self-contained state for a single database workspace session.
 pub struct SessionState {
     pub id: SessionId,
     pub profile: ConnectionProfile,
@@ -1858,7 +1821,6 @@ impl SessionState {
         }
     }
 
-    /// Returns the active or targeted database name for this session.
     pub fn current_database_name(&self) -> Option<&str> {
         match &self.status {
             ConnectionState::Connected(data) => data.active_database.as_deref(),
@@ -1871,7 +1833,6 @@ impl SessionState {
         }
     }
 
-    /// Returns the compact display label used underneath a tile on the Environment Spine rail.
     pub fn rail_short_label(&self) -> String {
         if self.profile.engine == DbEngine::Sqlite {
             if !self.profile.name.trim().is_empty() {
@@ -1894,7 +1855,6 @@ impl SessionState {
             .map_or_else(|| self.profile.name.clone(), str::to_owned)
     }
 
-    /// Returns the total number of uncommitted staged edits across all tabs in this session.
     pub fn staged_edit_count(&self) -> usize {
         self.tabs
             .iter()
@@ -1905,7 +1865,6 @@ impl SessionState {
             .sum()
     }
 
-    /// Returns whether this session is currently connecting, switching databases, running a query, or committing.
     pub fn has_running_activity(&self) -> bool {
         matches!(
             self.status,
@@ -1917,7 +1876,6 @@ impl SessionState {
             })
     }
 
-    /// Updates `status` while snapshotting active database, schema, and object selection when leaving [`ConnectionState::Connected`].
     pub fn set_status(&mut self, next: ConnectionState) {
         if let ConnectionState::Connected(ref data) = self.status {
             self.reconnect_context = ReconnectContext {
@@ -1929,30 +1887,25 @@ impl SessionState {
         self.status = next;
     }
 
-    /// Returns live MySQL quoting flags reported by the connected worker session, if any.
     pub fn mysql_quote_mode(&self) -> Option<MysqlQuoteMode> {
         self.status.as_connected().and_then(|c| c.mysql_quote_mode)
     }
 
-    /// Returns live MySQL quoting flags for pooled grid connections (`@@GLOBAL.sql_mode`).
     pub fn mysql_grid_quote_mode(&self) -> Option<MysqlQuoteMode> {
         self.status.as_connected().and_then(|c| c.mysql_grid_quote_mode)
     }
 
-    /// Returns live PostgreSQL session string-escaping and transaction state reported by the worker.
     pub fn postgres_session_mode(&self) -> Option<PostgresSessionMode> {
         self.status
             .as_connected()
             .and_then(|c| c.postgres_session_mode.clone())
     }
 
-    /// Returns live PostgreSQL `standard_conforming_strings` reported by the connected worker session.
     pub fn postgres_standard_conforming_strings(&self) -> Option<bool> {
         self.postgres_session_mode()
             .map(|mode| mode.standard_conforming_strings)
     }
 
-    /// Returns combined live SQL session dialect flags for statement splitting, safety, and history.
     pub fn sql_mode(&self) -> SqlSessionMode {
         SqlSessionMode {
             mysql: self.mysql_quote_mode(),
@@ -1960,7 +1913,6 @@ impl SessionState {
         }
     }
 
-    /// Returns SQL dialect flags matching the connection pool used by table grid filters.
     pub fn grid_sql_mode(&self) -> SqlSessionMode {
         SqlSessionMode {
             mysql: self.mysql_grid_quote_mode(),
@@ -1968,7 +1920,6 @@ impl SessionState {
         }
     }
 
-    /// Returns the active database, schema, and object selection, or the last snapshotted context if disconnected.
     pub fn current_reconnect_context(&self) -> ReconnectContext {
         match &self.status {
             ConnectionState::Connected(data) => ReconnectContext {
@@ -2096,7 +2047,6 @@ impl SessionState {
     }
 }
 
-/// Tracks an in-flight connection profile save waiting on keychain confirmation.
 #[derive(Clone, Debug)]
 pub struct PendingProfileSave {
     pub req_id: RequestId,
@@ -2110,7 +2060,6 @@ pub struct PendingProfileSave {
     pub cancelled: bool,
 }
 
-/// Tracks an in-flight connection deletion waiting on keychain removal.
 #[derive(Clone, Debug)]
 pub struct PendingProfileDelete {
     pub req_id: RequestId,
@@ -2121,7 +2070,6 @@ pub struct PendingProfileDelete {
     pub next_store: StoreData,
 }
 
-/// Top-level application state owned by Rune.
 pub struct AppState {
     pub store_path: PathBuf,
     pub settings_path: PathBuf,
@@ -2168,7 +2116,6 @@ pub struct AppState {
     pub fallback_diff: DiffState,
 }
 
-/// Converts a persisted [`AppearancePreference`] into a Rune [`ColorScheme`].
 pub const fn appearance_from_pref(pref: AppearancePreference) -> ColorScheme {
     match pref {
         AppearancePreference::System => ColorScheme::System,
@@ -2177,7 +2124,6 @@ pub const fn appearance_from_pref(pref: AppearancePreference) -> ColorScheme {
     }
 }
 
-/// Converts a Rune [`ColorScheme`] into a persisted [`AppearancePreference`].
 pub const fn pref_from_appearance(scheme: ColorScheme) -> AppearancePreference {
     match scheme {
         ColorScheme::System => AppearancePreference::System,
@@ -2187,7 +2133,6 @@ pub const fn pref_from_appearance(scheme: ColorScheme) -> AppearancePreference {
 }
 
 impl AppState {
-    /// Creates application state loaded from the default platform store (or memory fallback).
     pub fn init_default() -> Self {
         tb_core::migrate_legacy_storage();
         let (store_path, persist_enabled, store_result) = match ConnectionStore::open_default() {
@@ -2223,7 +2168,6 @@ impl AppState {
         state
     }
 
-    /// Creates an isolated in-memory application state for tests and headless scenes.
     pub fn init_in_memory(data: StoreData) -> Self {
         Self::from_store_data(PathBuf::from("in-memory-connections.json"), data, false)
     }
@@ -2751,7 +2695,6 @@ impl AppState {
         self.save_store_data(&self.current_store_data())
     }
 
-    /// Loads connections from `path`, preserving unreadable or corrupt files on disk.
     pub fn load_connections_from(&mut self, path: PathBuf) {
         self.store_path = path.clone();
         self.apply_connections_load(ConnectionStore::at(path).load());
@@ -2855,7 +2798,6 @@ impl AppState {
         self.connections = data.connections;
     }
 
-    /// Returns open [`SessionId`]s in stable rail display order, appending any unordered sessions.
     pub fn ordered_session_ids(&self) -> Vec<SessionId> {
         let mut ordered = Vec::with_capacity(self.sessions.len());
         let mut seen = HashSet::with_capacity(self.sessions.len());
@@ -2893,7 +2835,6 @@ impl AppState {
         self.session_order = order;
     }
 
-    /// Returns all open session IDs belonging to `connection_id` in rail order.
     pub fn sessions_for_connection(&self, connection_id: ConnectionId) -> Vec<SessionId> {
         self.ordered_session_ids()
             .into_iter()
@@ -2905,7 +2846,6 @@ impl AppState {
             .collect()
     }
 
-    /// Finds an existing open session for `(connection_id, database)`.
     pub fn find_session_for_connection_and_database(
         &self,
         connection_id: ConnectionId,
@@ -2962,7 +2902,6 @@ impl AppState {
         }
     }
 
-    /// Switches the workspace screen to an already-open session and syncs pane chrome.
     pub fn switch_to_session(&mut self, session_id: SessionId, tx: &mut Tx) {
         if !self.sessions.contains_key(&session_id) {
             return;
@@ -3788,8 +3727,6 @@ impl AppState {
         self.start_or_focus_connection(connection_id, Some(pw), database_override, tx);
     }
 
-    /// Opens `database` on the active session's connection in a new sidebar tab,
-    /// or focuses the already-open tab if `(connection_id, database)` is already open.
     pub fn open_database_session(&mut self, database: String, tx: &mut Tx) {
         let Screen::Workspace(cur_sid) = self.screen else {
             return;
@@ -6621,7 +6558,6 @@ impl AppState {
 
         let local_id = editing_id.unwrap_or_default();
         if self.worker.is_none() {
-            // Update local in-memory state immediately in headless mode.
             let saved = SavedQuery {
                 id: local_id,
                 connection_id: target_connection_id,
@@ -6981,7 +6917,6 @@ impl AppState {
         }
     }
 
-    /// Closes an open sidebar session tab, guarding uncommitted staged edits and focusing a neighbor.
     pub fn close_session(&mut self, session_id: SessionId, tx: &mut Tx) {
         let Some(dirty_tab_id) = self
             .sessions
@@ -7042,7 +6977,6 @@ impl AppState {
         }
     }
 
-    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) open sidebar session tab.
     pub fn cycle_session(&mut self, delta: isize, tx: &mut Tx) {
         let ordered = self.ordered_session_ids();
         if ordered.len() <= 1 {
@@ -8264,8 +8198,6 @@ impl AppState {
         }
     }
 
-    /// Loads settings from `path`, pausing query history recording and surfacing an error if
-    /// an existing settings file cannot be read or parsed.
     pub fn load_settings_from(&mut self, path: PathBuf) {
         self.settings_path = path.clone();
         self.apply_settings_load(SettingsStore::at(path).load());
@@ -8889,7 +8821,6 @@ mod tests {
         let older_mode = PostgresSessionMode::new(true);
         let mut tx = rune::Tx::default();
 
-        // Tab B's newer mode update (mode_seq = 2) arrives first.
         state.handle_worker_event(
             WorkerEvent::SessionModeUpdated {
                 session_id: sid,
@@ -8901,7 +8832,6 @@ mod tests {
             },
             &mut tx,
         );
-        // Delayed older mode update (mode_seq = 1) must be ignored.
         state.handle_worker_event(
             WorkerEvent::SessionModeUpdated {
                 session_id: sid,
@@ -8913,7 +8843,6 @@ mod tests {
             },
             &mut tx,
         );
-        // Delayed QueryCompleted from Tab A carries no mode fields and preserves newer_mode.
         state.handle_worker_event(
             WorkerEvent::QueryCompleted {
                 session_id: sid,
