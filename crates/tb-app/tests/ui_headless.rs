@@ -11762,3 +11762,630 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     assert_eq!(rt.state.sessions.len(), 1);
     assert_eq!(rt.state.screen, Screen::Workspace(sid3));
 }
+
+fn double_click(rt: &mut Runtime<AppState>, x: f32, y: f32) {
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.02);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(rt);
+}
+
+#[test]
+fn insert_row_appears_at_bottom_and_double_click_empty_space_adds_records() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+
+    // Trim the sample page to 3 rows so there is clear empty space below the last record.
+    rt.update(|s, _| {
+        let tab = s
+            .active_session_mut()
+            .and_then(SessionState::active_table_tab_mut)
+            .expect("table tab");
+        if let Some(page) = tab.page.as_mut() {
+            page.rows.truncate(3);
+            page.raw_rows.truncate(3);
+        }
+    });
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+
+    let (ix, iy) = rt.find("table-insert-row-btn").expect("insert row btn");
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    settle_frames(&mut rt);
+    assert!(rt.find("inline-cell-editor").is_some());
+
+    let (draft1_id, last_existing_y, draft1_y) = {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        assert_eq!(tab.staged.insert_count(), 1);
+        let id = tab.staged.inserts[0].id;
+        assert_eq!(tab.visual_row_key(0), Some(RowKey::Existing(0)));
+        assert_eq!(tab.visual_row_key(2), Some(RowKey::Existing(2)));
+        assert_eq!(tab.visual_row_key(3), Some(RowKey::Draft(id)));
+        assert_eq!(tab.row_key_to_visual_idx(RowKey::Existing(0)), Some(0));
+        assert_eq!(tab.row_key_to_visual_idx(RowKey::Draft(id)), Some(3));
+        let last_rect = element_rect(&rt, "r-2");
+        let draft_rect = element_rect(&rt, &id.to_string());
+        (id, last_rect[1], draft_rect[1])
+    };
+    assert!(
+        draft1_y > last_existing_y,
+        "new draft row ({draft1_y}) should render below the last existing row ({last_existing_y})"
+    );
+
+    rt.key(KeyEvent::from(Key::Text("Britta Perry".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+
+    // Double-click in the empty space well below the last (draft) row.
+    let grid_rect = element_rect(&rt, "data-grid-clip");
+    let draft1_rect = element_rect(&rt, &draft1_id.to_string());
+    let empty_x = grid_rect[0] + 180.0;
+    let empty_y = (draft1_rect[1] + draft1_rect[3] + 40.0).min(grid_rect[1] + grid_rect[3] - 20.0);
+    assert!(
+        empty_y > draft1_rect[1] + draft1_rect[3],
+        "expected empty space below draft1 ({draft1_rect:?}) inside grid ({grid_rect:?})"
+    );
+    double_click(&mut rt, empty_x, empty_y);
+
+    assert!(
+        rt.find("inline-cell-editor").is_some(),
+        "double-clicking empty space should insert a row and open inline editor"
+    );
+    let draft2_id = {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        assert_eq!(tab.staged.insert_count(), 2);
+        let id2 = tab.staged.inserts[1].id;
+        assert_eq!(tab.visual_row_key(3), Some(RowKey::Draft(draft1_id)));
+        assert_eq!(tab.visual_row_key(4), Some(RowKey::Draft(id2)));
+        assert_eq!(tab.row_key_to_visual_idx(RowKey::Draft(id2)), Some(4));
+        let d1_rect = element_rect(&rt, &draft1_id.to_string());
+        let d2_rect = element_rect(&rt, &id2.to_string());
+        assert!(
+            d2_rect[1] > d1_rect[1],
+            "second draft row ({}) should render below first draft row ({})",
+            d2_rect[1],
+            d1_rect[1]
+        );
+        id2
+    };
+
+    rt.key(KeyEvent::from(Key::Text("Abed Nadir".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+    assert!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab")
+            .staged
+            .insert_row(draft2_id)
+            .expect("draft2")
+            .values
+            .iter()
+            .any(|v| matches!(v, StagedCellValue::Literal(t) if t == "Abed Nadir")),
+        "expected typed value to be staged on second draft row"
+    );
+
+    // Double-clicking on an existing row's `#` gutter cell must NOT insert a new row.
+    let row0_rect = element_rect(&rt, "r-0");
+    double_click(&mut rt, row0_rect[0] + 20.0, row0_rect[1] + row0_rect[3] * 0.5);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab")
+            .staged
+            .insert_count(),
+        2,
+        "double-clicking an existing row's `#` cell must not insert a row"
+    );
+
+    // Double-clicking on the header row must NOT insert a new row.
+    let header_y = grid_rect[1] + 10.0;
+    double_click(&mut rt, grid_rect[0] + 20.0, header_y);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab")
+            .staged
+            .insert_count(),
+        2,
+        "double-clicking the table header must not insert a row"
+    );
+
+    // Double-clicking empty space on a 0-row editable table should also insert a row.
+    rt.update(|s, _| {
+        s.discard_staged_changes();
+        let tab = s
+            .active_session_mut()
+            .and_then(SessionState::active_table_tab_mut)
+            .expect("table tab");
+        if let Some(page) = tab.page.as_mut() {
+            page.rows.clear();
+            page.raw_rows.clear();
+        }
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("data-empty-rows").is_some());
+    double_click(&mut rt, empty_x, grid_rect[1] + grid_rect[3] - 40.0);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab")
+            .staged
+            .insert_count(),
+        1,
+        "double-clicking empty space on a 0-row table should insert a row"
+    );
+    assert!(rt.find("inline-cell-editor").is_some());
+
+    // Double-clicking empty space on a Read-Only connection should do nothing silently.
+    rt.update(|s, _| {
+        s.discard_staged_changes();
+        s.status_notice = None;
+        if let Some(sess) = s.active_session_mut() {
+            sess.profile.safety = SafetyPolicy::ReadOnly;
+        }
+    });
+    settle_frames(&mut rt);
+    double_click(&mut rt, empty_x, grid_rect[1] + grid_rect[3] - 40.0);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab")
+            .staged
+            .insert_count(),
+        0,
+        "read-only table must not insert a row on empty-space double-click"
+    );
+    assert!(
+        rt.state.status_notice.is_none(),
+        "read-only empty-space double-click should not show an error notice"
+    );
+}
+
+#[test]
+fn insert_row_at_bottom_of_tall_table_scrolls_and_opens_inline_editor() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+
+    // Expand the sample page to 100 rows so the bottom is far below the viewport.
+    rt.update(|s, _| {
+        let tab = s
+            .active_session_mut()
+            .and_then(SessionState::active_table_tab_mut)
+            .expect("table tab");
+        if let Some(page) = tab.page.as_mut() {
+            let template = page.rows[0].clone();
+            let raw_template = page.raw_rows.first().cloned();
+            while page.rows.len() < 100 {
+                let mut next = template.clone();
+                next[0] = CellValue::Int(page.rows.len() as i64 + 1);
+                page.rows.push(next);
+                if let Some(raw) = raw_template.as_ref() {
+                    page.raw_rows.push(raw.clone());
+                }
+            }
+        }
+    });
+    settle_frames(&mut rt);
+
+    assert!(rt.find("r-0").is_some(), "top row should be mounted initially");
+    assert!(rt.find("r-99").is_none(), "bottom row should be virtualized out initially");
+
+    let (ix, iy) = rt.find("table-insert-row-btn").expect("insert row btn");
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    settle_frames(&mut rt);
+
+    let draft_id = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_table_tab()
+        .expect("table tab")
+        .staged
+        .inserts[0]
+        .id;
+    assert!(
+        rt.find(&draft_id.to_string()).is_some(),
+        "newly inserted bottom draft row should be scrolled into view and mounted"
+    );
+    assert!(
+        rt.find("inline-cell-editor").is_some(),
+        "inline cell editor should mount for newly inserted bottom row on a tall table"
+    );
+
+    rt.key(KeyEvent::from(Key::Text("Pierce Hawthorne".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+
+    let tab = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_table_tab()
+        .expect("table tab");
+    assert_eq!(tab.staged.insert_count(), 1);
+    assert!(
+        tab.staged
+            .insert_row(draft_id)
+            .expect("draft")
+            .values
+            .iter()
+            .any(|v| matches!(v, StagedCellValue::Literal(t) if t == "Pierce Hawthorne"))
+    );
+}
+
+#[test]
+fn query_result_draft_rows_at_bottom_and_empty_space_double_click() {
+    let mut profile = ConnectionProfile::new_sqlite("Greendale SQLite", ":memory:");
+    profile.safety = SafetyPolicy::Unrestricted;
+    let conn_id = profile.id;
+
+    let mut state = AppState::init_in_memory(StoreData {
+        version: tb_core::storage::STORE_SCHEMA_VERSION,
+        folders: Vec::new(),
+        connections: vec![profile],
+    });
+    state.appearance = ColorScheme::Dark;
+
+    let sqlite_connector: SessionConnector = Arc::new(|profile, password, db_override| {
+        let profile = profile.clone();
+        let password = password.clone();
+        let db_override = db_override.clone();
+        Box::pin(async move { connect_session(&profile, password.as_deref(), db_override.as_deref()).await })
+    });
+    state.worker = Some(WorkerBridge::spawn_with_connector(sqlite_connector).expect("spawn sqlite worker"));
+
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.on_key = Some(tb_app::platform::handle_global_key);
+    rt.poll = Some(AppState::poll);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| s.start_or_focus_connection(conn_id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(|s| s.status.as_connected())
+            .is_some()
+    });
+
+    rt.update(|s, tx| {
+        s.open_new_query_tab(tx);
+        if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            q.editor = rune::TextEdit::new(
+                "CREATE TABLE students (student_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL);\n\
+                 INSERT INTO students (student_id, full_name) VALUES (1, 'Troy Barnes'), (2, 'Abed Nadir');\n\
+                 SELECT student_id, full_name FROM students ORDER BY student_id;",
+            );
+        }
+        s.run_active_query(true);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.running && q.results.len() == 3)
+    });
+    rt.update(|s, _| s.select_active_query_result_tab(2));
+    settle_frames(&mut rt);
+
+    let grid_rect = element_rect(&rt, "query-grid-clip");
+    let last_existing_rect = element_rect(&rt, "r-1");
+
+    // Double-clicking on a non-sortable query column header or empty right header area must NOT insert a row.
+    double_click(&mut rt, grid_rect[0] + 100.0, grid_rect[1] + 10.0);
+    double_click(&mut rt, grid_rect[0] + grid_rect[2] - 40.0, grid_rect[1] + 10.0);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_query_tab()
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .expect("active result")
+            .staged
+            .insert_count(),
+        0,
+        "double-clicking query result header must not insert a row"
+    );
+
+    // Double-clicking empty space below the last query result row inserts at the bottom.
+    let empty_y = (last_existing_rect[1] + last_existing_rect[3] + 36.0).min(grid_rect[1] + grid_rect[3] - 16.0);
+    double_click(&mut rt, grid_rect[0] + 160.0, empty_y);
+    assert!(rt.find("inline-cell-editor").is_some());
+
+    let draft_id = {
+        let res = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_query_tab()
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .expect("active result");
+        assert_eq!(res.staged.insert_count(), 1);
+        let id = res.staged.inserts[0].id;
+        assert_eq!(res.visual_row_key(0), Some(RowKey::Existing(0)));
+        assert_eq!(res.visual_row_key(1), Some(RowKey::Existing(1)));
+        assert_eq!(res.visual_row_key(2), Some(RowKey::Draft(id)));
+        assert_eq!(res.row_key_to_visual_idx(RowKey::Draft(id)), Some(2));
+        id
+    };
+    let draft_rect = element_rect(&rt, &draft_id.to_string());
+    assert!(
+        draft_rect[1] > last_existing_rect[1],
+        "draft row ({}) in query result should render below last existing row ({})",
+        draft_rect[1],
+        last_existing_rect[1]
+    );
+
+    // Non-editable query result should silently ignore empty-space double-clicks.
+    rt.update(|s, _| {
+        s.discard_staged_changes();
+        s.status_notice = None;
+        if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            q.editor = rune::TextEdit::new("SELECT COUNT(*) AS total FROM students");
+        }
+        s.run_active_query(false);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.running && q.results.len() == 1 && q.results[0].statement.columns[0].name == "total")
+    });
+    settle_frames(&mut rt);
+
+    let grid_rect = element_rect(&rt, "query-grid-clip");
+    double_click(&mut rt, grid_rect[0] + 160.0, grid_rect[1] + grid_rect[3] - 20.0);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_query_tab()
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .expect("active result")
+            .staged
+            .insert_count(),
+        0
+    );
+    assert!(rt.state.status_notice.is_none());
+}
+
+#[test]
+fn inline_cell_edit_commits_on_leave_tab_and_cmd_s_and_discards_on_escape() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.frame(0.5);
+
+    // Insert a draft row at the bottom.
+    let (ix, iy) = rt.find("table-insert-row-btn").expect("insert row btn");
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    settle_frames(&mut rt);
+
+    let (draft_id, start_col) = {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        let id = tab.staged.inserts[0].id;
+        let col = tab.editing_cell.as_ref().expect("initial editing cell").col_idx;
+        (id, col)
+    };
+    assert!(rt.find("inline-cell-editor").is_some());
+
+    // 1. Type into the first editable field, then double-click directly on the next cell (`email`)
+    //    in the same draft row without pressing Enter: the first field must commit and the second must open.
+    rt.key(KeyEvent::from(Key::Text("Shirley Bennett".to_owned())));
+    rt.frame(0.0);
+
+    let (email_x, email_y) = rt
+        .find(&format!("{draft_id}/email"))
+        .expect("email cell in draft row");
+    double_click(&mut rt, email_x, email_y);
+
+    let next_col = start_col + 1;
+    {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        assert_eq!(
+            tab.staged.insert_row(draft_id).expect("draft").values[start_col],
+            StagedCellValue::Literal("Shirley Bennett".to_owned()),
+            "leaving the field to edit the next cell must keep typed contents"
+        );
+        let editing = tab
+            .editing_cell
+            .as_ref()
+            .expect("double-clicking next cell should open it for editing");
+        assert_eq!(editing.row_key, RowKey::Draft(draft_id));
+        assert_eq!(editing.col_idx, next_col);
+    }
+
+    let other_row_rect = element_rect(&rt, "r-0");
+
+    // 2. Type into `email`, then press Tab to commit and advance to the following column.
+    rt.key(KeyEvent::from(Key::Text("shirley@greendale.edu".to_owned())));
+    rt.frame(0.0);
+
+    let col_after_next_initial = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_table_tab()
+        .expect("table tab")
+        .staged
+        .insert_row(draft_id)
+        .expect("draft")
+        .values[next_col + 1]
+        .clone();
+
+    rt.key(KeyEvent::from(Key::Tab));
+    settle_frames(&mut rt);
+
+    {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        assert_eq!(
+            tab.staged.insert_row(draft_id).expect("draft").values[next_col],
+            StagedCellValue::Literal("shirley@greendale.edu".to_owned()),
+            "Tab must commit the current cell edit"
+        );
+        let editing = tab.editing_cell.as_ref().expect("Tab should open next column");
+        assert_eq!(editing.row_key, RowKey::Draft(draft_id));
+        assert_eq!(editing.col_idx, next_col + 1);
+    }
+
+    // 3. Shift+Tab without typing must preserve untouched DEFAULT/NULL value and move back.
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    settle_frames(&mut rt);
+
+    {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        assert_eq!(
+            tab.staged.insert_row(draft_id).expect("draft").values[next_col + 1],
+            col_after_next_initial,
+            "Tabbing past an untouched cell must not overwrite DEFAULT/NULL with empty string"
+        );
+        let editing = tab.editing_cell.as_ref().expect("Shift+Tab should return to previous column");
+        assert_eq!(editing.row_key, RowKey::Draft(draft_id));
+        assert_eq!(editing.col_idx, next_col);
+    }
+
+    // 4. Typing and pressing Escape must discard the unsaved edit.
+    rt.key(KeyEvent::from(Key::Text("discard-me@greendale.edu".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt);
+
+    {
+        let tab = rt
+            .state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab");
+        assert!(tab.editing_cell.is_none());
+        assert_eq!(
+            tab.staged.insert_row(draft_id).expect("draft").values[next_col],
+            StagedCellValue::Literal("shirley@greendale.edu".to_owned()),
+            "Escape must discard the in-progress edit"
+        );
+    }
+
+    // 5. Clicking inside a DEFAULT cell and clicking outside without typing preserves DEFAULT.
+    let default_col = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_table_tab()
+        .expect("table tab")
+        .staged
+        .insert_row(draft_id)
+        .expect("draft")
+        .values
+        .iter()
+        .position(|v| matches!(v, StagedCellValue::DefaultExpr))
+        .expect("draft should have a DEFAULT column");
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(RowKey::Draft(draft_id), default_col, tx));
+    });
+    settle_frames(&mut rt);
+    let (ex, ey) = rt.find("inline-cell-editor").expect("inline editor on default col");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.05);
+    rt.pointer_down(other_row_rect[0] + 180.0, other_row_rect[1] + other_row_rect[3] * 0.5);
+    rt.pointer_up(other_row_rect[0] + 180.0, other_row_rect[1] + other_row_rect[3] * 0.5);
+    settle_frames(&mut rt);
+    assert_eq!(
+        rt.state
+            .active_session()
+            .expect("session")
+            .active_table_tab()
+            .expect("table tab")
+            .staged
+            .insert_row(draft_id)
+            .expect("draft")
+            .values[default_col],
+        StagedCellValue::DefaultExpr,
+        "clicking inside and leaving an unmodified DEFAULT cell must keep DEFAULT"
+    );
+
+    // 6. Pressing Cmd+S while editing commits the field and opens the staged diff drawer.
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(RowKey::Draft(draft_id), next_col, tx));
+    });
+    settle_frames(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("bennett@greendale.edu".to_owned())));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Command('s'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    settle_frames(&mut rt);
+
+    let tab = rt
+        .state
+        .active_session()
+        .expect("session")
+        .active_table_tab()
+        .expect("table tab");
+    assert!(tab.editing_cell.is_none());
+    assert!(tab.diff_drawer_open);
+    assert_eq!(
+        tab.staged.insert_row(draft_id).expect("draft").values[next_col],
+        StagedCellValue::Literal("bennett@greendale.edu".to_owned()),
+        "Cmd+S must commit the active inline cell edit before opening the diff drawer"
+    );
+}

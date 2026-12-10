@@ -768,7 +768,9 @@ fn build_result_grid(
         .editing_cell
         .as_ref()
         .and_then(|_| rune::memo::layout("query-grid-clip"));
-    let header_h = rune_kit::TableStyle::from_kit(k).header_height;
+    let table_style = rune_kit::TableStyle::from_kit(k);
+    let header_h = table_style.header_height;
+    let row_h = table_style.row_height;
     let frozen_w = res.table.column_width("#").unwrap_or(52.0);
 
     let mut table = Table::new(
@@ -818,7 +820,11 @@ fn build_result_grid(
     }
 
     let row_hscroll = res.hscroll.clone();
-    let built = table
+    let can_insert = !res.committing
+        && res
+            .can_edit_target(session.profile.engine, session.profile.safety)
+            .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
+    let mut built = table
         .row(move |s: &AppState, visual_idx, r| {
             let r = row_hscroll.attach_row(r);
             let Some(res) = s
@@ -1048,6 +1054,23 @@ fn build_result_grid(
         .grow(1.0)
         .min_h(0.0);
 
+    if can_insert {
+        built = built.on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            let Some(point) = tx.press_point() else {
+                return;
+            };
+            let row_count = s
+                .active_session()
+                .and_then(SessionState::active_query_tab)
+                .and_then(QueryTabState::active_result_if_visible)
+                .map_or(0, QueryResultTabState::visual_row_count);
+            let rows_bottom = header_h + row_count as f32 * row_h;
+            if point.y >= rows_bottom {
+                s.insert_staged_row(tx);
+            }
+        });
+    }
+
     let grid = if res.visual_row_count() == 0 {
         el().w_full()
             .grow(1.0)
@@ -1087,7 +1110,7 @@ fn build_result_grid(
         .child(grid_host);
     if res.editing_cell.is_some() && visible_anchor.is_none() {
         grid_host = grid_host.on_any_press(|s: &mut AppState, _btn, _p, _| {
-            s.cancel_inline_cell_edit();
+            s.commit_inline_cell_edit();
         });
     }
 

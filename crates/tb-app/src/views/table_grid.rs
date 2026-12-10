@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use rune::{Align, Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, rich, row, spacer, text, text_input};
+use rune::{Align, Color, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, rich, row, spacer, text, text_input};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
@@ -499,7 +499,9 @@ fn build_data_grid(
         .editing_cell
         .as_ref()
         .and_then(|_| rune::memo::layout("data-grid-clip"));
-    let header_h = rune_kit::TableStyle::from_kit(k).header_height;
+    let table_style = rune_kit::TableStyle::from_kit(k);
+    let header_h = table_style.header_height;
+    let row_h = table_style.row_height;
     let frozen_w = tab.data_table.column_width("#").unwrap_or(56.0);
 
     let mut table = Table::new(
@@ -546,7 +548,8 @@ fn build_data_grid(
     }
 
     let data_hscroll = tab.data_hscroll.clone();
-    let built = table
+    let can_insert = !tab.committing && tab.can_edit_table(session.profile.safety).is_ok();
+    let mut built = table
         .row(move |s: &AppState, visual_idx, r| {
             let r = data_hscroll.attach_row(r);
             let Some(tab) = s.active_session().and_then(SessionState::active_table_tab) else {
@@ -771,6 +774,22 @@ fn build_data_grid(
         .grow(1.0)
         .min_h(0.0);
 
+    if can_insert {
+        built = built.on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            let Some(point) = tx.press_point() else {
+                return;
+            };
+            let row_count = s
+                .active_session()
+                .and_then(SessionState::active_table_tab)
+                .map_or(0, TableTabState::visual_row_count);
+            let rows_bottom = header_h + row_count as f32 * row_h;
+            if point.y >= rows_bottom {
+                s.insert_staged_row(tx);
+            }
+        });
+    }
+
     let grid_host = if tab.visual_row_count() == 0 {
         let filtered = tab.applied_filter.is_some();
         let mut msg = col()
@@ -837,7 +856,7 @@ fn build_data_grid(
         .child(grid_host);
     if tab.editing_cell.is_some() && visible_anchor.is_none() {
         grid_host = grid_host.on_any_press(|s: &mut AppState, _btn, _p, _| {
-            s.cancel_inline_cell_edit();
+            s.commit_inline_cell_edit();
         });
     }
 
@@ -1336,11 +1355,16 @@ pub(crate) fn mount_inline_cell_editor(
         .key("inline-editor-wrap")
         .absolute(x, y)
         .preserve_focus_on_press(true)
-        .on_key_preview(platform::handle_global_key)
+        .on_key_preview(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo) {
+                return s.commit_and_advance_inline_cell_edit(ev.mods.shift, tx);
+            }
+            platform::handle_global_key(s, ev, tx)
+        })
         .on_any_press(move |s: &mut AppState, _btn, p, tx| {
             let h = editor_size.map_or(box_h_est, |[_, h]| h);
             if p.x < 0.0 || p.y < 0.0 || p.x > box_w || p.y > h {
-                s.cancel_inline_cell_edit();
+                s.commit_inline_cell_edit();
             } else {
                 tx.live_only();
             }

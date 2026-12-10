@@ -907,12 +907,12 @@ impl TableTabState {
     }
 
     pub fn visual_row_key(&self, visual_idx: usize) -> Option<RowKey> {
-        if let Some(draft) = self.staged.inserts.get(visual_idx) {
-            return Some(RowKey::Draft(draft.id));
-        }
-        let page_idx = visual_idx.checked_sub(self.staged.inserts.len())?;
         let page_len = self.page.as_ref().map_or(0, |p| p.rows.len());
-        (page_idx < page_len).then_some(RowKey::Existing(page_idx))
+        if visual_idx < page_len {
+            return Some(RowKey::Existing(visual_idx));
+        }
+        let draft_idx = visual_idx - page_len;
+        self.staged.inserts.get(draft_idx).map(|d| RowKey::Draft(d.id))
     }
 
     pub fn row_id_string(&self, visual_idx: usize) -> String {
@@ -924,12 +924,15 @@ impl TableTabState {
     }
 
     pub fn row_key_to_visual_idx(&self, row_key: RowKey) -> Option<usize> {
+        let page_len = self.page.as_ref().map_or(0, |p| p.rows.len());
         match row_key {
-            RowKey::Draft(id) => self.staged.inserts.iter().position(|d| d.id == id),
-            RowKey::Existing(idx) => {
-                let page_len = self.page.as_ref().map_or(0, |p| p.rows.len());
-                (idx < page_len).then_some(self.staged.inserts.len() + idx)
-            }
+            RowKey::Existing(idx) => (idx < page_len).then_some(idx),
+            RowKey::Draft(id) => self
+                .staged
+                .inserts
+                .iter()
+                .position(|d| d.id == id)
+                .map(|i| page_len + i),
         }
     }
 
@@ -1148,11 +1151,12 @@ impl QueryResultTabState {
     }
 
     pub fn visual_row_key(&self, visual_idx: usize) -> Option<RowKey> {
-        if let Some(draft) = self.staged.inserts.get(visual_idx) {
-            return Some(RowKey::Draft(draft.id));
+        let existing_len = self.statement.rows.len();
+        if visual_idx < existing_len {
+            return Some(RowKey::Existing(visual_idx));
         }
-        let row_idx = visual_idx.checked_sub(self.staged.inserts.len())?;
-        (row_idx < self.statement.rows.len()).then_some(RowKey::Existing(row_idx))
+        let draft_idx = visual_idx - existing_len;
+        self.staged.inserts.get(draft_idx).map(|d| RowKey::Draft(d.id))
     }
 
     pub fn row_id_string(&self, visual_idx: usize) -> String {
@@ -1164,11 +1168,15 @@ impl QueryResultTabState {
     }
 
     pub fn row_key_to_visual_idx(&self, row_key: RowKey) -> Option<usize> {
+        let existing_len = self.statement.rows.len();
         match row_key {
-            RowKey::Draft(id) => self.staged.inserts.iter().position(|d| d.id == id),
-            RowKey::Existing(idx) => {
-                (idx < self.statement.rows.len()).then_some(self.staged.inserts.len() + idx)
-            }
+            RowKey::Existing(idx) => (idx < existing_len).then_some(idx),
+            RowKey::Draft(id) => self
+                .staged
+                .inserts
+                .iter()
+                .position(|d| d.id == id)
+                .map(|i| existing_len + i),
         }
     }
 
@@ -2430,8 +2438,6 @@ impl AppState {
                 if let Some(tab) = self.sessions.get_mut(&sid).and_then(SessionState::active_table_tab_mut)
                     && let Some(ref mut editing) = tab.editing_cell
                 {
-                    editing.set_null = false;
-                    editing.set_default = false;
                     return &mut editing.edit;
                 }
                 &mut self.fallback_edit
@@ -2444,8 +2450,6 @@ impl AppState {
                     .and_then(QueryTabState::active_result_if_visible_mut)
                     && let Some(ref mut editing) = res.editing_cell
                 {
-                    editing.set_null = false;
-                    editing.set_default = false;
                     return &mut editing.edit;
                 }
                 &mut self.fallback_edit
@@ -4519,45 +4523,55 @@ impl AppState {
     }
 
     pub fn select_active_tab_row(&mut self, row_id: &str) {
+        let target_key = if let Some(idx) = row_id.strip_prefix("r-").and_then(|s| s.parse::<usize>().ok()) {
+            Some(RowKey::Existing(idx))
+        } else {
+            row_id
+                .strip_prefix("new-")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|draft_num| RowKey::Draft(DraftRowId(draft_num)))
+        };
+        let Some(target_key) = target_key else {
+            return;
+        };
+        let editing_other_row = self
+            .active_session()
+            .and_then(SessionState::active_tab)
+            .is_some_and(|tab| match &tab.content {
+                TabContent::Table(t) => t.editing_cell.as_ref().is_some_and(|e| e.row_key != target_key),
+                TabContent::Query(q) => q
+                    .active_result_state()
+                    .and_then(|r| r.editing_cell.as_ref())
+                    .is_some_and(|e| e.row_key != target_key),
+            });
+        if editing_other_row {
+            self.commit_inline_cell_edit();
+        }
         let Some(tab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
             return;
         };
         match &mut tab.content {
             TabContent::Table(t) => {
-                if let Some(idx) = row_id.strip_prefix("r-").and_then(|s| s.parse::<usize>().ok()) {
-                    t.selected_row = Some(idx);
-                    t.selected_row_key = Some(RowKey::Existing(idx));
-                    t.row_menu = None;
-                    if t.editing_cell.as_ref().is_some_and(|e| e.row_key != RowKey::Existing(idx)) {
-                        t.editing_cell = None;
-                    }
-                } else if let Some(draft_num) = row_id.strip_prefix("new-").and_then(|s| s.parse::<u64>().ok()) {
-                    let key = RowKey::Draft(DraftRowId(draft_num));
-                    t.selected_row = None;
-                    t.selected_row_key = Some(key);
-                    t.row_menu = None;
-                    if t.editing_cell.as_ref().is_some_and(|e| e.row_key != key) {
-                        t.editing_cell = None;
-                    }
+                t.selected_row = match target_key {
+                    RowKey::Existing(idx) => Some(idx),
+                    RowKey::Draft(_) => None,
+                };
+                t.selected_row_key = Some(target_key);
+                t.row_menu = None;
+                if t.editing_cell.as_ref().is_some_and(|e| e.row_key != target_key) {
+                    t.editing_cell = None;
                 }
             }
             TabContent::Query(q) => {
                 if let Some(res) = q.active_result_state_mut() {
-                    if let Some(idx) = row_id.strip_prefix("r-").and_then(|s| s.parse::<usize>().ok()) {
-                        res.selected_row = Some(idx);
-                        res.selected_row_key = Some(RowKey::Existing(idx));
-                        res.row_menu = None;
-                        if res.editing_cell.as_ref().is_some_and(|e| e.row_key != RowKey::Existing(idx)) {
-                            res.editing_cell = None;
-                        }
-                    } else if let Some(draft_num) = row_id.strip_prefix("new-").and_then(|s| s.parse::<u64>().ok()) {
-                        let key = RowKey::Draft(DraftRowId(draft_num));
-                        res.selected_row = None;
-                        res.selected_row_key = Some(key);
-                        res.row_menu = None;
-                        if res.editing_cell.as_ref().is_some_and(|e| e.row_key != key) {
-                            res.editing_cell = None;
-                        }
+                    res.selected_row = match target_key {
+                        RowKey::Existing(idx) => Some(idx),
+                        RowKey::Draft(_) => None,
+                    };
+                    res.selected_row_key = Some(target_key);
+                    res.row_menu = None;
+                    if res.editing_cell.as_ref().is_some_and(|e| e.row_key != target_key) {
+                        res.editing_cell = None;
                     }
                 }
             }
@@ -4675,6 +4689,7 @@ impl AppState {
     }
 
     pub fn handle_primary_save(&mut self, tx: &mut Tx) -> bool {
+        self.commit_inline_cell_edit();
         let is_table = self
             .active_session()
             .and_then(SessionState::active_table_tab)
@@ -4702,6 +4717,22 @@ impl AppState {
     }
 
     pub fn select_table_cell(&mut self, row_key: RowKey, col_idx: usize) {
+        let editing_other_cell = self
+            .active_session()
+            .and_then(SessionState::active_tab)
+            .is_some_and(|wtab| match &wtab.content {
+                TabContent::Table(tab) => tab
+                    .editing_cell
+                    .as_ref()
+                    .is_some_and(|e| e.row_key != row_key || e.col_idx != col_idx),
+                TabContent::Query(q) => q
+                    .active_result_if_visible()
+                    .and_then(|res| res.editing_cell.as_ref())
+                    .is_some_and(|e| e.row_key != row_key || e.col_idx != col_idx),
+            });
+        if editing_other_cell {
+            self.commit_inline_cell_edit();
+        }
         let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
             return;
         };
@@ -4844,7 +4875,11 @@ impl AppState {
             set_null: is_null,
             set_default: is_default,
         };
-        match &mut wtab_mut.content {
+        let row_id = match row_key {
+            RowKey::Draft(id) => id.to_string(),
+            RowKey::Existing(idx) => format!("r-{idx}"),
+        };
+        let table_key = match &mut wtab_mut.content {
             TabContent::Table(tab_mut) => {
                 if let RowKey::Existing(idx) = row_key
                     && tab_mut.staged.is_row_deleted(idx)
@@ -4855,6 +4890,7 @@ impl AppState {
                 tab_mut.editing_cell = Some(active_edit);
                 tab_mut.fk_peek = None;
                 tab_mut.row_menu = None;
+                format!("tb-data-{}", tab_mut.tab_id.get())
             }
             TabContent::Query(q_mut) => {
                 let Some(res_mut) = q_mut.active_result_if_visible_mut() else {
@@ -4869,9 +4905,11 @@ impl AppState {
                 res_mut.editing_cell = Some(active_edit);
                 res_mut.fk_peek = None;
                 res_mut.row_menu = None;
+                res_mut.table_key.clone()
             }
-        }
-        tx.scroll_into_view("inline-editor-anchor");
+        };
+        tx.scroll_into_view_in(table_key.clone(), row_id);
+        tx.scroll_into_view_in(table_key, "inline-editor-anchor");
         tx.focus_when_shown("inline-cell-editor", true);
         true
     }
@@ -4922,36 +4960,63 @@ impl AppState {
                         {
                             Some(reason)
                         } else {
-                            let new_val = if editing.set_null {
+                            let new_val = if editing.set_null && editing.edit.text.is_empty() {
                                 StagedCellValue::Null
-                            } else if editing.set_default {
+                            } else if editing.set_default
+                                && (editing.edit.text.is_empty() || editing.edit.text == "DEFAULT")
+                            {
                                 StagedCellValue::DefaultExpr
                             } else {
                                 StagedCellValue::Literal(editing.edit.text.clone())
                             };
-                            match editing.row_key {
+                            let changed = match editing.row_key {
                                 RowKey::Draft(id) => {
-                                    tab.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
+                                    let prev = tab
+                                        .staged
+                                        .insert_row(id)
+                                        .and_then(|r| r.values.get(editing.col_idx));
+                                    if prev == Some(&new_val) {
+                                        false
+                                    } else {
+                                        tab.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
+                                        true
+                                    }
                                 }
                                 RowKey::Existing(idx) => {
                                     if let Some(page) = tab.page.as_ref()
                                         && let Some(orig_row) = page.rows.get(idx).cloned()
                                     {
-                                        let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
-                                        tab.staged.stage_cell_edit_with_raw(
-                                            idx,
-                                            &orig_row,
-                                            orig_raw.as_deref(),
-                                            editing.col_idx,
-                                            new_val,
-                                        );
+                                        let prev_staged = tab.staged.effective_existing_cell(idx, editing.col_idx);
+                                        let unchanged = match prev_staged {
+                                            Some(prev) => prev == &new_val,
+                                            None => orig_row
+                                                .get(editing.col_idx)
+                                                .is_some_and(|orig| new_val.matches_original(orig)),
+                                        };
+                                        if unchanged {
+                                            false
+                                        } else {
+                                            let orig_raw = page.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                            tab.staged.stage_cell_edit_with_raw(
+                                                idx,
+                                                &orig_row,
+                                                orig_raw.as_deref(),
+                                                editing.col_idx,
+                                                new_val,
+                                            );
+                                            true
+                                        }
+                                    } else {
+                                        false
                                     }
                                 }
+                            };
+                            if changed {
+                                tab.mark_staged_mutated();
+                                tab.commit_error = None;
+                                tab.rebuild_diff_state();
+                                tab.apply_pending_page_if_clean();
                             }
-                            tab.mark_staged_mutated();
-                            tab.commit_error = None;
-                            tab.rebuild_diff_state();
-                            tab.apply_pending_page_if_clean();
                             None
                         }
                     }
@@ -4974,34 +5039,61 @@ impl AppState {
                         if let Err(reason) = res.can_edit_cell(engine, policy, editing.row_key, editing.col_idx) {
                             Some(reason)
                         } else {
-                            let new_val = if editing.set_null {
+                            let new_val = if editing.set_null && editing.edit.text.is_empty() {
                                 StagedCellValue::Null
-                            } else if editing.set_default {
+                            } else if editing.set_default
+                                && (editing.edit.text.is_empty() || editing.edit.text == "DEFAULT")
+                            {
                                 StagedCellValue::DefaultExpr
                             } else {
                                 StagedCellValue::Literal(editing.edit.text.clone())
                             };
-                            match editing.row_key {
+                            let changed = match editing.row_key {
                                 RowKey::Draft(id) => {
-                                    res.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
+                                    let prev = res
+                                        .staged
+                                        .insert_row(id)
+                                        .and_then(|r| r.values.get(editing.col_idx));
+                                    if prev == Some(&new_val) {
+                                        false
+                                    } else {
+                                        res.staged.stage_insert_cell_edit(id, editing.col_idx, new_val);
+                                        true
+                                    }
                                 }
                                 RowKey::Existing(idx) => {
                                     if let Some(orig_row) = res.statement.rows.get(idx).cloned() {
-                                        let orig_raw = res.statement.raw_row(idx).map(<[RawCellValue]>::to_vec);
-                                        res.staged.stage_cell_edit_with_raw(
-                                            idx,
-                                            &orig_row,
-                                            orig_raw.as_deref(),
-                                            editing.col_idx,
-                                            new_val,
-                                        );
+                                        let prev_staged = res.staged.effective_existing_cell(idx, editing.col_idx);
+                                        let unchanged = match prev_staged {
+                                            Some(prev) => prev == &new_val,
+                                            None => orig_row
+                                                .get(editing.col_idx)
+                                                .is_some_and(|orig| new_val.matches_original(orig)),
+                                        };
+                                        if unchanged {
+                                            false
+                                        } else {
+                                            let orig_raw = res.statement.raw_row(idx).map(<[RawCellValue]>::to_vec);
+                                            res.staged.stage_cell_edit_with_raw(
+                                                idx,
+                                                &orig_row,
+                                                orig_raw.as_deref(),
+                                                editing.col_idx,
+                                                new_val,
+                                            );
+                                            true
+                                        }
+                                    } else {
+                                        false
                                     }
                                 }
+                            };
+                            if changed {
+                                res.mark_staged_mutated();
+                                res.commit_error = None;
+                                res.rebuild_diff_state(engine);
+                                res.apply_pending_statement_if_clean(engine);
                             }
-                            res.mark_staged_mutated();
-                            res.commit_error = None;
-                            res.rebuild_diff_state(engine);
-                            res.apply_pending_statement_if_clean(engine);
                             None
                         }
                     }
@@ -5011,6 +5103,64 @@ impl AppState {
         if let Some(reason) = blocked_reason {
             self.set_notice(reason, true);
         }
+    }
+
+    pub fn commit_and_advance_inline_cell_edit(&mut self, backward: bool, tx: &mut Tx) -> bool {
+        let next_target: Option<(RowKey, usize)> = {
+            let Some(session) = self.active_session() else {
+                return false;
+            };
+            let engine = session.profile.engine;
+            let policy = session.profile.safety;
+            let Some(wtab) = session.active_tab() else {
+                return false;
+            };
+            match &wtab.content {
+                TabContent::Table(tab) => {
+                    let Some(editing) = tab.editing_cell.as_ref() else {
+                        return false;
+                    };
+                    let Some(cols) = tab.columns() else {
+                        return false;
+                    };
+                    let candidates = if backward {
+                        (0..editing.col_idx).rev().collect::<Vec<_>>()
+                    } else {
+                        ((editing.col_idx + 1)..cols.len()).collect::<Vec<_>>()
+                    };
+                    candidates
+                        .into_iter()
+                        .find(|&ci| !tab.data_table.is_column_hidden(&cols[ci].name))
+                        .map(|ci| (editing.row_key, ci))
+                }
+                TabContent::Query(q) => {
+                    let Some(res) = q.active_result_if_visible() else {
+                        return false;
+                    };
+                    let Some(editing) = res.editing_cell.as_ref() else {
+                        return false;
+                    };
+                    let col_len = res.statement.columns.len();
+                    let candidates = if backward {
+                        (0..editing.col_idx).rev().collect::<Vec<_>>()
+                    } else {
+                        ((editing.col_idx + 1)..col_len).collect::<Vec<_>>()
+                    };
+                    candidates
+                        .into_iter()
+                        .find(|&ci| {
+                            !res.table.is_column_hidden(&format!("c-{ci}"))
+                                && res.can_edit_cell(engine, policy, editing.row_key, ci).is_ok()
+                        })
+                        .map(|ci| (editing.row_key, ci))
+                }
+            }
+        };
+        self.commit_inline_cell_edit();
+        if let Some((row_key, next_col)) = next_target {
+            self.begin_cell_edit(row_key, next_col, tx);
+        }
+        true
     }
 
     pub fn stage_cell_null(&mut self, row_key: RowKey, col_idx: usize) {
