@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use rune::{Align, Color, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, rich, row, spacer, text, text_input};
+use rune::{
+    Align, Color, Cx, El, Key, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col, el, icon, rich,
+    row, spacer, text, text_input,
+};
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
@@ -164,7 +167,36 @@ pub fn build_table_tab(
         root = root.child(build_staged_banner(session, tab, k));
     }
 
-    root.child(footer)
+    let root = root.child(footer);
+    if tab.header_menu.is_none()
+        && tab.row_menu.is_none()
+        && let Some(press) = tab.space_menu
+    {
+        context_menu("table-space-ctx", root, Some(press))
+            .item(
+                MenuItem::new("Refresh")
+                    .icon(&icons::REFRESH)
+                    .on_select(|s: &mut AppState| s.reload_active_tab()),
+            )
+            .on_close(|s: &mut AppState| {
+                if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                    t.space_menu = None;
+                }
+            })
+            .build(k, layer)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+    } else {
+        root
+    }
+}
+
+fn open_table_space_menu(s: &mut AppState, press: PointerPress) {
+    s.clear_active_session_menus();
+    if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+        t.space_menu = Some(press);
+    }
 }
 
 fn build_nontransactional_banner(tab: &TableTabState, k: &Kit) -> El {
@@ -426,6 +458,7 @@ fn build_data_view(
             .center()
             .gap(10.0)
             .padding(24.0)
+            .on_secondary_press(|s: &mut AppState, press, _| open_table_space_menu(s, press))
             .child(text("Query failed").font(k.ty.body_medium).color(c.text_base))
             .child(text(err).font(k.ty.ui_compact).color(c.danger.fg).wrap())
             .child(empty_cta("Retry", k, true, |s, _| s.reload_active_tab()))
@@ -438,6 +471,7 @@ fn build_data_view(
             .grow(1.0)
             .min_h(0.0)
             .center()
+            .on_secondary_press(|s: &mut AppState, press, _| open_table_space_menu(s, press))
             .child(text("Select Reload to load rows").font(k.ty.ui).color(c.text_muted))
     };
 
@@ -461,6 +495,7 @@ fn build_data_grid(
             .grow(1.0)
             .min_h(0.0)
             .center()
+            .on_secondary_press(|s: &mut AppState, press, _| open_table_space_menu(s, press))
             .child(text("This relation defines zero columns.").font(k.ty.ui).color(c.text_muted));
     }
 
@@ -561,6 +596,7 @@ fn build_data_grid(
             let row_id = tab.row_id_string(visual_idx);
             let is_sel = tab.data_table.is_selected(&row_id);
             let mut r = r.on_secondary_press(move |s: &mut AppState, press, _| {
+                s.clear_active_session_menus();
                 if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
                     if !t.data_table.is_selected(&row_id) {
                         t.data_table.select(row_id.clone());
@@ -571,7 +607,6 @@ fn build_data_grid(
                         };
                     }
                     t.row_menu = Some((row_key, press));
-                    t.header_menu = None;
                 }
             });
             if !is_sel {
@@ -762,17 +797,22 @@ fn build_data_grid(
         .on_select(|s: &mut AppState, row_id, _| s.select_active_tab_row(row_id))
         .on_reorder(|_, _, _, _| {})
         .on_header_secondary_press(|s: &mut AppState, col_id, press, _| {
-            if col_id != "#"
-                && let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut)
-            {
-                t.header_menu = Some((col_id.to_owned(), press));
-                t.row_menu = None;
+            if col_id != "#" {
+                s.clear_active_session_menus();
+                if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                    t.header_menu = Some((col_id.to_owned(), press));
+                }
             }
         })
         .build(s, k)
         .w_full()
         .grow(1.0)
-        .min_h(0.0);
+        .min_h(0.0)
+        .on_secondary_press_local(move |s: &mut AppState, ev: PointerEvent, _| {
+            if ev.y >= header_h {
+                open_table_space_menu(s, PointerPress { x: ev.window_x, y: ev.window_y });
+            }
+        });
 
     if can_insert {
         built = built.on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
@@ -1060,6 +1100,12 @@ fn build_row_context_menu(
             tx.copy(insert_text.clone());
             s.set_notice("Copied row as SQL INSERT", false);
         }))
+        .separator()
+        .item(
+            MenuItem::new("Refresh")
+                .icon(&icons::REFRESH)
+                .on_select(|s: &mut AppState| s.reload_active_tab()),
+        )
         .on_close(|s: &mut AppState| {
             if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
                 t.row_menu = None;
@@ -1411,6 +1457,7 @@ fn build_structure_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppS
     let muted = c.text_muted;
     let faint = c.text_faint;
 
+    let header_h = rune_kit::TableStyle::from_kit(k).header_height;
     let struct_hscroll = tab.structure_hscroll.clone();
     let columns_table = Table::new(
         |s: &AppState| s.active_structure_table(),
@@ -1475,7 +1522,12 @@ fn build_structure_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppS
     .build(s, k)
     .w_full()
     .grow(1.0)
-    .min_h(0.0);
+    .min_h(0.0)
+    .on_secondary_press_local(move |s: &mut AppState, ev: PointerEvent, _| {
+        if ev.y >= header_h {
+            open_table_space_menu(s, PointerPress { x: ev.window_x, y: ev.window_y });
+        }
+    });
     let columns_table = wrap_table_hscroll(
         &format!("tb-struct-{}", tab.tab_id.get()),
         &tab.structure_hscroll,
@@ -1629,6 +1681,7 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
             .min_h(0.0)
             .center()
             .gap(8.0)
+            .on_secondary_press(|s: &mut AppState, press, _| open_table_space_menu(s, press))
             .child(icon(&icons::INDEX_BOLT, 28.0).color(c.icon_faint))
             .child(
                 text(format!("No indexes on {}.{}", tab.schema, tab.object_name))
@@ -1637,6 +1690,7 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
             );
     }
 
+    let header_h = rune_kit::TableStyle::from_kit(k).header_height;
     let warn_fg = c.warning.fg;
     let accent = c.text_accent;
     let muted = c.text_muted;
@@ -1700,7 +1754,12 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
     .build(s, k)
     .w_full()
     .grow(1.0)
-    .min_h(0.0);
+    .min_h(0.0)
+    .on_secondary_press_local(move |s: &mut AppState, ev: PointerEvent, _| {
+        if ev.y >= header_h {
+            open_table_space_menu(s, PointerPress { x: ev.window_x, y: ev.window_y });
+        }
+    });
 
     wrap_table_hscroll(
         &format!("tb-idx-{}", tab.tab_id.get()),

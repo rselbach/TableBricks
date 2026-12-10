@@ -374,6 +374,14 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                 return true;
             }
             if let Some(session) = s.active_session_mut() {
+                if session.sidebar_obj_menu.is_some() {
+                    session.sidebar_obj_menu = None;
+                    return true;
+                }
+                if session.workspace_menu.is_some() {
+                    session.workspace_menu = None;
+                    return true;
+                }
                 if session.schema_dropdown_open {
                     session.schema_dropdown_open = false;
                     return true;
@@ -393,6 +401,10 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                     }
                     if tab.header_menu.is_some() {
                         tab.header_menu = None;
+                        return true;
+                    }
+                    if tab.space_menu.is_some() {
+                        tab.space_menu = None;
                         return true;
                     }
                     if tab.page_size_open {
@@ -416,6 +428,10 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                         }
                         if res.row_menu.is_some() {
                             res.row_menu = None;
+                            return true;
+                        }
+                        if res.space_menu.is_some() {
+                            res.space_menu = None;
                             return true;
                         }
                         if res.diff_drawer_open {

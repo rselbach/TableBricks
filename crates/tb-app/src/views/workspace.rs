@@ -3,8 +3,8 @@ use rune::{Cursor, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, rich, row
 use rune_kit::shell::SidebarToggle;
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl, Select,
-    SelectAppearance, Sidebar, Spinner, SplitView, TextInput, Toolbar,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, SegmentedControl, Select,
+    SelectAppearance, Sidebar, Spinner, SplitView, TextInput, Toolbar, context_menu,
 };
 use tb_core::{DbObject, DbObjectKind, QueryHistoryEntry, SafetyPolicy, SavedQuery};
 
@@ -471,7 +471,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<
                         sb = sb.child(sidebar_message("No tables or views in this schema", None, k));
                     } else {
                         for obj in filtered {
-                            sb = sb.child(build_object_item(data, obj, k));
+                            sb = sb.child(build_object_item(session, data, obj, k));
                         }
                     }
 
@@ -642,7 +642,30 @@ fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<
         sb = sb.footer(footer);
     }
 
-    sb.build(k)
+    let built = sb.build(k);
+    if let Some((ref schema, ref name, press)) = session.sidebar_obj_menu {
+        let schema_c = schema.clone();
+        let name_c = name.clone();
+        context_menu("sidebar-obj-ctx", built, Some(press))
+            .item(
+                MenuItem::new("Refresh")
+                    .icon(&icons::REFRESH)
+                    .on_select(move |s: &mut AppState| {
+                        s.reload_open_table_in_sidebar(&schema_c, &name_c);
+                    }),
+            )
+            .on_close(|s: &mut AppState| {
+                if let Some(sess) = s.active_session_mut() {
+                    sess.sidebar_obj_menu = None;
+                }
+            })
+            .build(k, layer)
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+    } else {
+        built
+    }
 }
 
 type SidebarCta = (String, fn(&mut AppState, &mut Tx));
@@ -661,10 +684,16 @@ fn sidebar_message(msg: &str, cta: Option<SidebarCta>, k: &Kit) -> El {
     box_el
 }
 
-fn build_object_item(data: &ConnectedData, obj: &DbObject, k: &Kit) -> El {
+fn build_object_item(session: &SessionState, data: &ConnectedData, obj: &DbObject, k: &Kit) -> El {
     let c = &k.c;
     let key = (obj.schema.clone(), obj.name.clone());
     let selected = data.selected_object.as_ref() == Some(&key);
+    let is_open = session.tabs.iter().any(|t| {
+        matches!(
+            &t.content,
+            TabContent::Table(tt) if tt.schema == obj.schema && tt.object_name == obj.name
+        )
+    });
     let col_state = data.expanded_columns.get(&key);
     let expanded = col_state.is_some();
 
@@ -701,7 +730,7 @@ fn build_object_item(data: &ConnectedData, obj: &DbObject, k: &Kit) -> El {
 
     let schema_for_sel = obj.schema.clone();
     let name_for_sel = obj.name.clone();
-    let item_row = row()
+    let mut item_row = row()
         .key(format!("sidebar/obj/{}.{}", obj.schema, obj.name))
         .role("listitem")
         .label(&obj.name)
@@ -729,6 +758,17 @@ fn build_object_item(data: &ConnectedData, obj: &DbObject, k: &Kit) -> El {
                 .truncate(),
         )
         .child(text(obj.kind.badge()).font(k.ty.small).color(c.text_faint));
+
+    if is_open {
+        let schema_for_ctx = obj.schema.clone();
+        let name_for_ctx = obj.name.clone();
+        item_row = item_row.on_secondary_press(move |s: &mut AppState, press, _| {
+            s.clear_active_session_menus();
+            if let Some(sess) = s.active_session_mut() {
+                sess.sidebar_obj_menu = Some((schema_for_ctx.clone(), name_for_ctx.clone(), press));
+            }
+        });
+    }
 
     let mut wrapper = col().w_full().gap(1.0).child(item_row);
     if let Some(state) = col_state {
@@ -820,7 +860,7 @@ fn build_stage(
     layer: &mut Vec<El>,
 ) -> El {
     let c = &k.c;
-    match &session.status {
+    let stage = match &session.status {
         ConnectionState::Disconnected { reason } => col()
             .key("stage-disconnected")
             .w_full()
@@ -888,64 +928,96 @@ fn build_stage(
                 )
         }
         ConnectionState::Connected(data) => {
-            let Some(active_db) = &data.active_database else {
-                return build_no_db_stage(data, k);
-            };
-            if let Some(active_tab) = session.active_tab() {
-                let tab_bar = table_grid::build_tab_bar(session, k, cx);
-                let body = match &active_tab.content {
-                    TabContent::Table(table_tab) => table_grid::build_table_tab(s, session, table_tab, k, cx, layer),
-                    TabContent::Query(query_tab) => query_editor::build_query_tab(s, session, query_tab, k, cx, layer),
-                };
-                return col()
-                    .key("stage-tabs-shell")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(tab_bar)
-                    .child(body);
+            if let Some(active_db) = &data.active_database {
+                if let Some(active_tab) = session.active_tab() {
+                    let tab_bar = table_grid::build_tab_bar(session, k, cx);
+                    let body = match &active_tab.content {
+                        TabContent::Table(table_tab) => {
+                            table_grid::build_table_tab(s, session, table_tab, k, cx, layer)
+                        }
+                        TabContent::Query(query_tab) => {
+                            query_editor::build_query_tab(s, session, query_tab, k, cx, layer)
+                        }
+                    };
+                    col()
+                        .key("stage-tabs-shell")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(tab_bar)
+                        .child(body)
+                } else {
+                    let jump_key = platform::shortcut_label(Action::QuickJumpObject);
+                    let new_query_key = platform::shortcut_label(Action::NewQueryTab);
+                    let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
+                    let mut actions = row()
+                        .gap(8.0)
+                        .pt(4.0)
+                        .child(empty_cta(&format!("Jump to Object ({jump_key})"), k, true, |s, tx| {
+                            s.open_picker(PickerKind::QuickJump, tx);
+                        }))
+                        .child(empty_cta(&format!("New SQL Query ({new_query_key})"), k, false, |s, tx| {
+                            s.open_new_query_tab(tx);
+                        }));
+                    if session.profile.engine.supports_multi_database() {
+                        actions = actions.child(empty_cta(
+                            &format!("Switch Database ({db_key})"),
+                            k,
+                            false,
+                            |s, tx| {
+                                s.open_picker(PickerKind::Database, tx);
+                            },
+                        ));
+                    }
+                    col()
+                        .key("stage-ready")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .center()
+                        .gap(10.0)
+                        .padding(32.0)
+                        .on_secondary_press(|s: &mut AppState, press, _| {
+                            s.clear_active_session_menus();
+                            if let Some(sess) = s.active_session_mut() {
+                                sess.workspace_menu = Some(press);
+                            }
+                        })
+                        .child(icon(&icons::LOGO, 38.0).color(c.icon_faint))
+                        .child(text(format!("{active_db} ready")).font(k.ty.body_medium).color(c.text_base))
+                        .child(
+                            text(format!(
+                                "Select a table or view in the sidebar, or press {jump_key} to jump directly."
+                            ))
+                            .font(k.ty.ui)
+                            .color(c.text_muted),
+                        )
+                        .child(actions)
+                }
+            } else {
+                build_no_db_stage(data, k)
             }
-            let jump_key = platform::shortcut_label(Action::QuickJumpObject);
-            let new_query_key = platform::shortcut_label(Action::NewQueryTab);
-            let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
-            let mut actions = row()
-                .gap(8.0)
-                .pt(4.0)
-                .child(empty_cta(&format!("Jump to Object ({jump_key})"), k, true, |s, tx| {
-                    s.open_picker(PickerKind::QuickJump, tx);
-                }))
-                .child(empty_cta(&format!("New SQL Query ({new_query_key})"), k, false, |s, tx| {
-                    s.open_new_query_tab(tx);
-                }));
-            if session.profile.engine.supports_multi_database() {
-                actions = actions.child(empty_cta(
-                    &format!("Switch Database ({db_key})"),
-                    k,
-                    false,
-                    |s, tx| {
-                        s.open_picker(PickerKind::Database, tx);
-                    },
-                ));
-            }
-            col()
-                .key("stage-ready")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .center()
-                .gap(10.0)
-                .padding(32.0)
-                .child(icon(&icons::LOGO, 38.0).color(c.icon_faint))
-                .child(text(format!("{active_db} ready")).font(k.ty.body_medium).color(c.text_base))
-                .child(
-                    text(format!(
-                        "Select a table or view in the sidebar, or press {jump_key} to jump directly."
-                    ))
-                    .font(k.ty.ui)
-                    .color(c.text_muted),
-                )
-                .child(actions)
         }
+    };
+
+    if let Some(press) = session.workspace_menu {
+        context_menu("workspace-space-ctx", stage, Some(press))
+            .item(
+                MenuItem::new("Refresh")
+                    .icon(&icons::REFRESH)
+                    .on_select(|s: &mut AppState| s.reload_workspace()),
+            )
+            .on_close(|s: &mut AppState| {
+                if let Some(sess) = s.active_session_mut() {
+                    sess.workspace_menu = None;
+                }
+            })
+            .build(k, layer)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+    } else {
+        stage
     }
 }
 
@@ -973,6 +1045,12 @@ fn build_no_db_stage(data: &ConnectedData, k: &Kit) -> El {
         .center()
         .gap(12.0)
         .padding(32.0)
+        .on_secondary_press(|s: &mut AppState, press, _| {
+            s.clear_active_session_menus();
+            if let Some(sess) = s.active_session_mut() {
+                sess.workspace_menu = Some(press);
+            }
+        })
         .child(icon(&icons::DATABASE, 38.0).color(c.icon_faint))
         .child(
             text(format!("Connected to {}", data.server_version))

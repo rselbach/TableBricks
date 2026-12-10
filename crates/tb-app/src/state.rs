@@ -652,6 +652,7 @@ pub struct TableTabState {
     pub selected_cell: Option<(RowKey, usize)>,
     pub editing_cell: Option<ActiveCellEdit>,
     pub row_menu: Option<(RowKey, PointerPress)>,
+    pub space_menu: Option<PointerPress>,
     pub staged: StagedChanges,
     pub staged_gen: u64,
     pub commit_staged_gen: Option<u64>,
@@ -714,6 +715,7 @@ impl TableTabState {
             selected_cell: None,
             editing_cell: None,
             row_menu: None,
+            space_menu: None,
             staged: StagedChanges::new(),
             staged_gen: 0,
             commit_staged_gen: None,
@@ -1020,6 +1022,7 @@ pub struct QueryResultTabState {
     pub selected_cell: Option<(RowKey, usize)>,
     pub editing_cell: Option<ActiveCellEdit>,
     pub row_menu: Option<(RowKey, PointerPress)>,
+    pub space_menu: Option<PointerPress>,
     pub staged: StagedChanges,
     pub staged_gen: u64,
     pub commit_staged_gen: Option<u64>,
@@ -1051,6 +1054,7 @@ impl QueryResultTabState {
             selected_cell: None,
             editing_cell: None,
             row_menu: None,
+            space_menu: None,
             staged: StagedChanges::new(),
             staged_gen: 0,
             commit_staged_gen: None,
@@ -1786,6 +1790,8 @@ pub struct SessionState {
     console_drag_saved_height: Option<f32>,
     pub console_entries: Vec<ConsoleLogEntry>,
     pub schema_dropdown_open: bool,
+    pub sidebar_obj_menu: Option<(String, String, PointerPress)>,
+    pub workspace_menu: Option<PointerPress>,
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
     pub tabs: Vec<WorkspaceTab>,
@@ -1818,6 +1824,8 @@ impl SessionState {
             console_drag_saved_height: None,
             console_entries: Vec::new(),
             schema_dropdown_open: false,
+            sidebar_obj_menu: None,
+            workspace_menu: None,
             sidebar_pane: PaneState::new(260.0).range(180.0, 440.0),
             inspector_pane: PaneState::new(292.0).range(220.0, 480.0),
             tabs: Vec::new(),
@@ -4226,7 +4234,7 @@ impl AppState {
         }
     }
 
-    fn dispatch_active_tab_page(&mut self) {
+    fn dispatch_table_tab_page(&mut self, tab_id: TabId) {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
@@ -4236,13 +4244,12 @@ impl AppState {
             return;
         };
         let connect_req_id = session.active_connect_req_id;
-        let Some(tab_id) = session.active_tab else {
-            return;
-        };
         let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) else {
             return;
         };
         tab.header_menu = None;
+        tab.row_menu = None;
+        tab.space_menu = None;
         tab.page_size_open = false;
         let Some(rid) = req_id else {
             return;
@@ -4260,6 +4267,13 @@ impl AppState {
                 request,
             });
         }
+    }
+
+    fn dispatch_active_tab_page(&mut self) {
+        let Some(tab_id) = self.active_session().and_then(|s| s.active_tab) else {
+            return;
+        };
+        self.dispatch_table_tab_page(tab_id);
     }
 
     pub fn apply_active_tab_filter(&mut self) {
@@ -4472,23 +4486,53 @@ impl AppState {
         }
     }
 
-    pub fn reload_active_tab(&mut self) {
-        let blocked = self
-            .active_session_mut()
-            .and_then(SessionState::active_table_tab_mut)
-            .is_some_and(|t| {
-                if t.staged.has_changes() || t.committing {
-                    t.diff_drawer_open = true;
-                    true
-                } else {
-                    false
+    pub fn clear_active_session_menus(&mut self) {
+        let Some(session) = self.active_session_mut() else {
+            return;
+        };
+        session.sidebar_obj_menu = None;
+        session.workspace_menu = None;
+        for wtab in &mut session.tabs {
+            match &mut wtab.content {
+                TabContent::Table(t) => {
+                    t.row_menu = None;
+                    t.header_menu = None;
+                    t.space_menu = None;
                 }
-            });
+                TabContent::Query(q) => {
+                    for res in &mut q.results {
+                        res.row_menu = None;
+                        res.space_menu = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn reload_table_tab(&mut self, tab_id: TabId) {
+        self.clear_active_session_menus();
+        let blocked = self.active_session_mut().is_some_and(|session| {
+            let dirty = session
+                .tab_mut(tab_id)
+                .and_then(WorkspaceTab::as_table_mut)
+                .is_some_and(|t| {
+                    if t.staged.has_changes() || t.committing {
+                        t.diff_drawer_open = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if dirty {
+                session.active_tab = Some(tab_id);
+            }
+            dirty
+        });
         if blocked {
             self.set_notice("Commit or discard staged changes before reloading table", true);
             return;
         }
-        self.dispatch_active_tab_page();
+        self.dispatch_table_tab_page(tab_id);
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
@@ -4496,29 +4540,213 @@ impl AppState {
             return;
         }
         let req_id = self.alloc_req_id();
-        let Some(session) = self.sessions.get_mut(&session_id) else {
+        let col_req_id = self.alloc_req_id();
+        let Some((connect_req_id, schema, table, reload_sidebar_cols)) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| {
+                let connect_req_id = session.active_connect_req_id;
+                let (schema, table) = {
+                    let tab = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut)?;
+                    tab.structure_loading = true;
+                    tab.latest_structure_req = Some(req_id);
+                    (tab.schema.clone(), tab.object_name.clone())
+                };
+                let reload_sidebar_cols = session.status.as_connected_mut().is_some_and(|connected| {
+                    if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                        connected.expanded_columns.entry((schema.clone(), table.clone()))
+                    {
+                        entry.insert(ColumnLoadState::Loading(col_req_id));
+                        true
+                    } else {
+                        false
+                    }
+                });
+                Some((connect_req_id, schema, table, reload_sidebar_cols))
+            })
+        else {
             return;
         };
-        let connect_req_id = session.active_connect_req_id;
-        let Some(tab_id) = session.active_tab else {
-            return;
-        };
-        let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) else {
-            return;
-        };
-        tab.structure_loading = true;
-        tab.latest_structure_req = Some(req_id);
-        let schema = tab.schema.clone();
-        let table = tab.object_name.clone();
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::DescribeTable {
                 session_id,
                 tab_id,
                 req_id,
                 connect_req_id,
-                schema,
-                table,
+                schema: schema.clone(),
+                table: table.clone(),
             });
+            if reload_sidebar_cols {
+                worker.send(WorkerCmd::LoadColumns {
+                    session_id,
+                    req_id: col_req_id,
+                    connect_req_id,
+                    schema,
+                    object: table,
+                });
+            }
+        }
+    }
+
+    pub fn reload_open_table_in_sidebar(&mut self, schema: &str, object_name: &str) {
+        let tab_id = self.active_session().and_then(|session| {
+            session
+                .tabs
+                .iter()
+                .find(|t| matches!(&t.content, TabContent::Table(tt) if tt.schema == schema && tt.object_name == object_name))
+                .map(|t| t.id)
+        });
+        if let Some(tab_id) = tab_id {
+            self.reload_table_tab(tab_id);
+        }
+    }
+
+    pub fn refresh_active_query_result(&mut self) {
+        self.clear_active_session_menus();
+        let Screen::Workspace(session_id) = self.screen else {
+            return;
+        };
+        struct ReadyRefresh {
+            tab_id: TabId,
+            result_idx: usize,
+            connect_req_id: RequestId,
+            engine: DbEngine,
+            policy: SafetyPolicy,
+            env: EnvTag,
+            sql: String,
+            row_limit: Option<usize>,
+            sql_mode: SqlSessionMode,
+        }
+        let ready = {
+            let Some(session) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let connect_req_id = session.active_connect_req_id;
+            let engine = session.profile.engine;
+            let policy = session.profile.safety;
+            let env = session.profile.env;
+            let sql_mode = session.sql_mode();
+            let is_connected = session.status.as_connected().is_some();
+            let Some(tab_id) = session.active_tab else {
+                return;
+            };
+            let Some(q) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) else {
+                return;
+            };
+            if q.running {
+                return;
+            }
+            let result_idx = q.active_result;
+            let Some(res) = q.active_result_if_visible_mut() else {
+                return;
+            };
+            res.row_menu = None;
+            res.space_menu = None;
+            if res.staged.has_changes() || res.committing {
+                res.rebuild_diff_state(engine);
+                res.diff_drawer_open = true;
+                self.set_notice("Commit or discard staged changes before refreshing query result", true);
+                return;
+            }
+            if !is_connected {
+                self.set_notice("Database is not connected. Reconnect before refreshing.", true);
+                return;
+            }
+            if res.refreshing {
+                return;
+            }
+            let sql = res.statement.sql.trim().to_owned();
+            if sql.is_empty() {
+                return;
+            }
+            ReadyRefresh {
+                tab_id,
+                result_idx,
+                connect_req_id,
+                engine,
+                policy,
+                env,
+                sql,
+                row_limit: q.row_limit,
+                sql_mode,
+            }
+        };
+        match evaluate_sql_safety_for_engine_with_session_mode(
+            ready.engine,
+            ready.policy,
+            ready.env,
+            std::slice::from_ref(&ready.sql),
+            ready.sql_mode.clone(),
+        ) {
+            SafetyDecision::Allow => {
+                let req_id = self.alloc_req_id();
+                if let Some(res) = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .and_then(|s| s.tab_mut(ready.tab_id))
+                    .and_then(WorkspaceTab::as_query_mut)
+                    .and_then(|q| q.results.get_mut(ready.result_idx))
+                {
+                    res.refreshing = true;
+                    res.pending_statement = None;
+                    res.refresh_req_id = Some(req_id);
+                }
+                if let Some(worker) = &self.worker {
+                    worker.send(WorkerCmd::RefreshQueryResult {
+                        session_id,
+                        tab_id: ready.tab_id,
+                        result_idx: ready.result_idx,
+                        req_id,
+                        connect_req_id: ready.connect_req_id,
+                        sql: ready.sql,
+                        row_limit: ready.row_limit,
+                        expected_sql_mode: ready.sql_mode,
+                    });
+                }
+            }
+            SafetyDecision::Block { reason, .. } => {
+                self.set_notice(reason, true);
+            }
+            SafetyDecision::RequireConfirmation {
+                policy,
+                env,
+                reason,
+                statements,
+                is_destructive,
+            } => {
+                self.overlay = OverlayState::SafetyConfirm(Box::new(SafetyConfirmModalState {
+                    session_id,
+                    connect_req_id: ready.connect_req_id,
+                    tab_id: ready.tab_id,
+                    policy,
+                    env,
+                    reason,
+                    statements,
+                    is_destructive,
+                    destructive_ack: false,
+                    pending: PendingProtectedAction::ExecuteSql {
+                        statements: vec![ready.sql.clone()],
+                        executed_sql_text: ready.sql,
+                        row_limit: ready.row_limit,
+                        approved_sql_mode: ready.sql_mode,
+                    },
+                }));
+            }
+        }
+    }
+
+    pub fn reload_active_tab(&mut self) {
+        let Some((tab_id, is_table)) = self
+            .active_session()
+            .and_then(SessionState::active_tab)
+            .map(|t| (t.id, matches!(t.content, TabContent::Table(_))))
+        else {
+            return;
+        };
+        if is_table {
+            self.reload_table_tab(tab_id);
+        } else {
+            self.refresh_active_query_result();
         }
     }
 
@@ -6841,6 +7069,7 @@ impl AppState {
     }
 
     pub fn reload_workspace(&mut self) {
+        self.clear_active_session_menus();
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };

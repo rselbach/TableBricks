@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use rune::{Align, Cursor, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, row, spacer, text, text_input};
+use rune::{
+    Align, Cursor, Cx, Drag, El, Phase, PointerEvent, PointerPress, ScrollSpec, Tx, col, el, icon, row, spacer, text,
+    text_input,
+};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit, MenuItem,
@@ -453,6 +456,12 @@ fn build_results_pane(
             .center()
             .gap(6.0)
             .padding(24.0)
+            .on_secondary_press(|s: &mut AppState, press, _| {
+                s.clear_active_session_menus();
+                if let Some(sess) = s.active_session_mut() {
+                    sess.workspace_menu = Some(press);
+                }
+            })
             .child(text("No results yet").font(k.ty.body_medium).color(c.text_base))
             .child(
                 text(format!(
@@ -840,6 +849,7 @@ fn build_result_grid(
             let row_id = res.row_id_string(visual_idx);
             let is_sel = res.table.is_selected(&row_id);
             let mut r = r.on_secondary_press(move |s: &mut AppState, press, _| {
+                s.clear_active_session_menus();
                 if let Some(res_mut) = s
                     .active_session_mut()
                     .and_then(SessionState::active_query_tab_mut)
@@ -1052,7 +1062,22 @@ fn build_result_grid(
         .build(s, k)
         .w_full()
         .grow(1.0)
-        .min_h(0.0);
+        .min_h(0.0)
+        .on_secondary_press_local(move |s: &mut AppState, ev: PointerEvent, _| {
+            if ev.y >= header_h {
+                s.clear_active_session_menus();
+                if let Some(res_mut) = s
+                    .active_session_mut()
+                    .and_then(SessionState::active_query_tab_mut)
+                    .and_then(QueryTabState::active_result_if_visible_mut)
+                {
+                    res_mut.space_menu = Some(PointerPress {
+                        x: ev.window_x,
+                        y: ev.window_y,
+                    });
+                }
+            }
+        });
 
     if can_insert {
         built = built.on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
@@ -1136,6 +1161,26 @@ fn build_result_grid(
 
     if let Some((row_key, press)) = res.row_menu {
         build_query_row_context_menu(session, res, row_key, press, grid_host, k, layer)
+    } else if let Some(press) = res.space_menu {
+        context_menu("query-space-ctx", grid_host, Some(press))
+            .item(
+                MenuItem::new("Refresh")
+                    .icon(&icons::REFRESH)
+                    .on_select(|s: &mut AppState| s.refresh_active_query_result()),
+            )
+            .on_close(|s: &mut AppState| {
+                if let Some(res_mut) = s
+                    .active_session_mut()
+                    .and_then(SessionState::active_query_tab_mut)
+                    .and_then(QueryTabState::active_result_if_visible_mut)
+                {
+                    res_mut.space_menu = None;
+                }
+            })
+            .build(k, layer)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
     } else {
         grid_host
     }
@@ -1275,6 +1320,12 @@ fn build_query_row_context_menu(
             tx.copy(insert_text.clone());
             s.set_notice("Copied row as SQL INSERT", false);
         }))
+        .separator()
+        .item(
+            MenuItem::new("Refresh")
+                .icon(&icons::REFRESH)
+                .on_select(|s: &mut AppState| s.refresh_active_query_result()),
+        )
         .on_close(|s: &mut AppState| {
             if let Some(res_mut) = s
                 .active_session_mut()

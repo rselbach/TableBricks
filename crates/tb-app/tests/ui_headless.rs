@@ -12389,3 +12389,268 @@ fn inline_cell_edit_commits_on_leave_tab_and_cmd_s_and_discards_on_escape() {
         "Cmd+S must commit the active inline cell edit before opening the diff drawer"
     );
 }
+
+fn right_click(rt: &mut Runtime<AppState>, x: f32, y: f32) {
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    settle_frames(rt);
+}
+
+fn click_menu_item(rt: &mut Runtime<AppState>, label: &str) {
+    let item = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.role == "menuitem" && el.label.as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("missing menu item {label:?}"));
+    let cx = item.rect[0] + item.rect[2] * 0.5;
+    let cy = item.rect[1] + item.rect[3] * 0.5;
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    settle_frames(rt);
+}
+
+#[test]
+fn right_click_refresh_works_on_records_empty_space_and_open_sidebar_table() {
+    let mut profile = ConnectionProfile::new_sqlite("Greendale SQLite", ":memory:");
+    profile.safety = SafetyPolicy::Unrestricted;
+    let conn_id = profile.id;
+
+    let mut state = AppState::init_in_memory(StoreData {
+        version: tb_core::storage::STORE_SCHEMA_VERSION,
+        folders: Vec::new(),
+        connections: vec![profile],
+    });
+    state.appearance = ColorScheme::Dark;
+
+    let sqlite_connector: SessionConnector = Arc::new(|profile, password, db_override| {
+        let profile = profile.clone();
+        let password = password.clone();
+        let db_override = db_override.clone();
+        Box::pin(async move { connect_session(&profile, password.as_deref(), db_override.as_deref()).await })
+    });
+    state.worker = Some(WorkerBridge::spawn_with_connector(sqlite_connector).expect("spawn sqlite worker"));
+
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.on_key = Some(tb_app::platform::handle_global_key);
+    rt.poll = Some(AppState::poll);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| s.start_or_focus_connection(conn_id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(|s| s.status.as_connected())
+            .is_some()
+    });
+
+    // Seed two tables (`students` and `courses`) via SQL and reload workspace objects.
+    rt.update(|s, tx| {
+        s.open_new_query_tab(tx);
+        if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            q.editor = rune::TextEdit::new(
+                "CREATE TABLE students (student_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL);\n\
+                 INSERT INTO students (student_id, full_name) VALUES (1, 'Troy Barnes'), (2, 'Abed Nadir');\n\
+                 CREATE TABLE courses (course_id INTEGER PRIMARY KEY, title TEXT NOT NULL);\n\
+                 INSERT INTO courses (course_id, title) VALUES (1, 'Ladders');\n\
+                 SELECT student_id, full_name FROM students ORDER BY student_id;",
+            );
+        }
+        s.run_active_query(true);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.running && q.results.len() == 5)
+    });
+    rt.update(|s, _| s.reload_workspace());
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(|s| s.status.as_connected())
+            .is_some_and(|c| c.objects.iter().any(|o| o.name == "students") && c.objects.iter().any(|o| o.name == "courses"))
+    });
+
+    // 1. Query result: right-click a record -> Refresh, and right-click empty space -> Refresh.
+    rt.update(|s, _| s.select_active_query_result_tab(4));
+    settle_frames(&mut rt);
+
+    let (qr0_x, qr0_y) = rt.find("r-0").expect("query result row 0");
+    right_click(&mut rt, qr0_x, qr0_y);
+    assert!(
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .is_some_and(|r| r.row_menu.is_some())
+    );
+    let q_req_before = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_query_tab)
+        .and_then(tb_app::state::QueryTabState::active_result_state)
+        .expect("res")
+        .refresh_req_id;
+    click_menu_item(&mut rt, "Refresh");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .is_some_and(|r| !r.refreshing && r.statement.rows.len() == 2)
+    });
+    let q_logs_after_row_refresh = rt.state.active_session().expect("session").console_entries.len();
+    assert!(q_req_before.is_none());
+
+    let q_grid_rect = element_rect(&rt, "query-grid-clip");
+    let q_last_rect = element_rect(&rt, "r-1");
+    let q_empty_y = (q_last_rect[1] + q_last_rect[3] + 36.0).min(q_grid_rect[1] + q_grid_rect[3] - 12.0);
+    right_click(&mut rt, q_grid_rect[0] + 160.0, q_empty_y);
+    assert!(
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .is_some_and(|r| r.space_menu.is_some())
+    );
+    click_menu_item(&mut rt, "Refresh");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(tb_app::state::QueryTabState::active_result_state)
+            .is_some_and(|r| !r.refreshing)
+            && rt.state.active_session().expect("session").console_entries.len() > q_logs_after_row_refresh
+    });
+
+    // 2. Open `students` table tab (leaving `courses` closed in the sidebar).
+    rt.update(|s, tx| s.select_object("main".to_owned(), "students".to_owned(), tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.object_name == "students" && !t.page_loading && !t.structure_loading && t.page.is_some())
+    });
+    settle_frames(&mut rt);
+
+    // Closed table in sidebar must NOT open sidebar context menu.
+    let (courses_x, courses_y) = rt.find("sidebar/obj/main.courses").expect("sidebar courses item");
+    right_click(&mut rt, courses_x, courses_y);
+    assert!(
+        rt.state.active_session().expect("session").sidebar_obj_menu.is_none(),
+        "non-open table in sidebar should not open refresh context menu"
+    );
+
+    // Open table in sidebar opens `sidebar-obj-ctx` with Refresh (and Escape dismisses it).
+    let (students_x, students_y) = rt.find("sidebar/obj/main.students").expect("sidebar students item");
+    right_click(&mut rt, students_x, students_y);
+    assert!(rt.state.active_session().expect("session").sidebar_obj_menu.is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt);
+    assert!(rt.state.active_session().expect("session").sidebar_obj_menu.is_none());
+
+    right_click(&mut rt, students_x, students_y);
+    assert!(rt.state.active_session().expect("session").sidebar_obj_menu.is_some());
+    let req_before_sidebar = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .expect("table tab")
+        .latest_page_req;
+    click_menu_item(&mut rt, "Refresh");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.latest_page_req != req_before_sidebar && !t.page_loading && !t.structure_loading)
+    });
+
+    // 3. Record in table data grid -> Refresh.
+    let (tr0_x, tr0_y) = rt.find("r-0").expect("table row 0");
+    right_click(&mut rt, tr0_x, tr0_y);
+    assert!(
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.row_menu.is_some())
+    );
+    let req_before_row = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .expect("table tab")
+        .latest_page_req;
+    click_menu_item(&mut rt, "Refresh");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.latest_page_req != req_before_row && !t.page_loading && !t.structure_loading)
+    });
+
+    // 4. Empty space below records in table data grid -> Refresh.
+    let data_grid_rect = element_rect(&rt, "data-grid-clip");
+    let data_last_rect = element_rect(&rt, "r-1");
+    let data_empty_y = (data_last_rect[1] + data_last_rect[3] + 40.0).min(data_grid_rect[1] + data_grid_rect[3] - 20.0);
+    right_click(&mut rt, data_grid_rect[0] + 180.0, data_empty_y);
+    assert!(
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.space_menu.is_some() && t.row_menu.is_none() && t.header_menu.is_none())
+    );
+    let req_before_space = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .expect("table tab")
+        .latest_page_req;
+    click_menu_item(&mut rt, "Refresh");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.latest_page_req != req_before_space && !t.page_loading && !t.structure_loading)
+    });
+
+    // Right-clicking a column header still opens header_menu, not space_menu.
+    let (hdr_x, hdr_y) = rt.find("header/full_name").expect("full_name header");
+    right_click(&mut rt, hdr_x, hdr_y);
+    assert!(
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .is_some_and(|t| t.header_menu.is_some() && t.space_menu.is_none())
+    );
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt);
+
+    // 5. Empty workspace stage (`stage-ready`, no open tabs) -> Refresh reloads workspace.
+    rt.update(|s, tx| {
+        let tab_ids: Vec<_> = s
+            .active_session()
+            .expect("session")
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        for tid in tab_ids {
+            s.close_tab(tid, tx);
+        }
+    });
+    settle_frames(&mut rt);
+
+    let stage_rect = element_rect(&rt, "stage-ready");
+    right_click(&mut rt, stage_rect[0] + 40.0, stage_rect[1] + 40.0);
+    assert!(rt.state.active_session().expect("session").workspace_menu.is_some());
+    let ws_req_before = rt.state.active_session().expect("session").latest_req_id;
+    click_menu_item(&mut rt, "Refresh");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        let sess = rt.state.active_session().expect("session");
+        sess.latest_req_id != ws_req_before
+            && sess
+                .status
+                .as_connected()
+                .is_some_and(|c| c.objects.iter().any(|o| o.name == "students"))
+    });
+}
