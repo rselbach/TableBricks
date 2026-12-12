@@ -11412,6 +11412,22 @@ fn multi_session_rail_auto_hides_opens_sibling_via_cmd_k_dedups_and_fills_no_db_
 }
 
 #[test]
+fn new_database_joins_its_siblings_and_closing_it_selects_the_next_connection() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-multi-session-dark");
+    let original = rt.state.sessions.keys().copied().collect::<Vec<_>>();
+    rt.update(|s, tx| s.open_database_session("greendale_library".to_owned(), tx));
+    let added = rt.state.active_session().expect("new session").id;
+    assert_eq!(
+        rt.state.sessions.keys().copied().collect::<Vec<_>>(),
+        [original[0], original[1], added, original[2], original[3]]
+    );
+    rt.update(|s, tx| s.close_active_session(tx));
+    assert_eq!(rt.state.sessions.keys().copied().collect::<Vec<_>>(), original);
+    assert_eq!(rt.state.screen, Screen::Workspace(original[2]));
+}
+
+#[test]
 fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-multi-session-dark");

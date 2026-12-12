@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Local;
+use indexmap::IndexMap;
 use rune::{ColorScheme, FileDialogOptions, KeyEvent, PointerPress, PopupMenuRequest, TextEdit, Tx};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::shell::TabDragState;
@@ -2299,8 +2300,7 @@ pub struct AppState {
     pub pending_profile_save: Option<PendingProfileSave>,
     pub pending_profile_delete: Option<PendingProfileDelete>,
     pub pending_credential_deletes: HashSet<ConnectionId>,
-    pub sessions: HashMap<SessionId, SessionState>,
-    pub session_order: Vec<SessionId>,
+    pub sessions: IndexMap<SessionId, SessionState>,
     pub session_rail_width: f32,
     pub session_rail_drag_saved_width: Option<f32>,
     pub rail_hovered_session: Option<SessionId>,
@@ -2404,8 +2404,7 @@ impl AppState {
             pending_profile_save: None,
             pending_profile_delete: None,
             pending_credential_deletes: HashSet::new(),
-            sessions: HashMap::new(),
-            session_order: Vec::new(),
+            sessions: IndexMap::new(),
             session_rail_width: SESSION_RAIL_DEFAULT_WIDTH,
             session_rail_drag_saved_width: None,
             rail_hovered_session: None,
@@ -2977,52 +2976,17 @@ impl AppState {
         self.connections = data.connections;
     }
 
-    pub fn ordered_session_ids(&self) -> Vec<SessionId> {
-        let mut ordered = Vec::with_capacity(self.sessions.len());
-        let mut seen = HashSet::with_capacity(self.sessions.len());
-        for &sid in &self.session_order {
-            if self.sessions.contains_key(&sid) && seen.insert(sid) {
-                ordered.push(sid);
-            }
-        }
-        let mut extra: Vec<SessionId> = self
-            .sessions
-            .keys()
-            .copied()
-            .filter(|sid| !seen.contains(sid))
-            .collect();
-        extra.sort_unstable();
-        ordered.extend(extra);
-        ordered
+    fn insert_session(&mut self, session: SessionState) {
+        let index = self.sessions.get_index_of(&session.id).unwrap_or_else(|| {
+            self.sessions.values()
+                .rposition(|other| other.profile.id == session.profile.id)
+                .map_or(self.sessions.len(), |last| last + 1)
+        });
+        self.sessions.shift_insert(index, session.id, session);
     }
 
-    fn insert_session_ordered(&mut self, sid: SessionId, session: SessionState) {
-        let conn_id = session.profile.id;
-        let mut order = self.ordered_session_ids();
-        self.sessions.insert(sid, session);
-        order.retain(|id| self.sessions.contains_key(id));
-        if !order.contains(&sid) {
-            if let Some(last_idx) = order
-                .iter()
-                .rposition(|id| self.sessions.get(id).is_some_and(|s| s.profile.id == conn_id))
-            {
-                order.insert(last_idx + 1, sid);
-            } else {
-                order.push(sid);
-            }
-        }
-        self.session_order = order;
-    }
-
-    pub fn sessions_for_connection(&self, connection_id: ConnectionId) -> Vec<SessionId> {
-        self.ordered_session_ids()
-            .into_iter()
-            .filter(|sid| {
-                self.sessions
-                    .get(sid)
-                    .is_some_and(|s| s.profile.id == connection_id)
-            })
-            .collect()
+    pub fn sessions_for_connection(&self, id: ConnectionId) -> impl Iterator<Item = SessionId> + '_ {
+        self.sessions.values().filter(move |s| s.profile.id == id).map(|s| s.id)
     }
 
     pub fn find_session_for_connection_and_database(
@@ -3030,11 +2994,9 @@ impl AppState {
         connection_id: ConnectionId,
         database: &str,
     ) -> Option<SessionId> {
-        self.ordered_session_ids().into_iter().find(|sid| {
-            self.sessions.get(sid).is_some_and(|s| {
-                s.profile.id == connection_id && s.current_database_name() == Some(database)
-            })
-        })
+        self.sessions.values()
+            .find(|s| s.profile.id == connection_id && s.current_database_name() == Some(database))
+            .map(|s| s.id)
     }
 
     pub fn find_session_for_connection(&self, connection_id: ConnectionId) -> Option<SessionId> {
@@ -3056,7 +3018,7 @@ impl AppState {
         {
             return Some(active_sid);
         }
-        self.sessions_for_connection(connection_id).into_iter().next()
+        self.sessions_for_connection(connection_id).next()
     }
 
     fn sync_pane_layout(&mut self, from_sid: Option<SessionId>, to_sid: SessionId) {
@@ -3676,13 +3638,11 @@ impl AppState {
         if self.launcher_selected == Some(id) {
             self.launcher_selected = self.connections.first().map(|c| c.id);
         }
-        let to_close = self.sessions_for_connection(id);
+        let to_close: Vec<_> = self.sessions_for_connection(id).collect();
         if let Screen::Workspace(active_sid) = self.screen
             && to_close.contains(&active_sid)
             && let Some(survivor_sid) = self
-                .ordered_session_ids()
-                .into_iter()
-                .find(|sid| !to_close.contains(sid))
+                .sessions.values().find(|s| s.profile.id != id).map(|s| s.id)
         {
             self.sync_pane_layout(Some(active_sid), survivor_sid);
         }
@@ -3690,8 +3650,7 @@ impl AppState {
             if let Some(worker) = &self.worker {
                 worker.send(WorkerCmd::Disconnect { session_id: sid });
             }
-            self.sessions.remove(&sid);
-            self.session_order.retain(|&id| id != sid);
+            self.sessions.shift_remove(&sid);
             if self.rail_hovered_session == Some(sid) {
                 self.rail_hovered_session = None;
             }
@@ -3703,9 +3662,7 @@ impl AppState {
             && !self.sessions.contains_key(&active_sid)
         {
             self.screen = self
-                .ordered_session_ids()
-                .first()
-                .copied()
+                .sessions.keys().next().copied()
                 .map_or(Screen::Launcher, Screen::Workspace);
         }
         self.delete_confirm_error = None;
@@ -3820,7 +3777,7 @@ impl AppState {
             session.inspector_pane.set_width(ins_w);
             session.inspector_pane.set_open(ins_open);
         }
-        self.insert_session_ordered(session_id, session);
+        self.insert_session(session);
         self.sync_pane_layout(prev_sid, session_id);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
@@ -4008,7 +3965,7 @@ impl AppState {
             }));
         }
 
-        self.insert_session_ordered(new_sid, session);
+        self.insert_session(session);
         self.sync_pane_layout(Some(cur_sid), new_sid);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
@@ -6770,7 +6727,7 @@ impl AppState {
         session.sidebar_pane.set_open(sb_open);
         session.inspector_pane.set_width(ins_w);
         session.inspector_pane.set_open(ins_open);
-        self.insert_session_ordered(session_id, session);
+        self.insert_session(session);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
         self.screen = Screen::Workspace(session_id);
@@ -6912,12 +6869,10 @@ impl AppState {
             );
             return;
         }
-        let ordered = self.ordered_session_ids();
-        let next_active = ordered.iter().position(|&id| id == session_id).and_then(|idx| {
-            ordered
-                .get(idx + 1)
-                .copied()
-                .or_else(|| idx.checked_sub(1).and_then(|i| ordered.get(i).copied()))
+        let next_active = self.sessions.get_index_of(&session_id).and_then(|idx| {
+            self.sessions.get_index(idx + 1)
+                .or_else(|| idx.checked_sub(1).and_then(|prev| self.sessions.get_index(prev)))
+                .map(|(&id, _)| id)
         });
         let was_active = self.screen == Screen::Workspace(session_id);
         if was_active && let Some(next_sid) = next_active {
@@ -6926,8 +6881,7 @@ impl AppState {
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::Disconnect { session_id });
         }
-        self.sessions.remove(&session_id);
-        self.session_order.retain(|&id| id != session_id);
+        self.sessions.shift_remove(&session_id);
         if self.rail_hovered_session == Some(session_id) {
             self.rail_hovered_session = None;
         }
@@ -6956,23 +6910,16 @@ impl AppState {
     }
 
     pub fn cycle_session(&mut self, delta: isize, tx: &mut Tx) {
-        let ordered = self.ordered_session_ids();
-        if ordered.len() <= 1 {
+        let len = self.sessions.len();
+        if len <= 1 {
             return;
         }
-        let target = match self.screen {
-            Screen::Workspace(cur_sid) => ordered
-                .iter()
-                .position(|&id| id == cur_sid)
-                .map(|idx| {
-                    let len = ordered.len() as isize;
-                    let next = (idx as isize + delta).rem_euclid(len) as usize;
-                    ordered[next]
-                })
-                .unwrap_or(ordered[0]),
-            Screen::Launcher => ordered[0],
+        let index = match self.screen {
+            Screen::Workspace(id) => self.sessions.get_index_of(&id)
+                .map_or(0, |i| (i as isize + delta).rem_euclid(len as isize) as usize),
+            Screen::Launcher => 0,
         };
-        self.switch_to_session(target, tx);
+        self.switch_to_session(self.sessions[index].id, tx);
     }
 
     pub fn open_picker(&mut self, kind: PickerKind, tx: &mut Tx) {

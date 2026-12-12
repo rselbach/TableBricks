@@ -4596,6 +4596,7 @@ name = "tb-app"
 version = "0.4.0"
 dependencies = [
  "chrono",
+ "indexmap",
  "rune",
  "rune-kit",
  "tb-core",

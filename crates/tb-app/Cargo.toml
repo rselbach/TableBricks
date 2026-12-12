@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+indexmap = "2"
 rune.workspace = true
 rune-kit.workspace = true
 tokio.workspace = true

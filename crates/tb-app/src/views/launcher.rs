@@ -106,12 +106,9 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
                     .px(8.0)
                     .pt(6.0),
             );
-        for sid in s.ordered_session_ids() {
-            let Some(sess) = s.sessions.get(&sid) else {
-                continue;
-            };
+        for (&sid, sess) in &s.sessions {
             let env_pal = theme::env_colors(sess.profile.env, sess.profile.color, k.dark);
-            let sibling_count = s.sessions_for_connection(sess.profile.id).len();
+            let sibling_count = s.sessions_for_connection(sess.profile.id).count();
             let display = match sess
                 .current_database_name()
                 .filter(|db| !db.is_empty() && (sibling_count > 1 || *db != sess.profile.name))
@@ -460,7 +457,7 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
     let c = &k.c;
     let id = profile.id;
     let selected = s.launcher_selected == Some(id);
-    let open_count = s.sessions_for_connection(id).len();
+    let open_count = s.sessions_for_connection(id).count();
     let is_open = open_count > 0;
     let env_pal = theme::env_colors(profile.env, profile.color, k.dark);
 

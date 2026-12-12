@@ -182,10 +182,7 @@ pub fn build(
 
 fn group_pods(s: &AppState) -> Vec<PodGroup<'_>> {
     let mut pods: Vec<PodGroup<'_>> = Vec::new();
-    for sid in s.ordered_session_ids() {
-        let Some(sess) = s.sessions.get(&sid) else {
-            continue;
-        };
+    for sess in s.sessions.values() {
         if let Some(last) = pods.last_mut()
             && last.conn_id == sess.profile.id
         {

@@ -1464,6 +1464,5 @@ fn setup_multi_session_workspace(s: &mut AppState, dark: bool) {
     s.sessions.insert(sid2, s2);
     s.sessions.insert(sid3, s3);
     s.sessions.insert(sid4, s4);
-    s.session_order = vec![sid1, sid2, sid3, sid4];
     s.screen = Screen::Workspace(sid1);
 }

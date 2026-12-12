@@ -205,7 +205,7 @@ fn collect_entries(s: &AppState, picker: &PickerState, dark: bool) -> Vec<Picker
                 subtitle: conn.endpoint_summary(),
                 env_tag: conn.env.short_tag(),
                 env_pal: theme::env_colors(conn.env, conn.color, dark),
-                open_count: s.sessions_for_connection(conn.id).len(),
+                open_count: s.sessions_for_connection(conn.id).count(),
             })
             .collect(),
         PickerKind::QuickJump => {
