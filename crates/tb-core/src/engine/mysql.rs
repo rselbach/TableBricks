@@ -19,7 +19,7 @@ use crate::engine::{
     ExecutedSql, FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, MysqlRawValue, PageRequest, QueryBatchResult,
     QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, StableOrderKey, TableMetaWithOrder,
     TablePage, TableStats, TableStructure, TableTransactionSupport, TransactionOutcome, attach_foreign_keys_to_columns,
-    decode_hex, last_page_offset,
+    decode_hex, PageStep,
 };
 use crate::explain::{ExplainPlan, build_explain_sql_for_engine};
 use crate::staging::{
@@ -1129,8 +1129,6 @@ impl DbSession for MysqlSession {
     }
 
     async fn fetch_table_page(&self, req: &PageRequest) -> Result<(TablePage, Vec<ExecutedSql>), DbError> {
-        let limit = req.limit.clamp(1, 5000);
-        let offset = req.offset.max(0);
         let meta = self.fetch_column_metas_and_order(&req.schema, &req.table).await?;
         let columns = meta.columns;
         let foreign_keys = meta.foreign_keys;
@@ -1191,58 +1189,25 @@ impl DbSession for MysqlSession {
             .map_err(DbError::InvalidInput)?;
         }
 
-        if columns.is_empty() {
+        let mut page = TablePage::for_request(req, columns, foreign_keys)?;
+        let mut logs = Vec::new();
+        if page.columns.is_empty() {
             lease.return_clean();
-            return Ok((
-                TablePage {
-                    columns,
-                    foreign_keys: Vec::new(),
-                    rows: Vec::new(),
-                    raw_rows: Vec::new(),
-                    transaction_support: TableTransactionSupport::Supported,
-                    offset: 0,
-                    limit,
-                    total_rows_estimate: Some(0),
-                    total_is_exact: true,
-                    has_more: false,
-                    elapsed_ms: 0,
-                },
-                Vec::new(),
-            ));
+            return Ok((page, logs));
         }
-
-        if let Some(sort) = &req.sort
-            && !columns.iter().any(|c| c.name == sort.column)
-        {
-            return Err(DbError::InvalidInput(format!(
-                "unknown sort column: {}",
-                sort.column
-            )));
-        }
-
-        let mut effective_offset = offset;
-        let first_batch = self
-            .execute_mysql_page_query(conn, &columns, req, &stable_order, limit, effective_offset)
-            .await?;
-        let elapsed_ms = first_batch.log.duration_ms;
-        let mut logs = vec![first_batch.log];
-        let mut decoded_rows = first_batch.rows;
-        let mut raw_rows = first_batch.raw_rows;
-        let mut has_more = first_batch.has_more;
-
-        let filter_trimmed = req
-            .filter_where
-            .as_deref()
-            .map(str::trim)
-            .filter(|w| !w.is_empty());
-        let filter_active = filter_trimmed.is_some();
-
-        if decoded_rows.is_empty() && effective_offset > 0 {
+        let filter = req.filter_where.as_deref().map(str::trim).filter(|w| !w.is_empty());
+        loop {
+            let batch = self.execute_mysql_page_query(conn, &page.columns, req, &stable_order, page.limit, page.offset).await?;
+            match page.accept_batch(batch, &mut logs) {
+                PageStep::Done => break,
+                PageStep::RetryFromStart => continue,
+                PageStep::Count => {}
+            }
             let mut count_sql = format!(
                 "SELECT COUNT(*) FROM {}",
                 DbEngine::Mysql.qualify_ident(&req.schema, &req.table)
             );
-            if let Some(trimmed) = filter_trimmed {
+            if let Some(trimmed) = filter {
                 count_sql.push_str(&format!(" WHERE ({trimmed})"));
             }
             let count_start = Instant::now();
@@ -1256,67 +1221,18 @@ impl DbSession for MysqlSession {
                 .as_ref()
                 .and_then(|r| value_to_opt_i64(r.as_ref(0).unwrap_or(&Value::NULL)))
                 .unwrap_or(0);
-            if actual_total <= 0 {
-                effective_offset = 0;
-                has_more = false;
-            } else {
-                let recovered_offset = last_page_offset(actual_total, limit);
-                let rec_batch = self
-                    .execute_mysql_page_query(conn, &columns, req, &stable_order, limit, recovered_offset)
-                    .await?;
-                logs.push(rec_batch.log);
-                effective_offset = recovered_offset;
-                decoded_rows = rec_batch.rows;
-                raw_rows = rec_batch.raw_rows;
-                has_more = rec_batch.has_more;
-
-                if decoded_rows.is_empty() && effective_offset > 0 {
-                    let zero_batch = self
-                        .execute_mysql_page_query(conn, &columns, req, &stable_order, limit, 0)
-                        .await?;
-                    logs.push(zero_batch.log);
-                    effective_offset = 0;
-                    decoded_rows = zero_batch.rows;
-                    raw_rows = zero_batch.raw_rows;
-                    has_more = zero_batch.has_more;
-                }
+            if !page.recover_offset(actual_total) {
+                break;
             }
         }
 
-        let (transaction_support, table_rows_est, meta_log) =
-            self.fetch_mysql_table_meta(conn, &req.schema, &req.table).await?;
-        if let Some(log) = meta_log
-            && has_more
-            && !filter_active
-        {
-            logs.push(log);
+        let (support, estimate, meta_log) = self.fetch_mysql_table_meta(conn, &req.schema, &req.table).await?;
+        page.transaction_support = support;
+        if page.has_more && filter.is_none() {
+            logs.extend(meta_log);
+            page.total_rows_estimate = estimate;
         }
-
-        let (total_rows_estimate, total_is_exact) = if !has_more {
-            debug_assert!(!decoded_rows.is_empty() || effective_offset == 0);
-            (Some(effective_offset + decoded_rows.len() as i64), true)
-        } else if !filter_active {
-            (table_rows_est, false)
-        } else {
-            (None, false)
-        };
-
-        Ok((
-            TablePage {
-                columns,
-                foreign_keys,
-                rows: decoded_rows,
-                raw_rows,
-                transaction_support,
-                offset: effective_offset,
-                limit,
-                total_rows_estimate,
-                total_is_exact,
-                has_more,
-                elapsed_ms,
-            },
-            logs,
-        ))
+        Ok((page, logs))
     }
 
     async fn describe_table(&self, schema: &str, table: &str) -> Result<(TableStructure, Vec<ExecutedSql>), DbError> {

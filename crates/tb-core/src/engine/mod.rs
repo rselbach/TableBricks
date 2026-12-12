@@ -442,7 +442,62 @@ pub struct TablePage {
     pub elapsed_ms: u64,
 }
 
+enum PageStep {
+    Done,
+    Count,
+    RetryFromStart,
+}
+
 impl TablePage {
+    fn for_request(req: &PageRequest, columns: Vec<ColumnMeta>, foreign_keys: Vec<ForeignKeyRef>) -> Result<Self, DbError> {
+        if !columns.is_empty()
+            && let Some(sort) = &req.sort
+            && !columns.iter().any(|c| c.name == sort.column)
+        {
+            return Err(DbError::InvalidInput(format!("unknown sort column: {}", sort.column)));
+        }
+        Ok(Self {
+            offset: if columns.is_empty() { 0 } else { req.offset.max(0) },
+            limit: req.limit.clamp(1, 5000),
+            foreign_keys: if columns.is_empty() { Vec::new() } else { foreign_keys },
+            columns,
+            rows: Vec::new(),
+            raw_rows: Vec::new(),
+            transaction_support: TableTransactionSupport::Supported,
+            total_rows_estimate: Some(0),
+            total_is_exact: true,
+            has_more: false,
+            elapsed_ms: 0,
+        })
+    }
+
+    fn accept_batch(&mut self, batch: DecodedPageBatch, logs: &mut Vec<ExecutedSql>) -> PageStep {
+        let first = logs.is_empty();
+        if first {
+            self.elapsed_ms = batch.log.duration_ms;
+        }
+        logs.push(batch.log);
+        if batch.rows.is_empty() && self.offset > 0 {
+            if first {
+                return PageStep::Count;
+            }
+            // The last page vanished between COUNT and SELECT. Try offset zero once.
+            self.offset = 0;
+            return PageStep::RetryFromStart;
+        }
+        self.rows = batch.rows;
+        self.raw_rows = batch.raw_rows;
+        self.has_more = batch.has_more;
+        self.total_is_exact = !self.has_more;
+        self.total_rows_estimate = self.total_is_exact.then(|| self.offset + self.rows.len() as i64);
+        PageStep::Done
+    }
+
+    fn recover_offset(&mut self, count: i64) -> bool {
+        self.offset = last_page_offset(count, self.limit);
+        count > 0
+    }
+
     pub fn raw_row(&self, idx: usize) -> Option<&[RawCellValue]> {
         self.raw_rows.get(idx).map(Vec::as_slice)
     }

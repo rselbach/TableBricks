@@ -2105,7 +2105,7 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
         assert_eq!(far_oob.total_rows_estimate, Some(5));
         assert!(far_oob.total_is_exact);
 
-        let (filtered_oob, _) = ro_session
+        let (filtered_oob, recovery_logs) = ro_session
             .fetch_table_page(&PageRequest {
                 schema: "main".to_owned(),
                 table: "heap_items".to_owned(),
@@ -2116,6 +2116,12 @@ fn live_sqlite_pagination_determinism_and_offset_recovery() {
             })
             .await
             .expect("filtered out-of-range recovery");
+        assert_eq!(recovery_logs.len(), 3);
+        assert!(recovery_logs[0].sql.ends_with("LIMIT 3 OFFSET 10"));
+        assert!(recovery_logs[1].sql.contains("COUNT(*)"));
+        assert!(recovery_logs[2].sql.ends_with("LIMIT 3 OFFSET 2"));
+        assert!(recovery_logs.iter().all(|log| log.sql.contains("category = 'Study'")));
+        assert_eq!(filtered_oob.rows.len(), filtered_oob.raw_rows.len());
         assert_eq!(filtered_oob.offset, 2);
         assert_eq!(filtered_oob.rows.len(), 1);
         assert_eq!(filtered_oob.total_rows_estimate, Some(3));

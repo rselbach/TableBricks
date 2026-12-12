@@ -24,7 +24,7 @@ use crate::engine::{
     ExecutedSql, FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, PageRequest, PostgresRawValue, QueryBatchResult,
     QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, StableOrderKey, TablePage, TableStats,
     TableStructure, TableTransactionSupport, TransactionOutcome, attach_foreign_keys_to_columns, encode_hex,
-    last_page_offset,
+    PageStep,
 };
 use crate::explain::{ExplainPlan, build_explain_sql};
 use crate::staging::{
@@ -1266,63 +1266,28 @@ impl DbSession for PostgresSession {
             )
             .map_err(DbError::InvalidInput)?;
         }
-        let limit = req.limit.clamp(1, 5000);
-        let offset = req.offset.max(0);
         let (columns, foreign_keys, _) = self.fetch_column_metas(&req.schema, &req.table).await?;
 
-        if columns.is_empty() {
-            return Ok((
-                TablePage {
-                    columns,
-                    foreign_keys: Vec::new(),
-                    rows: Vec::new(),
-                    raw_rows: Vec::new(),
-                    transaction_support: TableTransactionSupport::Supported,
-                    offset: 0,
-                    limit,
-                    total_rows_estimate: Some(0),
-                    total_is_exact: true,
-                    has_more: false,
-                    elapsed_ms: 0,
-                },
-                Vec::new(),
-            ));
+        let mut page = TablePage::for_request(req, columns, foreign_keys)?;
+        let mut logs = Vec::new();
+        if page.columns.is_empty() {
+            return Ok((page, logs));
         }
-
-        if let Some(sort) = &req.sort
-            && !columns.iter().any(|c| c.name == sort.column)
-        {
-            return Err(DbError::InvalidInput(format!(
-                "unknown sort column: {}",
-                sort.column
-            )));
-        }
-
         let stable_order = self.fetch_stable_order_keys(&req.schema, &req.table).await?;
-        let mut effective_offset = offset;
-        let first_batch = self
-            .execute_pg_page_query(&columns, req, &stable_order, limit, effective_offset)
-            .await?;
-        let elapsed_ms = first_batch.log.duration_ms;
-        let mut logs = vec![first_batch.log];
-        let mut decoded_rows = first_batch.rows;
-        let mut raw_rows = first_batch.raw_rows;
-        let mut has_more = first_batch.has_more;
-
-        let filter_trimmed = req
-            .filter_where
-            .as_deref()
-            .map(str::trim)
-            .filter(|w| !w.is_empty());
-        let filter_active = filter_trimmed.is_some();
-
-        if decoded_rows.is_empty() && effective_offset > 0 {
+        let filter = req.filter_where.as_deref().map(str::trim).filter(|w| !w.is_empty());
+        loop {
+            let batch = self.execute_pg_page_query(&page.columns, req, &stable_order, page.limit, page.offset).await?;
+            match page.accept_batch(batch, &mut logs) {
+                PageStep::Done => break,
+                PageStep::RetryFromStart => continue,
+                PageStep::Count => {}
+            }
             let mut count_sql = format!(
                 "SELECT COUNT(*)::bigint FROM {}.{}",
                 quote_ident(&req.schema),
                 quote_ident(&req.table)
             );
-            if let Some(trimmed) = filter_trimmed {
+            if let Some(trimmed) = filter {
                 count_sql.push_str(&format!(" WHERE ({trimmed})"));
             }
             let count_start = Instant::now();
@@ -1337,30 +1302,8 @@ impl DbSession for PostgresSession {
                 error: None,
             });
             let actual_total: i64 = count_row.get(0);
-            if actual_total <= 0 {
-                effective_offset = 0;
-                has_more = false;
-            } else {
-                let recovered_offset = last_page_offset(actual_total, limit);
-                let rec_batch = self
-                    .execute_pg_page_query(&columns, req, &stable_order, limit, recovered_offset)
-                    .await?;
-                logs.push(rec_batch.log);
-                effective_offset = recovered_offset;
-                decoded_rows = rec_batch.rows;
-                raw_rows = rec_batch.raw_rows;
-                has_more = rec_batch.has_more;
-
-                if decoded_rows.is_empty() && effective_offset > 0 {
-                    let zero_batch = self
-                        .execute_pg_page_query(&columns, req, &stable_order, limit, 0)
-                        .await?;
-                    logs.push(zero_batch.log);
-                    effective_offset = 0;
-                    decoded_rows = zero_batch.rows;
-                    raw_rows = zero_batch.raw_rows;
-                    has_more = zero_batch.has_more;
-                }
+            if !page.recover_offset(actual_total) {
+                break;
             }
         }
 
@@ -1376,10 +1319,7 @@ impl DbSession for PostgresSession {
             }
         }
 
-        let (total_rows_estimate, total_is_exact) = if !has_more {
-            debug_assert!(!decoded_rows.is_empty() || effective_offset == 0);
-            (Some(effective_offset + decoded_rows.len() as i64), true)
-        } else if !filter_active {
+        if page.has_more && filter.is_none() {
             let est_sql = "SELECT CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE NULL END \
                            FROM pg_catalog.pg_class c \
                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -1402,27 +1342,9 @@ impl DbSession for PostgresSession {
                 duration_ms: est_start.elapsed().as_millis() as u64,
                 error: None,
             });
-            (est, false)
-        } else {
-            (None, false)
-        };
-
-        Ok((
-            TablePage {
-                columns,
-                foreign_keys,
-                rows: decoded_rows,
-                raw_rows,
-                transaction_support: TableTransactionSupport::Supported,
-                offset: effective_offset,
-                limit,
-                total_rows_estimate,
-                total_is_exact,
-                has_more,
-                elapsed_ms,
-            },
-            logs,
-        ))
+            page.total_rows_estimate = est;
+        }
+        Ok((page, logs))
     }
 
     async fn describe_table(&self, schema: &str, table: &str) -> Result<(TableStructure, Vec<ExecutedSql>), DbError> {

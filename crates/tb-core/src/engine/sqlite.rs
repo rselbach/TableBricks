@@ -14,7 +14,7 @@ use crate::engine::{
     ExecutedSql, FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, PageRequest, QueryBatchResult,
     QueryEditTarget, QueryStatementResult, RawCellValue, SchemaInfo, ServerInfo, SqliteRawValue, StableOrderKey,
     TableMetaWithOrder, TablePage, TableStats, TableStructure, TableTransactionSupport, TransactionOutcome,
-    attach_foreign_keys_to_columns, decode_hex, last_page_offset,
+    attach_foreign_keys_to_columns, decode_hex, PageStep,
 };
 use crate::explain::{ExplainPlan, build_explain_sql_for_engine};
 use crate::staging::{
@@ -537,64 +537,30 @@ impl DbSession for SqliteSession {
         let req = req.clone();
         self.with_conn(move |conn| {
             let schema = normalize_schema(&req.schema);
-            let limit = req.limit.clamp(1, 5000);
-            let offset = req.offset.max(0);
             let meta = fetch_column_metas_and_order_sync(conn, schema, &req.table)?;
             let columns = meta.columns;
             let foreign_keys = meta.foreign_keys;
             let stable_order = meta.stable_order;
 
-            if columns.is_empty() {
-                return Ok((
-                    TablePage {
-                        columns,
-                        foreign_keys: Vec::new(),
-                        rows: Vec::new(),
-                        raw_rows: Vec::new(),
-                        transaction_support: TableTransactionSupport::Supported,
-                        offset: 0,
-                        limit,
-                        total_rows_estimate: Some(0),
-                        total_is_exact: true,
-                        has_more: false,
-                        elapsed_ms: 0,
-                    },
-                    Vec::new(),
-                ));
+            let mut page = TablePage::for_request(&req, columns, foreign_keys)?;
+            let mut logs = Vec::new();
+            if page.columns.is_empty() {
+                return Ok((page, logs));
             }
-
-            if let Some(sort) = &req.sort
-                && !columns.iter().any(|c| c.name == sort.column)
-            {
-                return Err(DbError::InvalidInput(format!(
-                    "unknown sort column: {}",
-                    sort.column
-                )));
-            }
-
-            let mut effective_offset = offset;
-            let first_batch =
-                execute_sqlite_page_query(conn, schema, &columns, &req, &stable_order, limit, effective_offset)?;
-            let elapsed_ms = first_batch.log.duration_ms;
-            let mut logs = vec![first_batch.log];
-            let mut decoded_rows = first_batch.rows;
-            let mut raw_rows_out = first_batch.raw_rows;
-            let mut has_more = first_batch.has_more;
-
-            let filter_trimmed = req
-                .filter_where
-                .as_deref()
-                .map(str::trim)
-                .filter(|w| !w.is_empty());
-            let filter_active = filter_trimmed.is_some();
-
-            if decoded_rows.is_empty() && effective_offset > 0 {
+            let filter = req.filter_where.as_deref().map(str::trim).filter(|w| !w.is_empty());
+            loop {
+                let batch = execute_sqlite_page_query(conn, schema, &page.columns, &req, &stable_order, page.limit, page.offset)?;
+                match page.accept_batch(batch, &mut logs) {
+                    PageStep::Done => break,
+                    PageStep::RetryFromStart => continue,
+                    PageStep::Count => {}
+                }
                 let mut count_sql = format!(
                     "SELECT COUNT(*) FROM {}.{}",
                     quote_ident(schema),
                     quote_ident(&req.table)
                 );
-                if let Some(trimmed) = filter_trimmed {
+                if let Some(trimmed) = filter {
                     count_sql.push_str(&format!(" WHERE ({trimmed})"));
                 }
                 let count_start = Instant::now();
@@ -606,42 +572,11 @@ impl DbSession for SqliteSession {
                     duration_ms: count_start.elapsed().as_millis() as u64,
                     error: None,
                 });
-                if actual_total <= 0 {
-                    effective_offset = 0;
-                    has_more = false;
-                } else {
-                    let recovered_offset = last_page_offset(actual_total, limit);
-                    let rec_batch = execute_sqlite_page_query(
-                        conn,
-                        schema,
-                        &columns,
-                        &req,
-                        &stable_order,
-                        limit,
-                        recovered_offset,
-                    )?;
-                    logs.push(rec_batch.log);
-                    effective_offset = recovered_offset;
-                    decoded_rows = rec_batch.rows;
-                    raw_rows_out = rec_batch.raw_rows;
-                    has_more = rec_batch.has_more;
-
-                    if decoded_rows.is_empty() && effective_offset > 0 {
-                        let zero_batch =
-                            execute_sqlite_page_query(conn, schema, &columns, &req, &stable_order, limit, 0)?;
-                        logs.push(zero_batch.log);
-                        effective_offset = 0;
-                        decoded_rows = zero_batch.rows;
-                        raw_rows_out = zero_batch.raw_rows;
-                        has_more = zero_batch.has_more;
-                    }
+                if !page.recover_offset(actual_total) {
+                    break;
                 }
             }
-
-            let (total_rows_estimate, total_is_exact) = if !has_more {
-                debug_assert!(!decoded_rows.is_empty() || effective_offset == 0);
-                (Some(effective_offset + decoded_rows.len() as i64), true)
-            } else if !filter_active {
+            if page.has_more && filter.is_none() {
                 let count_sql = format!(
                     "SELECT COUNT(*) FROM {}.{}",
                     quote_ident(schema),
@@ -656,27 +591,10 @@ impl DbSession for SqliteSession {
                     duration_ms: count_start.elapsed().as_millis() as u64,
                     error: None,
                 });
-                (Some(total), true)
-            } else {
-                (None, false)
-            };
-
-            Ok((
-                TablePage {
-                    columns,
-                    foreign_keys,
-                    rows: decoded_rows,
-                    raw_rows: raw_rows_out,
-                    transaction_support: TableTransactionSupport::Supported,
-                    offset: effective_offset,
-                    limit,
-                    total_rows_estimate,
-                    total_is_exact,
-                    has_more,
-                    elapsed_ms,
-                },
-                logs,
-            ))
+                page.total_rows_estimate = Some(total);
+                page.total_is_exact = true;
+            }
+            Ok((page, logs))
         })
         .await
     }
