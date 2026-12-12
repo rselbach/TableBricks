@@ -12761,3 +12761,37 @@ fn right_click_refresh_works_on_records_empty_space_and_open_sidebar_table() {
                 .is_some_and(|c| c.objects.iter().any(|o| o.name == "students"))
     });
 }
+
+#[test]
+fn closing_a_session_discards_an_unfinished_connection() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut rt = worker_runtime(&cluster);
+    let gate = cluster.hold_next_connect();
+    let session_id = tb_core::SessionId::new(42);
+    let connect = |n| WorkerCmd::Connect {
+        session_id,
+        req_id: tb_core::RequestId::new(n),
+        profile: sample_store_data().connections[0].clone(),
+        prompt_password: None,
+        database: None,
+        preferred_schema: None,
+    };
+    let worker = rt.state.worker.take().expect("worker");
+    worker.send(connect(1));
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        cluster.connect_gate.lock().expect("gate").is_none()
+    });
+    worker.send(WorkerCmd::Disconnect { session_id });
+    worker.send(connect(2));
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        worker.drain_events().iter().any(|event| matches!(event,
+            tb_app::worker::WorkerEvent::Connected { req_id, .. } if req_id.get() == 2
+        ))
+    });
+    gate.release();
+    poll_until(&mut rt, Duration::from_secs(3), |_| {
+        let sessions = cluster.sessions.lock().expect("mock sessions");
+        sessions.len() == 2 && Arc::strong_count(&sessions[1]) == 1
+    });
+    assert!(worker.drain_events().is_empty());
+}

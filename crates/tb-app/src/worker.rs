@@ -537,6 +537,11 @@ impl CredentialRunner {
         });
     }
 
+    fn password_read(&self, profile: &ConnectionProfile, explicit: &Option<String>) -> Option<PendingCredentialRx> {
+        (explicit.is_none() && profile.password_mode == PasswordMode::Keychain)
+            .then(|| PendingCredentialRx::Read(self.enqueue_read(&profile.credential_service())))
+    }
+
     fn enqueue_read(
         &self,
         service: &str,
@@ -748,8 +753,13 @@ struct SessionEntry {
     reconnect_gate: Arc<tokio::sync::Mutex<ReconnectGate>>,
 }
 
-type SessionMap = Arc<tokio::sync::Mutex<HashMap<SessionId, SessionEntry>>>;
-type SessionEpochMap = Arc<std::sync::Mutex<HashMap<SessionId, u64>>>;
+#[derive(Default)]
+struct SessionSlot {
+    active: Option<SessionEntry>,
+    opening: Option<RequestId>,
+}
+
+type SessionMap = tokio::sync::Mutex<HashMap<SessionId, SessionSlot>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LivenessCheck {
@@ -772,17 +782,6 @@ type QueryCancelHandle = (
     tokio::sync::watch::Receiver<bool>,
     Arc<std::sync::atomic::AtomicBool>,
 );
-
-fn is_current_lifecycle_epoch(epochs: &SessionEpochMap, session_id: SessionId, expected: Option<u64>) -> bool {
-    let Some(expected) = expected else {
-        return true;
-    };
-    epochs
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&session_id).copied())
-        == Some(expected)
-}
 
 struct CancelRegistration {
     map: QueryCancelMap,
@@ -845,7 +844,7 @@ async fn current_connect_req_id(
     expected_connect_req_id: RequestId,
 ) -> Option<RequestId> {
     let map = sessions.lock().await;
-    map.get(&session_id)
+    map.get(&session_id).and_then(|slot| slot.active.as_ref())
         .filter(|entry| entry.connect_req_id == expected_connect_req_id)
         .map(|entry| entry.connect_req_id)
 }
@@ -858,7 +857,7 @@ async fn emit_session_mode(
     expected_connect_req_id: Option<RequestId>,
 ) {
     let mut map = sessions.lock().await;
-    let Some(entry) = map.get_mut(&session_id) else {
+    let Some(entry) = map.get_mut(&session_id).and_then(|slot| slot.active.as_mut()) else {
         return;
     };
     if expected_connect_req_id.is_some_and(|exp| entry.connect_req_id != exp) {
@@ -892,7 +891,7 @@ async fn reconnect_session(
     let call_started = Instant::now();
     let (gate, profile, cached_pw, database) = {
         let map = sessions.lock().await;
-        let Some(entry) = map.get(&session_id) else {
+        let Some(entry) = map.get(&session_id).and_then(|slot| slot.active.as_ref()) else {
             return Err((None, DbError::Disconnected));
         };
         if entry.connect_req_id != stale_connect_req_id {
@@ -913,7 +912,7 @@ async fn reconnect_session(
 
     {
         let map = sessions.lock().await;
-        let Some(entry) = map.get(&session_id) else {
+        let Some(entry) = map.get(&session_id).and_then(|slot| slot.active.as_ref()) else {
             return Err((None, DbError::Disconnected));
         };
         if entry.connect_req_id != stale_connect_req_id {
@@ -937,7 +936,7 @@ async fn reconnect_session(
         Ok((new_session, _connect_logs)) => {
             gate_guard.last_failure = None;
             let mut map = sessions.lock().await;
-            let Some(entry) = map.get_mut(&session_id) else {
+            let Some(entry) = map.get_mut(&session_id).and_then(|slot| slot.active.as_mut()) else {
                 return Err((None, DbError::Disconnected));
             };
             if entry.connect_req_id != stale_connect_req_id {
@@ -963,7 +962,7 @@ async fn prepare_session(
 ) -> Result<(Arc<dyn DbSession>, RequestId), SessionCallError> {
     let (session, connect_req_id) = {
         let map = sessions.lock().await;
-        let Some(entry) = map.get(&session_id) else {
+        let Some(entry) = map.get(&session_id).and_then(|slot| slot.active.as_ref()) else {
             return Err(SessionCallError::Disconnected {
                 connect_req_id: None,
                 cause: DbError::Disconnected,
@@ -1023,12 +1022,117 @@ async fn prepare_session(
     Ok((session, connect_req_id))
 }
 
-#[derive(Clone, Copy)]
-struct WorkerCtx<'a> {
-    sessions: &'a SessionMap,
-    connector: &'a SessionConnector,
-    event_tx: &'a mpsc::Sender<WorkerEvent>,
-    waker: &'a Arc<std::sync::Mutex<Option<Waker>>>,
+struct Worker {
+    sessions: SessionMap,
+    connector: SessionConnector,
+    event_tx: mpsc::Sender<WorkerEvent>,
+    waker: Arc<std::sync::Mutex<Option<Waker>>>,
+    active_cancels: QueryCancelMap,
+    query_store: Option<Arc<QueryStore>>,
+    credentials: CredentialRunner,
+}
+
+enum OpenTarget {
+    Connect { database: Option<String>, preferred_schema: Option<String> },
+    Switch(String),
+}
+
+impl Worker {
+    async fn open_session(
+        &self,
+        session_id: SessionId,
+        req_id: RequestId,
+        profile: ConnectionProfile,
+        password: Result<Option<String>, String>,
+        target: OpenTarget,
+    ) {
+        let result = async {
+            let password = password.map_err(|msg| DbError::ConnectionFailed(format!("keychain read failed: {msg}")))?;
+            let (database, preferred_schema) = match &target {
+                OpenTarget::Connect { database, preferred_schema } => {
+                    let database = database.as_deref().into_iter().chain(profile.database.as_deref())
+                        .map(str::trim).find(|db| !db.is_empty()).map(str::to_owned);
+                    (database, preferred_schema.as_deref())
+                }
+                OpenTarget::Switch(database) => (Some(database.clone()), None),
+            };
+            let (session, mut logs) = (self.connector)(profile.clone(), password.clone(), database.clone()).await?;
+            let server_info = session.server_info().clone();
+            let active_database = if profile.engine.supports_multi_database() {
+                database.clone()
+            } else {
+                Some(server_info.current_database.clone())
+            };
+            let reconnect_db = database.or_else(|| {
+                let cur = server_info.current_database.trim();
+                (!cur.is_empty()).then(|| cur.to_owned())
+            });
+            let (databases, log) = session.list_databases().await?;
+            logs.push(log);
+            let (schemas, active_schema, objects) = if active_database.is_some() {
+                let (schemas, log) = session.list_schemas().await?;
+                logs.push(log);
+                let chosen = pick_default_schema(&schemas, preferred_schema);
+                let objects = if let Some(schema) = &chosen {
+                    let (objects, log) = session.list_objects(schema).await?;
+                    logs.push(log);
+                    objects
+                } else {
+                    Vec::new()
+                };
+                (schemas, chosen, objects)
+            } else {
+                (Vec::new(), None, Vec::new())
+            };
+            let mysql_quote_mode = session.mysql_quote_mode();
+            let mysql_grid_quote_mode = session.mysql_grid_quote_mode();
+            let postgres_session_mode = session.postgres_session_mode();
+            let event = match &target {
+                OpenTarget::Connect { .. } => WorkerEvent::Connected {
+                    session_id, req_id, server_info, mysql_quote_mode, mysql_grid_quote_mode,
+                    postgres_session_mode, databases, active_database, schemas, active_schema, objects, logs,
+                },
+                OpenTarget::Switch(database) => WorkerEvent::SchemasAndObjectsLoaded {
+                    session_id, req_id, is_db_switch: true, server_version: Some(server_info.version),
+                    mysql_quote_mode, mysql_grid_quote_mode, postgres_session_mode, databases,
+                    active_database: database.clone(), schemas, active_schema, objects, logs,
+                },
+            };
+            let entry = SessionEntry {
+                connect_req_id: req_id,
+                mode_seq: 0,
+                session,
+                profile,
+                password,
+                database: reconnect_db,
+                reconnect_gate: Arc::default(),
+            };
+            Ok((entry, event))
+        }.await;
+
+        // Only the latest open may publish. Failed switches leave the old connection usable.
+        let mut sessions = self.sessions.lock().await;
+        let Some(slot) = sessions.get_mut(&session_id).filter(|slot| slot.opening == Some(req_id)) else {
+            return;
+        };
+        slot.opening = None;
+        let event = match result {
+            Ok((entry, event)) => {
+                slot.active = Some(entry);
+                event
+            }
+            Err(error) => {
+                if slot.active.is_none() {
+                    sessions.remove(&session_id);
+                }
+                match target {
+                    OpenTarget::Connect { .. } => WorkerEvent::ConnectFailed { session_id, req_id, error },
+                    OpenTarget::Switch(_) => WorkerEvent::OperationFailed { session_id, req_id, error },
+                }
+            }
+        };
+        emit(&self.event_tx, &self.waker, event);
+    }
 }
 
 async fn session_safety_context(
@@ -1037,13 +1141,13 @@ async fn session_safety_context(
     expected_connect_req_id: RequestId,
 ) -> Option<(SafetyPolicy, EnvTag, DbEngine)> {
     let map = sessions.lock().await;
-    let entry = map.get(&session_id)?;
+    let entry = map.get(&session_id).and_then(|slot| slot.active.as_ref())?;
     (entry.connect_req_id == expected_connect_req_id)
         .then_some((entry.profile.safety, entry.profile.env, entry.profile.engine))
 }
 
 async fn run_with_reconnect<T, F, Fut>(
-    ctx: WorkerCtx<'_>,
+    ctx: &Worker,
     session_id: SessionId,
     liveness: LivenessCheck,
     allow_retry_on_disconnect: bool,
@@ -1054,13 +1158,14 @@ where
     F: FnMut(Arc<dyn DbSession>) -> Fut,
     Fut: std::future::Future<Output = Result<T, DbError>>,
 {
-    let WorkerCtx {
+    let Worker {
         sessions,
         connector,
         event_tx,
         waker,
+        ..
     } = ctx;
-    let (session, connect_req_id) = match prepare_session(
+    let (mut session, mut connect_req_id) = match prepare_session(
         sessions,
         connector,
         session_id,
@@ -1076,60 +1181,27 @@ where
         }
         Err(err) => return Err(err),
     };
-    let engine = session.engine();
-    match op(Arc::clone(&session)).await {
-        Ok(val) => {
-            emit_session_mode(sessions, event_tx, waker, session_id, Some(connect_req_id)).await;
-            Ok(val)
-        }
-        Err(error) if is_session_disconnect_err(session.as_ref(), &error) => {
-            let retry_allowed = supports_background_reconnect(engine)
-                && (allow_retry_on_disconnect || matches!(error, DbError::DisconnectedBeforeDispatch(_)));
-            if !retry_allowed {
-                let cid = current_connect_req_id(sessions, session_id, connect_req_id).await;
-                return Err(SessionCallError::Disconnected {
-                    connect_req_id: cid,
-                    cause: unwrap_disconnect_cause(error),
-                });
+    let mut retried = false;
+    loop {
+        let result = op(Arc::clone(&session)).await;
+        let error = match result {
+            Err(error) if is_session_disconnect_err(session.as_ref(), &error) => error,
+            other => {
+                emit_session_mode(sessions, event_tx, waker, session_id, Some(connect_req_id)).await;
+                return other.map_err(|error| SessionCallError::Operation { engine: session.engine(), error });
             }
-            let (fresh_session, fresh_cid) = reconnect_session(
-                sessions,
-                connector,
-                session_id,
-                &session,
-                connect_req_id,
-            )
+        };
+        let safe_to_retry = allow_retry_on_disconnect || matches!(error, DbError::DisconnectedBeforeDispatch(_));
+        if retried || !safe_to_retry || !supports_background_reconnect(session.engine()) {
+            return Err(SessionCallError::Disconnected {
+                connect_req_id: current_connect_req_id(sessions, session_id, connect_req_id).await,
+                cause: unwrap_disconnect_cause(error),
+            });
+        }
+        retried = true;
+        (session, connect_req_id) = reconnect_session(sessions, connector, session_id, &session, connect_req_id)
             .await
-                    .map_err(|(cid, cause)| SessionCallError::Disconnected {
-                        connect_req_id: cid,
-                        cause,
-                    })?;
-            let fresh_engine = fresh_session.engine();
-            match op(Arc::clone(&fresh_session)).await {
-                Ok(val) => {
-                    emit_session_mode(sessions, event_tx, waker, session_id, Some(fresh_cid)).await;
-                    Ok(val)
-                }
-                Err(error) if is_session_disconnect_err(fresh_session.as_ref(), &error) => {
-                    let cid = current_connect_req_id(sessions, session_id, fresh_cid).await;
-                    Err(SessionCallError::Disconnected {
-                        connect_req_id: cid,
-                        cause: unwrap_disconnect_cause(error),
-                    })
-                }
-                Err(error) => {
-                    emit_session_mode(sessions, event_tx, waker, session_id, Some(fresh_cid)).await;
-                    Err(SessionCallError::Operation {
-                        engine: fresh_engine,
-                        error,
-                    })
-                }
-            }
-        }
-        Err(error) => {
-            emit_session_mode(sessions, event_tx, waker, session_id, Some(connect_req_id)).await;
-            Err(SessionCallError::Operation { engine, error })
-        }
+            .map_err(|(connect_req_id, cause)| SessionCallError::Disconnected { connect_req_id, cause })?;
     }
 }
 
@@ -1141,26 +1213,25 @@ async fn worker_loop(
     credentials: CredentialRunner,
     in_memory_history: bool,
 ) {
-    let sessions: SessionMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let active_cancels: QueryCancelMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let session_epochs: SessionEpochMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let mut next_lifecycle_epoch: u64 = 0;
     let query_store: Option<Arc<QueryStore>> = if in_memory_history {
         QueryStore::open_in_memory().ok().map(Arc::new)
     } else {
         QueryStore::open_default().ok().map(Arc::new)
     };
 
+    let worker = Arc::new(Worker {
+        sessions: SessionMap::default(),
+        active_cancels: QueryCancelMap::default(),
+        connector,
+        event_tx,
+        waker,
+        query_store,
+        credentials,
+    });
     while let Some(cmd) = cmd_rx.recv().await {
-        let sessions = Arc::clone(&sessions);
-        let active_cancels = Arc::clone(&active_cancels);
-        let session_epochs = Arc::clone(&session_epochs);
-        let query_store = query_store.clone();
-        let event_tx = event_tx.clone();
-        let waker = Arc::clone(&waker);
-        let connector = Arc::clone(&connector);
-        let credentials_clone = credentials.clone();
-
+        let worker = Arc::clone(&worker);
+        let credentials = &worker.credentials;
+        let active_cancels = &worker.active_cancels;
         let cred_rx = match &cmd {
             WorkerCmd::SaveCredential {
                 service,
@@ -1178,56 +1249,25 @@ async fn worker_loop(
             WorkerCmd::LoadCredentialForEdit { service, .. } => {
                 Some(PendingCredentialRx::Read(credentials.enqueue_read(service)))
             }
-            WorkerCmd::Connect {
-                profile,
-                prompt_password,
-                ..
-            } => {
-                if prompt_password.is_some()
-                    || profile.password_mode != PasswordMode::Keychain
-                {
-                    None
-                } else {
-                    Some(PendingCredentialRx::Read(
-                        credentials.enqueue_read(&profile.credential_service()),
-                    ))
-                }
-            }
-            WorkerCmd::TestConnection {
-                profile,
-                password_override,
-                ..
-            } => {
-                if password_override.is_some()
-                    || profile.password_mode != PasswordMode::Keychain
-                {
-                    None
-                } else {
-                    Some(PendingCredentialRx::Read(
-                        credentials.enqueue_read(&profile.credential_service()),
-                    ))
-                }
+            WorkerCmd::Connect { profile, prompt_password, .. }
+            | WorkerCmd::TestConnection { profile, password_override: prompt_password, .. } => {
+                credentials.password_read(profile, prompt_password)
             }
             _ => None,
         };
 
-        let lifecycle_epoch = match &cmd {
-            WorkerCmd::Connect { session_id, .. } | WorkerCmd::SelectDatabase { session_id, .. } => {
-                next_lifecycle_epoch += 1;
-                if let Ok(mut guard) = session_epochs.lock() {
-                    guard.insert(*session_id, next_lifecycle_epoch);
-                }
-                Some(next_lifecycle_epoch)
+        // Register ownership in command order, before any asynchronous connection work.
+        match &cmd {
+            WorkerCmd::Connect { session_id, req_id, .. }
+            | WorkerCmd::SelectDatabase { session_id, req_id, .. } => {
+                worker.sessions.lock().await.entry(*session_id).or_default().opening = Some(*req_id);
             }
             WorkerCmd::Disconnect { session_id } => {
-                next_lifecycle_epoch += 1;
-                if let Ok(mut guard) = session_epochs.lock() {
-                    guard.insert(*session_id, next_lifecycle_epoch);
-                }
-                Some(next_lifecycle_epoch)
+                worker.sessions.lock().await.remove(session_id);
+                continue;
             }
-            _ => None,
-        };
+            _ => {}
+        }
 
         let (cancel_handle, cancel_target_session) = match &cmd {
             WorkerCmd::ExecuteSql { req_id, .. } => {
@@ -1261,190 +1301,25 @@ async fn worker_loop(
         };
 
         tokio::spawn(async move {
-            handle_cmd(
-                cmd,
-                sessions,
-                session_epochs,
-                lifecycle_epoch,
-                active_cancels,
-                cancel_handle,
-                cancel_target_session,
-                query_store,
-                event_tx,
-                waker,
-                connector,
-                credentials_clone,
-                cred_rx,
-            )
-            .await;
+            handle_cmd(&worker, cmd, cancel_handle, cancel_target_session, cred_rx).await;
         });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_cmd(
+    worker_ctx: &Worker,
     cmd: WorkerCmd,
-    sessions: SessionMap,
-    session_epochs: SessionEpochMap,
-    lifecycle_epoch: Option<u64>,
-    active_cancels: QueryCancelMap,
     cancel_handle: Option<QueryCancelHandle>,
     cancel_target_session: Option<Arc<dyn DbSession>>,
-    query_store: Option<Arc<QueryStore>>,
-    event_tx: mpsc::Sender<WorkerEvent>,
-    waker: Arc<std::sync::Mutex<Option<Waker>>>,
-    connector: SessionConnector,
-    credentials: CredentialRunner,
     cred_rx: Option<PendingCredentialRx>,
 ) {
-    let worker_ctx = WorkerCtx {
-        sessions: &sessions,
-        connector: &connector,
-        event_tx: &event_tx,
-        waker: &waker,
-    };
+    let Worker { sessions, connector, event_tx, waker, active_cancels, query_store, credentials } = worker_ctx;
     match cmd {
-        WorkerCmd::Connect {
-            session_id,
-            req_id,
-            profile,
-            prompt_password,
-            database,
-            preferred_schema,
-        } => {
-            let explicit_db = database
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| profile.database.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_owned);
-
-            let pw = match resolve_password_with_rx(&profile, prompt_password, cred_rx).await {
-                Ok(pw) => pw,
-                Err(msg) => {
-                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                        emit(
-                            &event_tx,
-                            &waker,
-                            WorkerEvent::ConnectFailed {
-                                session_id,
-                                req_id,
-                                error: DbError::ConnectionFailed(format!("keychain read failed: {msg}")),
-                            },
-                        );
-                    }
-                    return;
-                }
-            };
-            let connected = (connector)(profile.clone(), pw.clone(), explicit_db.clone()).await;
-            let (session, mut logs) = match connected {
-                Ok(ok) => ok,
-                Err(error) => {
-                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                        emit(&event_tx, &waker, WorkerEvent::ConnectFailed { session_id, req_id, error });
-                    }
-                    return;
-                }
-            };
-            let server_info = session.server_info().clone();
-            let active_database = if !profile.engine.supports_multi_database() {
-                Some(server_info.current_database.clone())
-            } else {
-                explicit_db.clone()
-            };
-            let reconnect_db = explicit_db.or_else(|| {
-                let cur = server_info.current_database.trim();
-                (!cur.is_empty()).then(|| cur.to_owned())
-            });
-
-            let (databases, db_log) = match session.list_databases().await {
-                Ok(res) => res,
-                Err(error) => {
-                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                        emit(&event_tx, &waker, WorkerEvent::ConnectFailed { session_id, req_id, error });
-                    }
-                    return;
-                }
-            };
-            logs.push(db_log);
-
-            let (schemas, active_schema, objects) = if active_database.is_some() {
-                match session.list_schemas().await {
-                    Ok((schemas, schema_log)) => {
-                        logs.push(schema_log);
-                        let chosen = pick_default_schema(&schemas, preferred_schema.as_deref());
-                        let objs = if let Some(ref schema_name) = chosen {
-                            match session.list_objects(schema_name).await {
-                                Ok((objs, obj_log)) => {
-                                    logs.push(obj_log);
-                                    objs
-                                }
-                                Err(error) => {
-                                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                                        emit(
-                                            &event_tx,
-                                            &waker,
-                                            WorkerEvent::ConnectFailed { session_id, req_id, error },
-                                        );
-                                    }
-                                    return;
-                                }
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        (schemas, chosen, objs)
-                    }
-                    Err(error) => {
-                        if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                            emit(&event_tx, &waker, WorkerEvent::ConnectFailed { session_id, req_id, error });
-                        }
-                        return;
-                    }
-                }
-            } else {
-                (Vec::new(), None, Vec::new())
-            };
-
-            let mysql_quote_mode = session.mysql_quote_mode();
-            let mysql_grid_quote_mode = session.mysql_grid_quote_mode();
-            let postgres_session_mode = session.postgres_session_mode();
-            {
-                let mut map = sessions.lock().await;
-                if !is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                    return;
-                }
-                map.insert(
-                    session_id,
-                    SessionEntry {
-                        connect_req_id: req_id,
-                        mode_seq: 0,
-                        session,
-                        profile,
-                        password: pw,
-                        database: reconnect_db,
-                        reconnect_gate: Arc::new(tokio::sync::Mutex::new(ReconnectGate::default())),
-                    },
-                );
-                emit(
-                    &event_tx,
-                    &waker,
-                    WorkerEvent::Connected {
-                        session_id,
-                        req_id,
-                        server_info,
-                        mysql_quote_mode,
-                        mysql_grid_quote_mode,
-                        postgres_session_mode,
-                        databases,
-                        active_database,
-                        schemas,
-                        active_schema,
-                        objects,
-                        logs,
-                    },
-                );
-            }
+        WorkerCmd::Connect { session_id, req_id, profile, prompt_password, database, preferred_schema } => {
+            let password = resolve_password_with_rx(&profile, prompt_password, cred_rx).await;
+            worker_ctx.open_session(
+                session_id, req_id, profile, password, OpenTarget::Connect { database, preferred_schema },
+            ).await;
         }
 
         WorkerCmd::UpdateSessionMetadata {
@@ -1454,7 +1329,7 @@ async fn handle_cmd(
             color,
         } => {
             let mut map = sessions.lock().await;
-            if let Some(entry) = map.get_mut(&session_id) {
+            if let Some(entry) = map.get_mut(&session_id).and_then(|slot| slot.active.as_mut()) {
                 entry.profile.name = name;
                 entry.profile.folder = folder;
                 entry.profile.color = color;
@@ -1470,7 +1345,7 @@ async fn handle_cmd(
         } => {
             let existing_session = {
                 let map = sessions.lock().await;
-                map.get(&session_id)
+                map.get(&session_id).and_then(|slot| slot.active.as_ref())
                     .map(|e| (e.profile.clone(), e.password.clone()))
             };
             let (target_profile, pw) = if let Some((bound_profile, bound_pw)) = existing_session {
@@ -1478,128 +1353,13 @@ async fn handle_cmd(
                     Some(pw) => (!pw.is_empty()).then_some(pw),
                     None => bound_pw,
                 };
-                (bound_profile, resolved_pw)
+                (bound_profile, Ok(resolved_pw))
             } else {
-                let fallback_rx = if prompt_password.is_some()
-                    || profile.password_mode != PasswordMode::Keychain
-                {
-                    None
-                } else {
-                    Some(PendingCredentialRx::Read(
-                        credentials.enqueue_read(&profile.credential_service()),
-                    ))
-                };
-                let resolved = match resolve_password_with_rx(&profile, prompt_password, fallback_rx).await {
-                    Ok(pw) => pw,
-                    Err(msg) => {
-                        if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                            emit(
-                                &event_tx,
-                                &waker,
-                                WorkerEvent::OperationFailed {
-                                    session_id,
-                                    req_id,
-                                    error: DbError::ConnectionFailed(format!("keychain read failed: {msg}")),
-                                },
-                            );
-                        }
-                        return;
-                    }
-                };
+                let fallback_rx = credentials.password_read(&profile, &prompt_password);
+                let resolved = resolve_password_with_rx(&profile, prompt_password, fallback_rx).await;
                 (profile, resolved)
             };
-            let connected = (connector)(target_profile.clone(), pw.clone(), Some(database.clone())).await;
-            let (session, mut logs) = match connected {
-                Ok(ok) => ok,
-                Err(error) => {
-                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                        emit(&event_tx, &waker, WorkerEvent::OperationFailed { session_id, req_id, error });
-                    }
-                    return;
-                }
-            };
-            let databases = match session.list_databases().await {
-                Ok((dbs, log)) => {
-                    logs.push(log);
-                    dbs
-                }
-                Err(error) => {
-                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                        emit(&event_tx, &waker, WorkerEvent::OperationFailed { session_id, req_id, error });
-                    }
-                    return;
-                }
-            };
-            let (schemas, schema_log) = match session.list_schemas().await {
-                Ok(res) => res,
-                Err(error) => {
-                    if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                        emit(&event_tx, &waker, WorkerEvent::OperationFailed { session_id, req_id, error });
-                    }
-                    return;
-                }
-            };
-            logs.push(schema_log);
-
-            let active_schema = pick_default_schema(&schemas, None);
-            let objects = if let Some(ref schema_name) = active_schema {
-                match session.list_objects(schema_name).await {
-                    Ok((objs, obj_log)) => {
-                        logs.push(obj_log);
-                        objs
-                    }
-                    Err(error) => {
-                        if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                            emit(&event_tx, &waker, WorkerEvent::OperationFailed { session_id, req_id, error });
-                        }
-                        return;
-                    }
-                }
-            } else {
-                Vec::new()
-            };
-
-            let server_version = session.server_info().version.clone();
-            let mysql_quote_mode = session.mysql_quote_mode();
-            let mysql_grid_quote_mode = session.mysql_grid_quote_mode();
-            let postgres_session_mode = session.postgres_session_mode();
-            {
-                let mut map = sessions.lock().await;
-                if !is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                    return;
-                }
-                map.insert(
-                    session_id,
-                    SessionEntry {
-                        connect_req_id: req_id,
-                        mode_seq: 0,
-                        session,
-                        profile: target_profile,
-                        password: pw,
-                        database: Some(database.clone()),
-                        reconnect_gate: Arc::new(tokio::sync::Mutex::new(ReconnectGate::default())),
-                    },
-                );
-                emit(
-                    &event_tx,
-                    &waker,
-                    WorkerEvent::SchemasAndObjectsLoaded {
-                        session_id,
-                        req_id,
-                        is_db_switch: true,
-                        server_version: Some(server_version),
-                        mysql_quote_mode,
-                        mysql_grid_quote_mode,
-                        postgres_session_mode,
-                        databases,
-                        active_database: database,
-                        schemas,
-                        active_schema,
-                        objects,
-                        logs,
-                    },
-                );
-            }
+            worker_ctx.open_session(session_id, req_id, target_profile, pw, OpenTarget::Switch(database)).await;
         }
 
         WorkerCmd::SelectSchema {
@@ -1623,8 +1383,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((objects, log)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::ObjectsLoaded {
                         session_id,
                         req_id,
@@ -1634,10 +1394,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::OperationFailed {
                             session_id,
                             req_id,
@@ -1646,8 +1406,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::OperationFailed { session_id, req_id, error },
                 ),
             }
@@ -1676,8 +1436,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((columns, log)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::ColumnsLoaded {
                         session_id,
                         req_id,
@@ -1688,10 +1448,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::ColumnsLoaded {
                             session_id,
                             req_id,
@@ -1703,8 +1463,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::ColumnsLoaded {
                         session_id,
                         req_id,
@@ -1768,8 +1528,8 @@ async fn handle_cmd(
                     objects,
                     logs,
                 )) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::SchemasAndObjectsLoaded {
                         session_id,
                         req_id,
@@ -1787,10 +1547,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::OperationFailed {
                             session_id,
                             req_id,
@@ -1799,8 +1559,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::OperationFailed { session_id, req_id, error },
                 ),
             }
@@ -1837,8 +1597,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((page, logs)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::TablePageLoaded {
                         session_id,
                         tab_id,
@@ -1848,10 +1608,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::TablePageLoaded {
                             session_id,
                             tab_id,
@@ -1867,8 +1627,8 @@ async fn handle_cmd(
                         _ => Vec::new(),
                     };
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::TablePageLoaded {
                             session_id,
                             tab_id,
@@ -1905,8 +1665,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((structure, logs)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::TableStructureLoaded {
                         session_id,
                         tab_id,
@@ -1916,10 +1676,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::TableStructureLoaded {
                             session_id,
                             tab_id,
@@ -1930,8 +1690,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::TableStructureLoaded {
                         session_id,
                         tab_id,
@@ -1962,7 +1722,7 @@ async fn handle_cmd(
                 return;
             };
             let _cancel_guard = CancelRegistration {
-                map: Arc::clone(&active_cancels),
+                map: Arc::clone(active_cancels),
                 req_id,
             };
 
@@ -1985,7 +1745,7 @@ async fn handle_cmd(
             };
             let mut skipped_for_mode_mismatch = false;
             let safety_block = if let Some((SafetyPolicy::ReadOnly, env, session_engine)) =
-                session_safety_context(&sessions, session_id, connect_req_id).await
+                session_safety_context(sessions, session_id, connect_req_id).await
             {
                 match evaluate_sql_safety_for_engine_with_session_mode(
                     session_engine,
@@ -2012,8 +1772,8 @@ async fn handle_cmd(
                 })
             } else {
                 let prep_fut = prepare_session(
-                    &sessions,
-                    &connector,
+                    sessions,
+                    connector,
                     session_id,
                     LivenessCheck::AlwaysPing,
                     Some(connect_req_id),
@@ -2030,8 +1790,8 @@ async fn handle_cmd(
                         }
                         _ = ticker.tick() => {
                             emit(
-                                &event_tx,
-                                &waker,
+                                event_tx,
+                                waker,
                                 WorkerEvent::QueryTick {
                                     session_id,
                                     tab_id,
@@ -2084,8 +1844,8 @@ async fn handle_cmd(
                                         res = &mut exec_fut => break res,
                                         _ = ticker.tick() => {
                                             emit(
-                                                &event_tx,
-                                                &waker,
+                                                event_tx,
+                                                waker,
                                                 WorkerEvent::QueryTick {
                                                     session_id,
                                                     tab_id,
@@ -2116,7 +1876,7 @@ async fn handle_cmd(
                                         });
                                     }
                                     if retried_pre_dispatch || !supports_background_reconnect(session.engine()) {
-                                        let cid = current_connect_req_id(&sessions, session_id, session_cid).await;
+                                        let cid = current_connect_req_id(sessions, session_id, session_cid).await;
                                         break Err(SessionCallError::Disconnected {
                                             connect_req_id: cid,
                                             cause: *cause,
@@ -2130,8 +1890,8 @@ async fn handle_cmd(
                                     }
                                     let reconnected = {
                                         let rec_fut = reconnect_session(
-                                            &sessions,
-                                            &connector,
+                                            sessions,
+                                            connector,
                                             session_id,
                                             &session,
                                             session_cid,
@@ -2147,8 +1907,8 @@ async fn handle_cmd(
                                                 }
                                                 _ = ticker.tick() => {
                                                     emit(
-                                                        &event_tx,
-                                                        &waker,
+                                                        event_tx,
+                                                        waker,
                                                         WorkerEvent::QueryTick {
                                                             session_id,
                                                             tab_id,
@@ -2180,7 +1940,7 @@ async fn handle_cmd(
                                     }
                                 }
                                 Err(error) if is_session_disconnect_err(session.as_ref(), &error) => {
-                                    let cid = current_connect_req_id(&sessions, session_id, session_cid).await;
+                                    let cid = current_connect_req_id(sessions, session_id, session_cid).await;
                                     break Err(SessionCallError::Disconnected {
                                         connect_req_id: cid,
                                         cause: unwrap_disconnect_cause(error),
@@ -2200,14 +1960,14 @@ async fn handle_cmd(
 
             let (result, logs) = match outcome {
                 Ok((batch, logs, cid)) => {
-                    emit_session_mode(&sessions, &event_tx, &waker, session_id, Some(cid)).await;
+                    emit_session_mode(sessions, event_tx, waker, session_id, Some(cid)).await;
                     (Ok(batch), logs)
                 }
                 Err(SessionCallError::Disconnected { connect_req_id: cid, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, cid, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, cid, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::QueryCompleted {
                             session_id,
                             tab_id,
@@ -2221,9 +1981,9 @@ async fn handle_cmd(
                 }
                 Err(SessionCallError::Operation { error, .. }) => {
                     emit_session_mode(
-                        &sessions,
-                        &event_tx,
-                        &waker,
+                        sessions,
+                        event_tx,
+                        waker,
                         session_id,
                         Some(connect_req_id),
                     )
@@ -2241,7 +2001,7 @@ async fn handle_cmd(
             let recorded_history = if !skipped_for_mode_mismatch
                 && record_history
                 && !has_credentials
-                && let Some(store) = query_store
+                && let Some(store) = query_store.clone()
                 && !trim_sql_whitespace_for_engine(engine, &executed_sql_text).is_empty()
             {
                 let (duration_ms, rows_count, error) = match &result {
@@ -2291,8 +2051,8 @@ async fn handle_cmd(
             };
 
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::QueryCompleted {
                     session_id,
                     tab_id,
@@ -2314,7 +2074,7 @@ async fn handle_cmd(
             session_id,
             connection_id,
         } => {
-            let (saved_queries, history) = if let Some(store) = query_store {
+            let (saved_queries, history) = if let Some(store) = query_store.clone() {
                 tokio::task::spawn_blocking(move || {
                     let saved = store.list_saved_queries(Some(connection_id), None).unwrap_or_default();
                     let hist = store
@@ -2328,8 +2088,8 @@ async fn handle_cmd(
                 (Vec::new(), Vec::new())
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::QueryLibraryLoaded {
                     session_id,
                     saved_queries,
@@ -2356,7 +2116,7 @@ async fn handle_cmd(
                 sql,
                 updated_at: chrono::Utc::now(),
             };
-            let (saved, saved_queries, error) = if let Some(store) = query_store {
+            let (saved, saved_queries, error) = if let Some(store) = query_store.clone() {
                 let query_clone = saved_query.clone();
                 tokio::task::spawn_blocking(move || {
                     let save_res = store.upsert_saved_query(&query_clone);
@@ -2378,8 +2138,8 @@ async fn handle_cmd(
                 )
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::SavedQueryMutated {
                     session_id,
                     tab_id,
@@ -2395,7 +2155,7 @@ async fn handle_cmd(
             connection_id,
             id,
         } => {
-            let (saved_queries, error) = if let Some(store) = query_store {
+            let (saved_queries, error) = if let Some(store) = query_store.clone() {
                 tokio::task::spawn_blocking(move || {
                     let del_res = store.delete_saved_query(id);
                     let list = store.list_saved_queries(Some(connection_id), None).unwrap_or_default();
@@ -2410,8 +2170,8 @@ async fn handle_cmd(
                 (Vec::new(), Some("Local query store is unavailable".to_owned()))
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::SavedQueryMutated {
                     session_id,
                     tab_id: None,
@@ -2426,7 +2186,7 @@ async fn handle_cmd(
             session_id,
             connection_id,
         } => {
-            let history = if let Some(store) = query_store {
+            let history = if let Some(store) = query_store.clone() {
                 tokio::task::spawn_blocking(move || {
                     drop(store.clear_history(connection_id));
                     Vec::new()
@@ -2437,18 +2197,13 @@ async fn handle_cmd(
                 Vec::new()
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::HistoryCleared { session_id, history },
             );
         }
 
-        WorkerCmd::Disconnect { session_id } => {
-            let mut map = sessions.lock().await;
-            if is_current_lifecycle_epoch(&session_epochs, session_id, lifecycle_epoch) {
-                map.remove(&session_id);
-            }
-        }
+        WorkerCmd::Disconnect { .. } => unreachable!("handled by the dispatcher"),
 
         WorkerCmd::TestConnection {
             req_id,
@@ -2459,7 +2214,7 @@ async fn handle_cmd(
                 Ok(pw) => test_connection(&profile, pw.as_deref()).await,
                 Err(msg) => Err(DbError::ConnectionFailed(format!("keychain read failed: {msg}"))),
             };
-            emit(&event_tx, &waker, WorkerEvent::TestResult { req_id, result });
+            emit(event_tx, waker, WorkerEvent::TestResult { req_id, result });
         }
 
         WorkerCmd::SaveCredential {
@@ -2475,8 +2230,8 @@ async fn handle_cmd(
                 _ => Ok(()),
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::CredentialSaved {
                     req_id,
                     connection_id,
@@ -2498,8 +2253,8 @@ async fn handle_cmd(
                 _ => Ok(()),
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::CredentialDeleted {
                     req_id,
                     connection_id,
@@ -2521,8 +2276,8 @@ async fn handle_cmd(
                 _ => Ok(None),
             };
             emit(
-                &event_tx,
-                &waker,
+                event_tx,
+                waker,
                 WorkerEvent::CredentialLoaded {
                     req_id,
                     connection_id,
@@ -2538,7 +2293,7 @@ async fn handle_cmd(
             connect_req_id,
             batch,
         } => {
-            let ro_block = session_safety_context(&sessions, session_id, connect_req_id)
+            let ro_block = session_safety_context(sessions, session_id, connect_req_id)
                 .await
                 .and_then(|(policy, _, engine)| {
                     (policy == SafetyPolicy::ReadOnly).then_some(engine)
@@ -2565,8 +2320,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((outcome, logs)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::StagedChangesCommitted {
                         session_id,
                         tab_id,
@@ -2576,10 +2331,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::StagedChangesCommitted {
                             session_id,
                             tab_id,
@@ -2600,8 +2355,8 @@ async fn handle_cmd(
                         error: Some(error.to_string()),
                     }];
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::StagedChangesCommitted {
                             session_id,
                             tab_id,
@@ -2648,8 +2403,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((stmt_res, logs)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::QueryResultRefreshed {
                         session_id,
                         tab_id,
@@ -2660,10 +2415,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::QueryResultRefreshed {
                             session_id,
                             tab_id,
@@ -2675,8 +2430,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::QueryResultRefreshed {
                         session_id,
                         tab_id,
@@ -2700,7 +2455,7 @@ async fn handle_cmd(
         } => {
             let ro_block = if analyze
                 && let Some((SafetyPolicy::ReadOnly, env, session_engine)) =
-                    session_safety_context(&sessions, session_id, connect_req_id).await
+                    session_safety_context(sessions, session_id, connect_req_id).await
             {
                 let wrapped = vec![build_explain_sql_for_engine(session_engine, &statement, true)];
                 match evaluate_sql_safety_for_engine_with_session_mode(
@@ -2744,8 +2499,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((plan, log)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::ExplainCompleted {
                         session_id,
                         tab_id,
@@ -2755,10 +2510,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id: cid, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, cid, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, cid, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::ExplainCompleted {
                             session_id,
                             tab_id,
@@ -2769,8 +2524,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::ExplainCompleted {
                         session_id,
                         tab_id,
@@ -2806,8 +2561,8 @@ async fn handle_cmd(
 
             match outcome {
                 Ok((peek, log)) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::FkPeekLoaded {
                         session_id,
                         tab_id,
@@ -2817,10 +2572,10 @@ async fn handle_cmd(
                     },
                 ),
                 Err(SessionCallError::Disconnected { connect_req_id, cause }) => {
-                    emit_session_disconnected(&event_tx, &waker, session_id, connect_req_id, cause);
+                    emit_session_disconnected(event_tx, waker, session_id, connect_req_id, cause);
                     emit(
-                        &event_tx,
-                        &waker,
+                        event_tx,
+                        waker,
                         WorkerEvent::FkPeekLoaded {
                             session_id,
                             tab_id,
@@ -2831,8 +2586,8 @@ async fn handle_cmd(
                     );
                 }
                 Err(SessionCallError::Operation { error, .. }) => emit(
-                    &event_tx,
-                    &waker,
+                    event_tx,
+                    waker,
                     WorkerEvent::FkPeekLoaded {
                         session_id,
                         tab_id,
