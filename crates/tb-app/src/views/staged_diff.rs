@@ -7,6 +7,13 @@ use crate::icons;
 use crate::state::{AppState, QueryResultTabState, QueryTabState, SessionState, TableTabState};
 use crate::views::pill_badge;
 
+pub(super) fn change_label(staged: &StagedChanges) -> String {
+    match staged.change_count() {
+        1 => "1 change".to_owned(),
+        count => format!("{count} changes"),
+    }
+}
+
 pub fn build_drawer(s: &AppState, session: &SessionState, tab: &TableTabState, k: &Kit) -> El {
     let sql_for_copy = tab
         .columns()
@@ -99,7 +106,7 @@ fn build_drawer_inner(
         .fill(c.layer_01)
         .border_sides([1.0, 0.0, 1.0, 0.0], c.border_base)
         .child(icon_el(&icons::DIFF_CHANGES, c.text_accent))
-        .child(text("Staged Diff").font(k.ty.ui_medium).color(c.text_base));
+        .child(text(change_label(staged)).font(k.ty.ui_medium).color(c.text_base));
 
     if staged.insert_count() > 0 {
         header = header.child(pill_badge(
@@ -197,7 +204,8 @@ fn build_drawer_inner(
     let mut drawer = col()
         .key("staged-diff-drawer")
         .w_full()
-        .h(340.0)
+        .h_frac(0.45)
+        .max_h(340.0)
         .min_h(0.0)
         .fill(c.bg_base)
         .child(header);

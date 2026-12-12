@@ -21,8 +21,8 @@ use tb_core::{
 use crate::icons;
 use crate::platform;
 use crate::state::{
-    ActiveCellEdit, AppState, FkPeekState, RowKey, SessionState, TabContent, TableTabState, TableViewMode,
-    parse_tab_id,
+    ActiveCellEdit, AppState, FkPeekState, GridRows, GridSelection, RowKey, SessionState, TabContent,
+    TableTabState, TableViewMode, parse_tab_id,
 };
 use crate::views::table_scroll::wrap_table_hscroll;
 use crate::views::{empty_cta, format_bytes, pill_badge};
@@ -163,8 +163,13 @@ pub fn build_table_tab(
         root = root.child(build_nontransactional_banner(tab, k));
     }
 
-    if tab.view_mode == TableViewMode::Data && tab.staged.has_changes() {
-        root = root.child(build_staged_banner(session, tab, k));
+    if tab.view_mode == TableViewMode::Data && tab.staged.has_changes() && !tab.diff_drawer_open {
+        root = root.child(build_staged_banner_for_changes(
+            session.profile.safety == SafetyPolicy::ReadOnly,
+            &tab.staged,
+            tab.committing,
+            k,
+        ));
     }
 
     let root = root.child(footer);
@@ -228,25 +233,14 @@ pub(crate) fn build_nontransactional_banner_for_support(support: &TableTransacti
         .child(text(msg).font(k.ty.small_medium).color(c.text_base))
 }
 
-fn build_staged_banner(session: &SessionState, tab: &TableTabState, k: &Kit) -> El {
-    build_staged_banner_for_changes(
-        session.profile.safety == SafetyPolicy::ReadOnly,
-        &tab.staged,
-        tab.diff_drawer_open,
-        tab.committing,
-        k,
-    )
-}
-
 pub(crate) fn build_staged_banner_for_changes(
     is_ro: bool,
     staged: &tb_core::StagedChanges,
-    diff_drawer_open: bool,
     committing: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let mut bar = row()
+    row()
         .key("table-staged-banner")
         .w_full()
         .h(34.0)
@@ -255,45 +249,14 @@ pub(crate) fn build_staged_banner_for_changes(
         .center_y()
         .fill(c.warning.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.warning.border)
-        .child(icon(&icons::DIFF_CHANGES, 13.0).color(c.warning.fg))
         .child(
-            text(format!("{} staged row change(s)", staged.change_count()))
+            text(super::staged_diff::change_label(staged))
                 .font(k.ty.small_medium)
-                .color(c.text_base),
-        );
-
-    if staged.insert_count() > 0 {
-        bar = bar.child(pill_badge(
-            "staged-banner/ins",
-            format!("+{}", staged.insert_count()),
-            c.success.bg,
-            c.success.fg,
-            c.success.border,
-            k,
-        ));
-    }
-    if staged.update_count() > 0 {
-        bar = bar.child(pill_badge(
-            "staged-banner/upd",
-            format!("~{}", staged.update_count()),
-            c.layer_02,
-            c.warning.fg,
-            c.warning.border,
-            k,
-        ));
-    }
-    if staged.delete_count() > 0 {
-        bar = bar.child(pill_badge(
-            "staged-banner/del",
-            format!("-{}", staged.delete_count()),
-            c.danger.bg,
-            c.danger.fg,
-            c.danger.border,
-            k,
-        ));
-    }
-
-    bar.child(spacer())
+                .color(c.text_base)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
         .child(
             Button::new("Discard")
                 .variant(ButtonVariant::Ghost)
@@ -304,7 +267,7 @@ pub(crate) fn build_staged_banner_for_changes(
                 .key("staged-banner-discard-btn"),
         )
         .child(
-            Button::new(if diff_drawer_open { "Diff Open" } else { "Review & Commit" })
+            Button::new("Review & Commit")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Mini)
                 .shortcut("mod+s")
@@ -327,7 +290,7 @@ fn build_data_view(
 
     let filter_input = TextInput::new(&tab.filter_input)
         .label("SQL WHERE filter")
-        .placeholder("SQL WHERE condition (e.g. gpa >= 3.5 AND enrolled = true)")
+        .placeholder("WHERE condition")
         .clear_button()
         .width(None)
         .on_edit(AppState::active_filter_input_mut)
@@ -344,14 +307,6 @@ fn build_data_view(
         .center_y()
         .fill(c.bg_base)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
-        .child(pill_badge(
-            "filter/where-badge",
-            "WHERE",
-            c.layer_02,
-            c.text_accent,
-            c.border_muted,
-            k,
-        ))
         .child(el().grow(1.0).min_w(0.0).child(filter_input))
         .child(
             Button::new("Apply")
@@ -378,6 +333,8 @@ fn build_data_view(
         filter_bar = filter_bar.child(
             row()
                 .key("filter-sort-chip")
+                .shrink()
+                .max_w(120.0)
                 .role("button")
                 .label(format!("Clear sort {} {dir}", sort.column))
                 .focusable(true)
@@ -391,7 +348,9 @@ fn build_data_view(
                 .hover(c.hover)
                 .on_press(|s: &mut AppState| s.clear_active_tab_sort())
                 .child(
-                    text(format!("ORDER BY {} {dir}", sort.column))
+                    text(format!("{} {dir}", sort.column))
+                        .shrink()
+                        .truncate()
                         .font(k.ty.small)
                         .color(c.text_muted),
                 )
@@ -600,11 +559,7 @@ fn build_data_grid(
                 if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
                     if !t.data_table.is_selected(&row_id) {
                         t.data_table.select(row_id.clone());
-                        t.selected_row_key = Some(row_key);
-                        t.selected_row = match row_key {
-                            RowKey::Existing(idx) => Some(idx),
-                            RowKey::Draft(_) => None,
-                        };
+                        t.selection = GridSelection::Row(row_key);
                     }
                     t.row_menu = Some((row_key, press));
                 }
@@ -1004,9 +959,9 @@ fn build_row_context_menu(
         }
     };
     let target_col_idx = tab
-        .selected_cell
-        .filter(|(rk, _)| *rk == row_key)
-        .map_or(0, |(_, ci)| ci)
+        .selection
+        .column_for(row_key)
+        .unwrap_or(0)
         .min(page.columns.len().saturating_sub(1));
 
     let delete_label = match row_key {
@@ -1798,6 +1753,7 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
 
     let mut bar = row()
         .key("table-footer")
+        .scroll_x()
         .w_full()
         .h(38.0)
         .px(10.0)
@@ -1810,7 +1766,7 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
     if tab.view_mode == TableViewMode::Data {
         let can_edit = tab.can_edit_table(session.profile.safety).is_ok() && tab.columns().is_some();
         let can_delete = can_edit
-            && tab.active_row_key().is_some_and(|rk| match rk {
+            && tab.selection.row().is_some_and(|rk| match rk {
                 RowKey::Draft(_) => true,
                 RowKey::Existing(idx) => {
                     tab.staged.is_row_deleted(idx)

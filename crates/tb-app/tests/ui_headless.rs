@@ -11,7 +11,7 @@ use rune_kit::diff::DiffMode;
 use tb_app::platform::{Action, dispatch_action};
 use tb_app::scenes::{reset_to_sample_state, sample_store_data};
 use tb_app::state::{
-    AppState, CONSOLE_DEFAULT_HEIGHT, CONSOLE_MIN_HEIGHT, CONSOLE_MIN_STAGE_HEIGHT, ConnectionState,
+    AppState, GridRows, CONSOLE_DEFAULT_HEIGHT, CONSOLE_MIN_HEIGHT, CONSOLE_MIN_STAGE_HEIGHT, ConnectionState,
     ConsoleLogEntry, OverlayState, PickerKind, RowKey, SESSION_RAIL_DEFAULT_WIDTH, SESSION_RAIL_MAX_WIDTH,
     SESSION_RAIL_MIN_WIDTH, Screen, SessionState, SidebarTab, TableViewMode,
 };
@@ -152,6 +152,37 @@ fn workspace_database_picker_and_pane_toggles_work() {
 }
 
 #[test]
+fn narrow_workspace_keeps_database_and_review_controls_reachable() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-staged-edits-dark");
+    for width in [860.0, 1280.0, 1920.0] {
+        rt.set_viewport((width, 560.0), 1.0);
+        settle_frames(&mut rt);
+        let sql = element_rect(&rt, "toolbar-new-sql");
+        let status = element_rect(&rt, "toolbar/status-pill");
+        let safety = element_rect(&rt, "toolbar/safety");
+        assert!(sql[0] + sql[2] <= status[0] && status[0] + status[2] <= safety[0]);
+        let banner = element_rect(&rt, "table-staged-banner");
+        let review = element_rect(&rt, "staged-review-btn");
+        assert!(review[0] + review[2] <= banner[0] + banner[2]);
+        let (x, y) = rt.find("staged-review-btn").expect("review");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(&mut rt);
+        let header = element_rect(&rt, "staged-diff-header");
+        let close = element_rect(&rt, "staged-close-btn");
+        assert!(close[0] + close[2] <= header[0] + header[2]);
+        assert!(rt.find("table-staged-banner").is_none());
+        assert!(rt.find("staged-commit-btn").is_some());
+        let (x, y) = rt.find("staged-close-btn").expect("close");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(&mut rt);
+        assert!(rt.find("staged-diff-drawer").is_none());
+    }
+}
+
+#[test]
 fn all_scenes_render_cleanly_in_dark_and_light_modes() {
     for &(name, apply) in tb_app::scenes::SCENES {
         let mut rt = sample_runtime(true);
@@ -227,8 +258,9 @@ fn workspace_data_grid_row_selection_populates_typed_inspector() {
             .expect("session")
             .active_table_tab()
             .expect("table tab")
-            .selected_row,
-        Some(1)
+            .selection
+            .row(),
+        Some(RowKey::Existing(1))
     );
     assert!(rt.find("inspector/null/3").is_some(), "email column NULL badge rendered");
 
@@ -449,8 +481,9 @@ fn sql_workbench_switches_multi_results_and_populates_inspector() {
             .expect("query tab")
             .active_result_state()
             .expect("res0")
-            .selected_row,
-        Some(1)
+            .selection
+            .row(),
+        Some(RowKey::Existing(1))
     );
     assert!(rt.find("inspector/null/3").is_some());
 
@@ -1863,8 +1896,9 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
             .expect("query tab")
             .active_result_state()
             .expect("res0")
-            .selected_row,
-        Some(0)
+            .selection
+            .row(),
+        Some(RowKey::Existing(0))
     );
     assert!(rt.live_only_warnings().is_empty());
 
@@ -11075,7 +11109,7 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     });
     settle_frames(&mut rt);
     assert!(rt.find("table-staged-banner").is_some());
-    assert!(has_text(&rt, "1 staged row change(s)"));
+    assert!(has_text(&rt, "1 change"));
 
     rt.update(|s, _| {
         s.run_active_query(false);
@@ -11114,7 +11148,7 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
         s.toggle_delete_row(RowKey::Existing(1));
     });
     settle_frames(&mut rt);
-    assert!(has_text(&rt, "3 staged row change(s)"));
+    assert!(has_text(&rt, "3 changes"));
 
     let q_tab_id = rt.state.active_session().expect("session").active_tab.expect("active tab");
     rt.update(|s, tx| s.close_tab(q_tab_id, tx));
@@ -11139,6 +11173,13 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
             })
     });
     settle_frames(&mut rt);
+    let result = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_query_tab)
+        .and_then(tb_app::state::QueryTabState::active_result_state)
+        .expect("refreshed result");
+    assert_eq!(result.selection.row(), None, "committed draft no longer exists");
     assert!(rt.find("staged-diff-drawer").is_none());
     assert!(rt.find("table-staged-banner").is_none());
 
@@ -11390,6 +11431,12 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
     );
     assert_eq!(element_rect(&rt, "session-rail")[2], SESSION_RAIL_DEFAULT_WIDTH);
     assert_eq!(rt.state.session_rail_width, SESSION_RAIL_DEFAULT_WIDTH);
+
+    rt.set_viewport((860.0, 560.0), 1.0);
+    settle_frames(&mut rt);
+    assert!(element_rect(&rt, "workspace-main-inner")[2] >= 298.0);
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    settle_frames(&mut rt);
 
     let (gx, gy) = rt.find("session-rail-grip").expect("rail resize grip");
     rt.pointer_down(gx, gy);
@@ -12145,6 +12192,8 @@ fn query_result_draft_rows_at_bottom_and_empty_space_double_click() {
         last_existing_rect[1]
     );
 
+    check_reopened_integer(&mut rt, RowKey::Draft(draft_id), 0);
+
     // Non-editable query result should silently ignore empty-space double-clicks.
     rt.update(|s, _| {
         s.discard_staged_changes();
@@ -12176,6 +12225,48 @@ fn query_result_draft_rows_at_bottom_and_empty_space_double_click() {
         0
     );
     assert!(rt.state.status_notice.is_none());
+}
+
+fn check_reopened_integer(rt: &mut Runtime<AppState>, row: RowKey, column: usize) {
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(row, column, tx));
+        s.inline_cell_edit_mut().text = "007".to_owned();
+        s.commit_inline_cell_edit();
+        assert!(s.begin_cell_edit(row, column, tx));
+        assert_eq!(s.inline_cell_edit_mut().text, "007");
+        s.commit_inline_cell_edit();
+    });
+}
+
+#[test]
+fn reopening_a_table_cell_keeps_the_literal() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.frame(0.5);
+    let original = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .expect("table")
+        .effective_cell(RowKey::Existing(0), 0)
+        .to_edit_string();
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 0, tx));
+        s.commit_inline_cell_edit();
+        assert_eq!(s.active_session().expect("session").staged_edit_count(), 0);
+    });
+    check_reopened_integer(&mut rt, RowKey::Existing(0), 0);
+    rt.update(|s, tx| {
+        let tab = s
+            .active_session()
+            .and_then(SessionState::active_table_tab)
+            .expect("table");
+        assert_eq!(tab.staged_gen, 1);
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 0, tx));
+        s.inline_cell_edit_mut().text = original;
+        s.commit_inline_cell_edit();
+        assert_eq!(s.active_session().expect("session").staged_edit_count(), 0);
+    });
 }
 
 #[test]

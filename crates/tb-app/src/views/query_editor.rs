@@ -17,7 +17,7 @@ use tb_core::{
 use crate::icons;
 use crate::platform::{self, Action};
 use crate::state::{
-    AppState, OverlayState, QUERY_LIMIT_OPTIONS, QueryResultTabState, QueryTabState, RowKey, SaveQueryModalState,
+    AppState, GridSelection, GridRows, OverlayState, QUERY_LIMIT_OPTIONS, QueryResultTabState, QueryTabState, RowKey, SaveQueryModalState,
     SessionState,
 };
 use crate::views::explain_view;
@@ -497,11 +497,10 @@ fn build_results_pane(
         {
             pane = pane.child(table_grid::build_nontransactional_banner_for_support(&tx_support, k));
         }
-        if res.staged.has_changes() {
+        if res.staged.has_changes() && !res.diff_drawer_open {
             pane = pane.child(table_grid::build_staged_banner_for_changes(
                 session.profile.safety == SafetyPolicy::ReadOnly,
                 &res.staged,
-                res.diff_drawer_open,
                 res.committing,
                 k,
             ));
@@ -640,7 +639,7 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
                     .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
             let can_delete = !res.committing
                 && res.can_edit_target(engine, safety).is_ok()
-                && res.active_row_key().is_some_and(|rk| match rk {
+                && res.selection.row().is_some_and(|rk| match rk {
                     RowKey::Draft(_) => true,
                     RowKey::Existing(idx) => {
                         res.staged.is_row_deleted(idx) || res.can_edit_existing_row(engine, safety, idx).is_ok()
@@ -857,11 +856,7 @@ fn build_result_grid(
                 {
                     if !res_mut.table.is_selected(&row_id) {
                         res_mut.table.select(row_id.clone());
-                        res_mut.selected_row_key = Some(row_key);
-                        res_mut.selected_row = match row_key {
-                            RowKey::Existing(idx) => Some(idx),
-                            RowKey::Draft(_) => None,
-                        };
+                        res_mut.selection = GridSelection::Row(row_key);
                     }
                     res_mut.row_menu = Some((row_key, press));
                 }
@@ -1203,9 +1198,9 @@ fn build_query_row_context_menu(
         .and_then(|t| t.column_sources.iter().position(Option::is_some))
         .unwrap_or(0);
     let target_col_idx = res
-        .selected_cell
-        .filter(|(rk, _)| *rk == row_key)
-        .map_or(fallback_col, |(_, ci)| ci)
+        .selection
+        .column_for(row_key)
+        .unwrap_or(fallback_col)
         .min(col_count.saturating_sub(1));
 
     let editable = res.can_edit_cell(engine, safety, row_key, target_col_idx).is_ok();

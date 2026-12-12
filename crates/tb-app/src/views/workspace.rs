@@ -12,7 +12,7 @@ use crate::icons;
 use crate::platform::{self, Action};
 use crate::state::{
     AppState, CONSOLE_MIN_HEIGHT, ColumnLoadState, ConnectedData, ConnectionState, PickerKind, SessionState,
-    SidebarTab, TabContent, WorkspaceTab,
+    SidebarTab, TabContent,
 };
 use crate::theme;
 use crate::views::{empty_cta, inspector, pill_badge, query_editor, session_rail, staged_diff, table_grid, update_card};
@@ -32,25 +32,56 @@ pub fn build(
     let sid = session.id;
     let show_rail = s.sessions.len() > 1;
     let window_w = cx.window_layout("workspace-root").map_or(1280.0, |r| r[2]);
-    let rail_w = s.clamped_session_rail_width(window_w);
-    let split_inset = if show_rail {
-        (cx.titlebar_inset() - rail_w).max(0.0)
+    let mut sidebar_state = session.sidebar_pane;
+    let mut inspector_state = session.inspector_pane;
+    let mut rail_w = if show_rail {
+        s.clamped_session_rail_width(window_w)
     } else {
-        cx.titlebar_inset()
+        0.0
     };
-    let toolbar = build_toolbar(s, session, k);
-    let sidebar = build_sidebar(s, session, k, layer);
+    // Reserve room for the grid actions without changing the user's preferred pane widths.
+    let pane_budget = window_w - 300.0;
+    inspector_state.set_width(
+        inspector_state
+            .width()
+            .min(pane_budget - rail_w - sidebar_state.shown_width()),
+    );
+    sidebar_state.set_width(
+        sidebar_state
+            .width()
+            .min(pane_budget - rail_w - inspector_state.shown_width()),
+    );
+    rail_w = rail_w.min((pane_budget - sidebar_state.shown_width() - inspector_state.shown_width()).max(0.0));
+    let split_inset = (cx.titlebar_inset() - rail_w).max(0.0);
+    let toolbar = build_toolbar(session, k);
+    let sidebar = build_sidebar(s, session, sidebar_state.width(), k, layer);
     let inspector_pane = inspector::build(session, k);
-    let main = build_main_pane(s, session, k, cx, layer);
+    let review = match session.active_tab().map(|tab| &tab.content) {
+        Some(TabContent::Table(tab)) if tab.diff_drawer_open => Some(staged_diff::build_drawer(s, session, tab, k)),
+        Some(TabContent::Query(q)) => q.active_result_if_visible()
+            .filter(|res| res.diff_drawer_open)
+            .map(|res| staged_diff::build_drawer_for_query_result(s, session, q, res, k)),
+        _ => None,
+    };
+    let mut main = col()
+        .key("workspace-main-inner")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(build_stage(s, session, k, cx, layer));
+    if session.console_open && review.is_none() {
+        let height = cx.layout_size("workspace-main-inner").map_or(752.0, |size| size[1]);
+        main = main.child(build_console_drawer(session, height, k));
+    }
 
     let split = SplitView::new(main)
         .sidebar(
-            &session.sidebar_pane,
+            &sidebar_state,
             move |s: &mut AppState| s.sidebar_pane_mut(sid),
             sidebar,
         )
         .inspector(
-            &session.inspector_pane,
+            &inspector_state,
             move |s: &mut AppState| s.inspector_pane_mut(sid),
             inspector_pane,
         )
@@ -59,7 +90,6 @@ pub fn build(
         .flat_main(true)
         .sidebar_toggle(
             SidebarToggle::new()
-                .in_header()
                 .unread(s.update.snapshot.status.needs_sidebar_dot())
                 .shortcut("mod+1"),
         )
@@ -87,24 +117,18 @@ pub fn build(
         .fill(env_pal.strip)
         .inert();
 
-    el()
+    col()
         .key("workspace-root")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(body)
+        .child(body.grow(1.0).shrink().min_h(0.0))
+        .children(review)
         .child(accent_strip)
 }
 
-fn build_toolbar(s: &AppState, session: &SessionState, k: &Kit) -> Toolbar {
+fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
     let c = &k.c;
-    let session_count = s.sessions.len();
-    let conn_label = if session_count > 1 {
-        format!("Connections ({session_count})")
-    } else {
-        "Connections".to_owned()
-    };
-
     let has_connected = session.status.as_connected().is_some();
     let supports_multi_db = session.profile.engine.supports_multi_database();
 
@@ -112,10 +136,11 @@ fn build_toolbar(s: &AppState, session: &SessionState, k: &Kit) -> Toolbar {
         .gap(4.0)
         .center_y()
         .child(
-            Button::new(conn_label)
-                .variant(ButtonVariant::Ghost)
+            IconButton::new(&icons::PLUG)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .icon(&icons::PLUG)
+                .label("Connections")
+                .help("Connections")
                 .shortcut("mod+shift+k")
                 .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
                 .build(k),
@@ -234,7 +259,7 @@ fn build_toolbar(s: &AppState, session: &SessionState, k: &Kit) -> Toolbar {
 
     Toolbar::new()
         .leading(leading)
-        .center(status_pill)
+        .leading(status_pill.shrink().min_w(0.0))
         .trailing(trailing)
 }
 
@@ -293,17 +318,10 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
                 )
         }
         ConnectionState::Connected(data) => {
-            let mut summary = format!("{} : {}", data.server_version, session.profile.name);
-            if let Some(db) = &data.active_database {
-                summary.push_str(&format!(" : {db}"));
-            }
-            let active_obj = session
-                .active_tab()
-                .and_then(WorkspaceTab::schema_and_name)
-                .or_else(|| data.selected_object.as_ref().map(|(s, o)| (s.as_str(), o.as_str())));
-            if let Some((schema, obj)) = active_obj {
-                summary.push_str(&format!(" : {schema}.{obj}"));
-            }
+            let summary = match &data.active_database {
+                Some(db) if db != &session.profile.name => format!("{db} · {}", session.profile.name),
+                _ => session.profile.name.clone(),
+            };
             let mut pill = row()
                 .key("toolbar/status-pill")
                 .max_w(500.0)
@@ -323,7 +341,7 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
                     .press(c.pressed)
                     .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Database, tx));
             }
-            pill.child(pill_badge(
+            pill.help(format!("{summary} · {}", data.server_version)).child(pill_badge(
                 "toolbar/env-tag",
                 tag,
                 env_pal.pill_bg,
@@ -342,9 +360,19 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
     }
 }
 
-fn build_sidebar(s: &AppState, session: &SessionState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
-    let tabs = SegmentedControl::new(&["Items", "Queries", "History"], Some(session.sidebar_tab.index()))
+    let selected = Some(session.sidebar_tab.index());
+    let tabs = if width < 236.0 {
+        SegmentedControl::new(&["", "", ""], selected)
+            .icons(&[Some(&icons::TABLE), Some(&icons::BOOKMARK), Some(&icons::CLOCK)])
+            .help(0, "Items")
+            .help(1, "Queries")
+            .help(2, "History")
+    } else {
+        SegmentedControl::new(&["Items", "Queries", "History"], selected)
+    };
+    let tabs = tabs
         .label("Sidebar section")
         .as_tabs()
         .width(None)
@@ -821,35 +849,6 @@ fn build_object_item(session: &SessionState, data: &ConnectedData, obj: &DbObjec
         }
     }
     wrapper
-}
-
-fn build_main_pane(
-    s: &AppState,
-    session: &SessionState,
-    k: &Kit,
-    cx: &Cx<AppState>,
-    layer: &mut Vec<El>,
-) -> El {
-    let main_h = cx
-        .layout_size("workspace-main-inner")
-        .map(|sz| sz[1])
-        .filter(|&h| h.is_finite() && h > 0.0)
-        .unwrap_or(752.0);
-    let stage = build_stage(s, session, k, cx, layer);
-    let mut main = col().key("workspace-main-inner").w_full().h_full().min_h(0.0).child(stage);
-    if let Some(table_tab) = session.active_table_tab()
-        && table_tab.diff_drawer_open
-    {
-        main = main.child(staged_diff::build_drawer(s, session, table_tab, k));
-    } else if let Some(query_tab) = session.active_query_tab()
-        && let Some(res) = query_tab.active_result_if_visible()
-        && res.diff_drawer_open
-    {
-        main = main.child(staged_diff::build_drawer_for_query_result(s, session, query_tab, res, k));
-    } else if session.console_open {
-        main = main.child(build_console_drawer(session, main_h, k));
-    }
-    main
 }
 
 fn build_stage(

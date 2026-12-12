@@ -11,7 +11,7 @@ use tb_core::{
 };
 
 use crate::state::{
-    AppState, ColumnLoadState, ConnectedData, ConnectionFormState, ConnectionState, ExportModalState, FkPeekState,
+    AppState, GridSelection, ColumnLoadState, ConnectedData, ConnectionFormState, ConnectionState, ExportModalState, FkPeekState,
     OverlayState, PendingProtectedAction, PickerKind, PickerState, QueryResultTabState, QueryTabState, RowKey,
     SafetyConfirmModalState, SaveQueryModalState, Screen, SessionState, SidebarTab, TableViewMode, WorkspaceTab,
 };
@@ -256,7 +256,7 @@ fn scene_workspace_sqlite_dark(s: &mut AppState) {
     if let Some(t) = students_tab.as_table_mut() {
         t.page = Some(sample_students_page(students_cols.clone()));
         t.structure = Some(sample_students_structure(students_cols));
-        t.selected_row = Some(0);
+        t.selection = GridSelection::Row(RowKey::Existing(0));
         t.data_table.select("r-0");
     }
     session.tabs = vec![students_tab];
@@ -417,7 +417,7 @@ fn setup_connected_workspace(
         t.data_table.set_sort("student_id", rune_kit::SortDir::Ascending);
         t.page = Some(sample_students_page(students_cols.clone()));
         t.structure = Some(sample_students_structure(students_cols));
-        t.selected_row = selected_row;
+        t.selection = selected_row.map_or(GridSelection::None, |idx| GridSelection::Row(RowKey::Existing(idx)));
         if let Some(idx) = selected_row {
             t.data_table.select(format!("r-{idx}"));
         }
@@ -503,7 +503,7 @@ fn scene_workspace_sql_editor_dark(s: &mut AppState) {
         },
     );
     res1.table.select("r-0");
-    res1.selected_row = Some(0);
+    res1.selection = GridSelection::Row(RowKey::Existing(0));
     let res2 = QueryResultTabState::new(
         tid,
         0,
@@ -669,9 +669,7 @@ fn scene_workspace_staged_edits_dark(s: &mut AppState) {
     setup_connected_workspace(s, true, TableViewMode::Data, Some(0));
     if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
         populate_sample_staged_changes(t);
-        t.selected_row = Some(0);
-        t.selected_row_key = Some(RowKey::Existing(0));
-        t.selected_cell = Some((RowKey::Existing(0), 2));
+        t.selection = GridSelection::Cell(RowKey::Existing(0), 2);
         t.data_table.select("r-0");
     }
 }

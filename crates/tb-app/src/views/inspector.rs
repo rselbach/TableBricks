@@ -5,7 +5,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Divider, IconButton, IconButt
 use tb_core::{CellValue, ColumnMeta, ForeignKeyRef, RawCellValue, resolve_fk_lookup_components_with_raw};
 
 use crate::icons;
-use crate::state::{AppState, QueryTabState, RowKey, SessionState, TableTabState, TableViewMode};
+use crate::state::{AppState, GridRows, QueryTabState, RowKey, SessionState, TableTabState, TableViewMode};
 use crate::views::table_grid::format_bytes_preview;
 use crate::views::{format_bytes, pill_badge};
 
@@ -34,7 +34,7 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
 
     let selected_row_info = if let Some(tab) = active_table {
         if tab.view_mode == TableViewMode::Data {
-            tab.active_row_key().and_then(|rk| {
+            tab.selection.row().and_then(|rk| {
                 let cols = tab.columns()?.to_vec();
                 let foreign_keys = tab.all_foreign_keys();
                 match rk {
@@ -107,7 +107,7 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
         let engine = session.profile.engine;
         let safety = session.profile.safety;
         q.active_result_if_visible().and_then(|res| {
-            let rk = res.active_row_key()?;
+            let rk = res.selection.row()?;
             let cols = res.statement.columns.clone();
             let col_len = cols.len();
             let foreign_keys = res.all_foreign_keys();
