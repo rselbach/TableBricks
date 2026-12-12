@@ -267,7 +267,12 @@ fn live_sqlite_full_session_introspection_crud_explain_and_readonly() {
                 offset: 0,
             })
             .await;
-        assert!(matches!(bad_where, Err(DbError::QueryFailed { .. })));
+        let Err(DbError::QueryFailed { statement: Some(log), message, .. }) = bad_where else {
+            panic!("expected the failed page statement");
+        };
+        assert_eq!(log.error.as_ref(), Some(&message));
+        assert!(log.sql.contains("ORDER BY"), "{}", log.sql);
+        assert!(log.sql.ends_with("LIMIT 11 OFFSET 0"), "{}", log.sql);
 
         let (missing_tbl_page, _) = session
             .fetch_table_page(&PageRequest {

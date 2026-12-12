@@ -1861,13 +1861,11 @@ async fn handle_cmd(
                         },
                     );
                 }
-                Err(SessionCallError::Operation { engine, error }) => {
-                    let failed_sql = format_failed_page_sql(engine, &request);
-                    let logs = vec![ExecutedSql {
-                        sql: failed_sql,
-                        duration_ms: 0,
-                        error: Some(error.to_string()),
-                    }];
+                Err(SessionCallError::Operation { mut error, .. }) => {
+                    let logs = match &mut error {
+                        DbError::QueryFailed { statement, .. } => statement.take().map(|log| *log).into_iter().collect(),
+                        _ => Vec::new(),
+                    };
                     emit(
                         &event_tx,
                         &waker,
@@ -2846,25 +2844,4 @@ async fn handle_cmd(
             }
         }
     }
-}
-
-fn format_failed_page_sql(engine: DbEngine, req: &PageRequest) -> String {
-    let mut sql = format!("SELECT * FROM {}", engine.qualify_ident(&req.schema, &req.table));
-    if let Some(where_clause) = &req.filter_where {
-        let trimmed = where_clause.trim();
-        if !trimmed.is_empty() {
-            sql.push_str(&format!(" WHERE ({trimmed})"));
-        }
-    }
-    if let Some(sort) = &req.sort {
-        let dir = if sort.ascending { "ASC" } else { "DESC" };
-        let col = engine.quote_ident(&sort.column);
-        if engine == DbEngine::Mysql {
-            sql.push_str(&format!(" ORDER BY ({col} IS NULL) ASC, {col} {dir}"));
-        } else {
-            sql.push_str(&format!(" ORDER BY {col} {dir} NULLS LAST"));
-        }
-    }
-    sql.push_str(&format!(" LIMIT {} OFFSET {}", req.limit, req.offset));
-    sql
 }

@@ -566,7 +566,7 @@ impl DbSession for SqliteSession {
                 let count_start = Instant::now();
                 let actual_total: i64 = conn
                     .query_row(&count_sql, [], |r| r.get(0))
-                    .map_err(map_sqlite_err)?;
+                    .map_err(|e| map_sqlite_err(e).with_statement(&count_sql, count_start))?;
                 logs.push(ExecutedSql {
                     sql: count_sql,
                     duration_ms: count_start.elapsed().as_millis() as u64,
@@ -585,7 +585,7 @@ impl DbSession for SqliteSession {
                 let count_start = Instant::now();
                 let total: i64 = conn
                     .query_row(&count_sql, [], |r| r.get(0))
-                    .map_err(map_sqlite_err)?;
+                    .map_err(|e| map_sqlite_err(e).with_statement(&count_sql, count_start))?;
                 logs.push(ExecutedSql {
                     sql: count_sql,
                     duration_ms: count_start.elapsed().as_millis() as u64,
@@ -1346,15 +1346,16 @@ fn execute_sqlite_page_query(
 ) -> Result<DecodedPageBatch, DbError> {
     let sql = build_table_page_sql(schema, &req.table, columns, req, stable_order, limit, offset);
     let start = Instant::now();
-    let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-    let mut raw_rows = stmt.query([]).map_err(map_sqlite_err)?;
+    let failure = |e| map_sqlite_err(e).with_statement(&sql, start);
+    let mut stmt = conn.prepare(&sql).map_err(failure)?;
+    let mut raw_rows = stmt.query([]).map_err(failure)?;
     let mut decoded_rows = Vec::new();
     let mut raw_rows_out = Vec::new();
-    while let Some(row) = raw_rows.next().map_err(map_sqlite_err)? {
+    while let Some(row) = raw_rows.next().map_err(failure)? {
         let mut cells = Vec::with_capacity(columns.len());
         let mut raw_cells = Vec::with_capacity(columns.len());
         for (idx, col) in columns.iter().enumerate() {
-            let val_ref = row.get_ref(idx).map_err(map_sqlite_err)?;
+            let val_ref = row.get_ref(idx).map_err(failure)?;
             raw_cells.push(RawCellValue::Sqlite(sqlite_value_ref_to_raw(val_ref)));
             cells.push(decode_sqlite_cell(val_ref, &col.data_type));
         }
@@ -2380,6 +2381,7 @@ fn map_sqlite_err(err: rusqlite::Error) -> DbError {
                 return DbError::Cancelled;
             }
             DbError::QueryFailed {
+                statement: None,
                 message: err.to_string(),
                 code: Some(format!("{:?}", ffi_err.code)),
                 detail: None,
@@ -2387,12 +2389,14 @@ fn map_sqlite_err(err: rusqlite::Error) -> DbError {
             }
         }
         rusqlite::Error::SqlInputError { msg, sql, offset, .. } => DbError::QueryFailed {
+            statement: None,
             message: msg.clone(),
             code: None,
             detail: Some(format!("at offset {offset} in: {sql}")),
             hint: None,
         },
         _ => DbError::QueryFailed {
+            statement: None,
             message: err.to_string(),
             code: None,
             detail: None,

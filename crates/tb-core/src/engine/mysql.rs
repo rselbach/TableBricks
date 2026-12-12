@@ -907,7 +907,7 @@ impl MysqlSession {
     ) -> Result<DecodedPageBatch, DbError> {
         let sql = build_mysql_page_sql(&req.schema, &req.table, columns, req, stable_order, limit + 1, offset);
         let start = Instant::now();
-        let mysql_rows: Vec<Row> = conn.query(&sql).await.map_err(|e| self.map_session_err(e))?;
+        let mysql_rows: Vec<Row> = conn.query(&sql).await.map_err(|e| self.map_session_err(e).with_statement(&sql, start))?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
         let has_more = mysql_rows.len() > limit as usize;
@@ -1151,6 +1151,7 @@ impl DbSession for MysqlSession {
                     self.mysql_grid_quote_mode
                         .store(MYSQL_QUOTE_MODE_UNKNOWN, Ordering::Release);
                     return Err(DbError::QueryFailed {
+                        statement: None,
                         message: "timed out checking MySQL grid sql_mode before running filtered query"
                             .to_owned(),
                         code: None,
@@ -1165,6 +1166,7 @@ impl DbSession for MysqlSession {
                         .store(MYSQL_QUOTE_MODE_UNKNOWN, Ordering::Release);
                     return Err(match mapped {
                         DbError::Disconnected | DbError::ConnectionFailed(_) => DbError::QueryFailed {
+                            statement: None,
                             message: format!(
                                 "pooled MySQL grid connection failed while checking sql_mode: {mapped}"
                             ),
@@ -1211,7 +1213,7 @@ impl DbSession for MysqlSession {
                 count_sql.push_str(&format!(" WHERE ({trimmed})"));
             }
             let count_start = Instant::now();
-            let count_row: Option<Row> = conn.query_first(&count_sql).await.map_err(|e| self.map_session_err(e))?;
+            let count_row: Option<Row> = conn.query_first(&count_sql).await.map_err(|e| self.map_session_err(e).with_statement(&count_sql, count_start))?;
             logs.push(ExecutedSql {
                 sql: count_sql,
                 duration_ms: count_start.elapsed().as_millis() as u64,
@@ -2987,6 +2989,7 @@ pub fn map_mysql_err(err: MysqlError) -> DbError {
                 return DbError::AuthFailed(se.message);
             }
             DbError::QueryFailed {
+                statement: None,
                 message: se.message,
                 code: Some(se.code.to_string()),
                 detail: Some(format!("SQLSTATE {}", se.state)),

@@ -749,6 +749,7 @@ pub enum DbError {
     TlsConfig(String),
     #[error("{message}")]
     QueryFailed {
+        statement: Option<Box<ExecutedSql>>,
         message: String,
         code: Option<String>,
         detail: Option<String>,
@@ -776,6 +777,17 @@ pub enum DbError {
 }
 
 impl DbError {
+    fn with_statement(mut self, sql: &str, start: std::time::Instant) -> Self {
+        if let Self::QueryFailed { statement, message, .. } = &mut self {
+            *statement = Some(Box::new(ExecutedSql {
+                sql: sql.to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                error: Some(message.clone()),
+            }));
+        }
+        self
+    }
+
     /// Returns true if the failure indicates credentials were rejected or missing.
     pub fn is_auth_failure(&self) -> bool {
         match self {

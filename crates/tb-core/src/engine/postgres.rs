@@ -443,6 +443,7 @@ fn map_isolated_grid_commit_err(err: tokio_postgres::Error, conn_disconnected: &
         | DbError::ConnectionFailed(_)
         | DbError::AuthFailed(_)
         | DbError::TlsConfig(_)) => DbError::QueryFailed {
+            statement: None,
             message: format!("isolated grid commit connection failed: {err}"),
             code: None,
             detail: None,
@@ -628,6 +629,7 @@ impl PostgresSession {
                 Ok((client, grid_disconnected, GridConnGuard(Some(handle))))
             }
             Err(err) => Err(DbError::QueryFailed {
+                statement: None,
                 message: format!("failed to open isolated grid commit connection: {err}"),
                 code: None,
                 detail: None,
@@ -998,7 +1000,7 @@ impl PostgresSession {
             .client
             .query(&sql, &[])
             .await
-            .map_err(|e| self.map_aux_query_err(e))?;
+            .map_err(|e| self.map_aux_query_err(e).with_statement(&sql, start))?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
         let has_more = pg_rows.len() > limit as usize;
@@ -1295,7 +1297,7 @@ impl DbSession for PostgresSession {
                 .client
                 .query_one(&count_sql, &[])
                 .await
-                .map_err(|e| self.map_aux_query_err(e))?;
+                .map_err(|e| self.map_aux_query_err(e).with_statement(&count_sql, count_start))?;
             logs.push(ExecutedSql {
                 sql: count_sql,
                 duration_ms: count_start.elapsed().as_millis() as u64,
@@ -3415,6 +3417,7 @@ fn map_pg_err(err: tokio_postgres::Error) -> DbError {
             return DbError::Cancelled;
         }
         return DbError::QueryFailed {
+            statement: None,
             message: db.message().to_owned(),
             code: Some(code),
             detail: db.detail().map(str::to_owned),
