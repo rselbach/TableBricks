@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
 
       - name: Lint release scripts
-        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh scripts/package-linux.sh
+        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh scripts/package-linux.sh scripts/resolve-release-version.sh
 
       - name: Validate Linux desktop and AppStream metadata
         run: |

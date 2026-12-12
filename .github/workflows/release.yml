@@ -47,43 +47,25 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            version="${REF_NAME#v}"
-          elif [[ -n "${INPUT_VERSION}" ]]; then
-            version="${INPUT_VERSION#v}"
-          else
-            version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          fi
-
-          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::invalid release version '${version}' (expected X.Y.Z or X.Y.Z-prerelease)" >&2
-            exit 1
-          fi
-
-          prerelease="false"
-          linux_pkg_version="${version}"
-          if [[ "${version}" == *-* ]]; then
-            prerelease="true"
-            base="${version%%-*}"
-            pre="${version#*-}"
-            pre="${pre//-/.}"
-            linux_pkg_version="${base}~${pre}"
-          fi
-
-          {
-            echo "version=${version}"
-            echo "linux_pkg_version=${linux_pkg_version}"
-            echo "prerelease=${prerelease}"
-          } >>"${GITHUB_OUTPUT}"
+        run: scripts/resolve-release-version.sh --github-output
 
       - name: Lint release scripts
-        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh scripts/package-linux.sh
+        run: shellcheck scripts/bundle-macos-app.sh scripts/release-macos.sh scripts/package-linux.sh scripts/resolve-release-version.sh
 
       - name: Validate Linux desktop and AppStream metadata
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+          missing=()
+          for pkg in desktop-file-utils appstream; do
+            if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("${pkg}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            if ! NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"; then
+              sudo apt-get update
+              NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"
+            fi
+          fi
           desktop-file-validate packaging/linux/com.rselbach.tablebricks.desktop
           appstreamcli validate --no-net packaging/linux/com.rselbach.tablebricks.metainfo.xml
 
@@ -132,12 +114,12 @@ jobs:
                   exit 1
                 fi
                 echo "Waiting for CI run on ${COMMIT_SHA} to finish..."
-                sleep 15
+                sleep 5
                 ;;
               none)
                 if (( seen_run == 0 && SECONDS < 30 )); then
                   echo "No CI run registered yet for ${COMMIT_SHA}; retrying..."
-                  sleep 10
+                  sleep 5
                 else
                   echo "::error::no CI workflow run found for ${COMMIT_SHA}; push to main first or run workflow_dispatch with skip_ci_check=true" >&2
                   exit 1
@@ -152,14 +134,23 @@ jobs:
 
   build-macos:
     name: Build, sign, and notarize macOS ZIP and DMG
-    needs: check
     runs-on: macos-26
     timeout-minutes: 45
+    outputs:
+      minimum_os: ${{ steps.deployment-target.outputs.minimum_os }}
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+
+      - name: Resolve and validate release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: scripts/resolve-release-version.sh --github-output
 
       - name: Validate required secrets
         env:
@@ -184,14 +175,18 @@ jobs:
           exit "${missing}"
 
       - name: Configure macOS deployment target
+        id: deployment-target
         run: |
           target="$(plutil -extract LSMinimumSystemVersion raw -o - packaging/macos/Info.plist)"
           echo "MACOSX_DEPLOYMENT_TARGET=${target}" >>"${GITHUB_ENV}"
+          echo "minimum_os=${target}" >>"${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
           [[ "$(uname -m)" == "arm64" ]]
           rustc --version
           cargo --version
@@ -199,9 +194,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: macos-release-rust
+          shared-key: macos-release-v2
           env-vars: MACOSX_DEPLOYMENT_TARGET
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
       - name: Import Developer ID signing certificate
         env:
@@ -252,7 +247,7 @@ jobs:
           NOTARIZATION_LOG_DIR: build/notarization
         run: |
           scripts/release-macos.sh \
-            --version "${{ needs.check.outputs.version }}" \
+            --version "${{ steps.resolve.outputs.version }}" \
             --build "${GITHUB_RUN_NUMBER}"
 
       - name: Upload release artifacts
@@ -260,10 +255,11 @@ jobs:
         with:
           name: tablebricks-macos-arm64
           path: |
-            build/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip
-            build/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip.sha256
-            build/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg
-            build/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg.sha256
+            build/TableBricks-${{ steps.resolve.outputs.version }}-macos-arm64.zip
+            build/TableBricks-${{ steps.resolve.outputs.version }}-macos-arm64.zip.sha256
+            build/TableBricks-${{ steps.resolve.outputs.version }}-macos-arm64.dmg
+            build/TableBricks-${{ steps.resolve.outputs.version }}-macos-arm64.dmg.sha256
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
@@ -271,7 +267,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: tablebricks-macos-notarization
+          name: notarization-logs-macos
           path: build/notarization/*.json
           retention-days: 14
           if-no-files-found: ignore
@@ -286,7 +282,6 @@ jobs:
 
   build-linux:
     name: Build Linux DEB and RPM (${{ matrix.arch }})
-    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -305,28 +300,60 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve and validate release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: scripts/resolve-release-version.sh --github-output
+
       - name: Install packaging dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm dpkg-dev libxkbcommon-dev
+          missing=()
+          for pkg in rpm dpkg-dev libxkbcommon-dev; do
+            if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("${pkg}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            if ! NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"; then
+              sudo apt-get update
+              NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"
+            fi
+          fi
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
           rustc --version
           cargo --version
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: linux-release-rust-${{ matrix.arch }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: linux-release-${{ matrix.arch }}-v2
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
-      - name: Build and package DEB and RPM
+      - name: Build and package DEB and RPM (amd64)
+        if: matrix.arch == 'amd64'
+        env:
+          TABLEBRICKS_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          cargo build --locked --release -p tb-app --bin tb-app -p tb-update --bin tb-update-tool
+          scripts/package-linux.sh \
+            --version "${TABLEBRICKS_VERSION}" \
+            --release 1 \
+            --binary target/release/tb-app
+
+      - name: Build and package DEB and RPM (arm64)
+        if: matrix.arch != 'amd64'
         run: |
           scripts/package-linux.sh \
-            --version "${{ needs.check.outputs.version }}" \
+            --version "${{ steps.resolve.outputs.version }}" \
             --release 1
 
       - name: Upload Linux release artifacts
@@ -334,39 +361,56 @@ jobs:
         with:
           name: tablebricks-linux-${{ matrix.arch }}
           path: |
-            build/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb
-            build/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb.sha256
-            build/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm
-            build/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm.sha256
+            build/tablebricks_${{ steps.resolve.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb
+            build/tablebricks_${{ steps.resolve.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb.sha256
+            build/tablebricks-${{ steps.resolve.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm
+            build/tablebricks-${{ steps.resolve.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm.sha256
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error
 
+      - name: Upload update tool
+        if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tb-update-tool-linux-amd64
+          path: target/release/tb-update-tool
+          retention-days: 1
+          if-no-files-found: error
+
   publish:
-    name: Publish GitHub Release
+    name: Publish GitHub Release & sign update feed
     needs: [check, build-macos, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
     steps:
-      - name: Download macOS release artifacts
+      - name: Validate signing secret
+        if: needs.check.outputs.prerelease != 'true'
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: |
+          if [[ -z "${SPARKLE_EDDSA_PRIVATE_KEY}" ]]; then
+            echo "::error::repository secret SPARKLE_EDDSA_PRIVATE_KEY is not set" >&2
+            exit 1
+          fi
+
+      - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: tablebricks-macos-arm64
+          pattern: tablebricks-*
+          merge-multiple: true
           path: release
 
-      - name: Download Linux amd64 release artifacts
+      - name: Download update tool
+        if: needs.check.outputs.prerelease != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: tablebricks-linux-amd64
-          path: release
-
-      - name: Download Linux arm64 release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: tablebricks-linux-arm64
-          path: release
+          name: tb-update-tool-linux-amd64
+          path: tool
 
       - name: Verify checksums
         env:
@@ -384,65 +428,37 @@ jobs:
           )
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          generate_release_notes: true
-          prerelease: ${{ needs.check.outputs.prerelease == 'true' }}
-          overwrite_files: false
-          fail_on_unmatched_files: true
-          files: |
-            release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip
-            release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip.sha256
-            release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg
-            release/TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg.sha256
-            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_amd64.deb
-            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_amd64.deb.sha256
-            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.x86_64.rpm
-            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.x86_64.rpm.sha256
-            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_arm64.deb
-            release/tablebricks_${{ needs.check.outputs.linux_pkg_version }}_arm64.deb.sha256
-            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.aarch64.rpm
-            release/tablebricks-${{ needs.check.outputs.linux_pkg_version }}-1.aarch64.rpm.sha256
-
-  update-feed:
-    name: Sign and verify update feed
-    needs: [check, build-macos, publish]
-    if: startsWith(github.ref, 'refs/tags/v') && needs.check.outputs.prerelease != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Validate signing secret
         env:
-          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          LINUX_PKG_VERSION: ${{ needs.check.outputs.linux_pkg_version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
-          if [[ -z "${SPARKLE_EDDSA_PRIVATE_KEY}" ]]; then
-            echo "::error::repository secret SPARKLE_EDDSA_PRIVATE_KEY is not set" >&2
-            exit 1
-          fi
-
-      - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: tablebricks-macos-arm64
-          path: release
-
-      - name: Verify checksums
-        run: |
-          (
-            cd release
-            sha256sum -c "TableBricks-${{ needs.check.outputs.version }}-macos-arm64.zip.sha256"
-            sha256sum -c "TableBricks-${{ needs.check.outputs.version }}-macos-arm64.dmg.sha256"
+          args=(
+            release create "${GITHUB_REF_NAME}"
+            --repo "${GITHUB_REPOSITORY}"
+            --generate-notes
+            --verify-tag
           )
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}" \
+            "release/TableBricks-${VERSION}-macos-arm64.zip" \
+            "release/TableBricks-${VERSION}-macos-arm64.zip.sha256" \
+            "release/TableBricks-${VERSION}-macos-arm64.dmg" \
+            "release/TableBricks-${VERSION}-macos-arm64.dmg.sha256" \
+            "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb" \
+            "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb.sha256" \
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm" \
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm.sha256" \
+            "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb" \
+            "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb.sha256" \
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm" \
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm.sha256"
 
       - name: Fetch release notes
+        if: needs.check.outputs.prerelease != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -451,36 +467,28 @@ jobs:
             --json body -q .body > "${RUNNER_TEMP}/release-notes.md" \
             || : > "${RUNNER_TEMP}/release-notes.md"
 
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: linux-rust
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build update tool
-        run: cargo build --locked -p tb-update --bin tb-update-tool
-
       - name: Sign update feed
+        if: needs.check.outputs.prerelease != 'true'
         env:
           VERSION: ${{ needs.check.outputs.version }}
           BUILD: ${{ github.run_number }}
+          MINIMUM_OS: ${{ needs.build-macos.outputs.minimum_os }}
           SIGNING_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
         run: |
+          if [[ -z "${MINIMUM_OS}" ]]; then
+            echo "::error::missing minimum_os output from build-macos" >&2
+            exit 1
+          fi
+          chmod +x tool/tb-update-tool
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           zip="TableBricks-${VERSION}-macos-arm64.zip"
           dmg="TableBricks-${VERSION}-macos-arm64.dmg"
-          minimum_os="$(python3 -c 'import plistlib; print(plistlib.load(open("packaging/macos/Info.plist", "rb"))["LSMinimumSystemVersion"])')"
           mkdir -p _site
-          target/debug/tb-update-tool sign-feed \
+          tool/tb-update-tool sign-feed \
             --version "${VERSION}" \
             --build "${BUILD}" \
             --arch arm64 \
-            --minimum-os "${minimum_os}" \
+            --minimum-os "${MINIMUM_OS}" \
             --published-at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
             --notes-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
             --notes "${RUNNER_TEMP}/release-notes.md" \
@@ -492,22 +500,24 @@ jobs:
           touch _site/.nojekyll
 
       - name: Verify published release assets against signed feed
+        if: needs.check.outputs.prerelease != 'true'
         env:
           VERSION: ${{ needs.check.outputs.version }}
           BUILD: ${{ github.run_number }}
         run: |
           for attempt in 1 2 3 4 5; do
-            if target/debug/tb-update-tool verify-feed _site/update.json \
+            if tool/tb-update-tool verify-feed _site/update.json \
               --version "${VERSION}" --build "${BUILD}" --arch arm64 --download; then
               exit 0
             fi
             echo "verification attempt ${attempt} failed; retrying" >&2
-            sleep 15
+            sleep 5
           done
           echo "::error::published release assets do not match the signed feed" >&2
           exit 1
 
       - name: Upload Pages artifact
+        if: needs.check.outputs.prerelease != 'true'
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: _site
@@ -515,7 +525,8 @@ jobs:
 
   deploy-feeds:
     name: Publish update feed to GitHub Pages
-    needs: update-feed
+    needs: [check, publish]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.check.outputs.prerelease != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:

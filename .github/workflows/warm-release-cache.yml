@@ -1,0 +1,114 @@
+name: Warm Release Cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - packaging/macos/Info.plist
+      - .github/workflows/warm-release-cache.yml
+  schedule:
+    - cron: '0 7 */5 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-release-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-macos:
+    name: Warm macOS release cache
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Configure macOS deployment target
+        run: |
+          target="$(plutil -extract LSMinimumSystemVersion raw -o - packaging/macos/Info.plist)"
+          echo "MACOSX_DEPLOYMENT_TARGET=${target}" >>"${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          [[ "$(uname -m)" == "arm64" ]]
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: macos-release-v2
+          env-vars: MACOSX_DEPLOYMENT_TARGET
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+
+      - name: Warm release dependencies
+        run: cargo build --locked --release -p tb-app
+
+  warm-linux:
+    name: Warm Linux release cache (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          missing=()
+          for pkg in libxkbcommon-dev; do
+            if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -qx 'install ok installed'; then
+              missing+=("${pkg}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            if ! NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"; then
+              sudo apt-get update
+              NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"
+            fi
+          fi
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: linux-release-${{ matrix.arch }}-v2
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+
+      - name: Warm release dependencies (amd64)
+        if: matrix.arch == 'amd64'
+        run: cargo build --locked --release -p tb-app --bin tb-app -p tb-update --bin tb-update-tool
+
+      - name: Warm release dependencies (arm64)
+        if: matrix.arch != 'amd64'
+        run: cargo build --locked --release -p tb-app

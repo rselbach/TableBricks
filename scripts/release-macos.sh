@@ -13,6 +13,8 @@ readonly VOLUME_NAME="TableBricks"
 
 STAGING=""
 MOUNT_POINT=""
+ZIP_PID=""
+NOTARY_LOG_PID=""
 
 usage() {
   echo "usage: $0 [--skip-notarize] [--version X.Y.Z] [--build N]" >&2
@@ -26,6 +28,13 @@ die() {
 
 cleanup() {
   local status=$?
+  if [[ -n "${ZIP_PID}" ]]; then
+    kill "${ZIP_PID}" 2>/dev/null || true
+    wait "${ZIP_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${NOTARY_LOG_PID}" ]]; then
+    wait "${NOTARY_LOG_PID}" 2>/dev/null || true
+  fi
   if [[ -n "${MOUNT_POINT}" ]]; then
     hdiutil detach -quiet "${MOUNT_POINT}" \
       || hdiutil detach -quiet -force "${MOUNT_POINT}" \
@@ -127,10 +136,9 @@ retry_command() {
   done
 }
 
-notarize() {
-  local submission="$1"
-  local target="$2"
-  local label="$3"
+notarize_release() {
+  local dmg="$1"
+  local app="$2"
   local auth=(--keychain-profile "${NOTARY_PROFILE:-tablebricks-notary}")
   if uses_apple_id; then
     auth=(
@@ -142,11 +150,11 @@ notarize() {
 
   local log_dir="${NOTARIZATION_LOG_DIR:-${STAGING}}"
   mkdir -p "${log_dir}"
-  local result="${log_dir}/${label}-submission.json"
-  local log_file="${log_dir}/${label}.json"
+  local result="${log_dir}/dmg-submission.json"
+  local log_file="${log_dir}/dmg.json"
 
   local submit_status=0
-  if ! xcrun notarytool submit "${submission}" "${auth[@]}" --wait \
+  if ! xcrun notarytool submit "${dmg}" "${auth[@]}" --wait \
     --output-format json >"${result}"; then
     submit_status=$?
     echo "notarytool submit failed (${submit_status})" >&2
@@ -159,30 +167,37 @@ notarize() {
     status="$(plutil -extract status raw -o - "${result}" 2>/dev/null || true)"
   fi
 
-  if [[ -n "${submission_id}" ]]; then
-    xcrun notarytool log "${submission_id}" "${auth[@]}" "${log_file}" \
-      >/dev/null 2>&1 || true
-  fi
-
   if [[ "${status}" != "Accepted" || "${submit_status}" -ne 0 ]]; then
+    if [[ -n "${submission_id}" ]]; then
+      xcrun notarytool log "${submission_id}" "${auth[@]}" "${log_file}" \
+        >/dev/null 2>&1 || true
+    fi
     if [[ -s "${log_file}" ]]; then
       cat "${log_file}" >&2
     elif [[ -s "${result}" ]]; then
       cat "${result}" >&2
     fi
-    die "notarization failed for ${label} (status: ${status:-unknown})"
+    die "notarization failed for dmg (status: ${status:-unknown})"
   fi
 
-  retry_command "stapler staple" 5 xcrun stapler staple "${target}"
-  xcrun stapler validate "${target}"
-}
+  if [[ -n "${submission_id}" ]]; then
+    xcrun notarytool log "${submission_id}" "${auth[@]}" "${log_file}" \
+      >/dev/null 2>&1 &
+    NOTARY_LOG_PID=$!
+  fi
 
-notarize_app() {
-  local submission="${STAGING}/TableBricks-notarize.zip"
-  ditto -c -k --keepParent "${APP_DIR}" "${submission}"
-  notarize "${submission}" "${APP_DIR}" "app"
-  spctl --assess --type execute --verbose=4 "${APP_DIR}"
-  rm -f "${submission}"
+  local dmg_staple_pid
+  local app_staple_pid
+  local staple_failed=0
+  retry_command "stapler staple dmg" 5 xcrun stapler staple "${dmg}" &
+  dmg_staple_pid=$!
+  retry_command "stapler staple app" 5 xcrun stapler staple "${app}" &
+  app_staple_pid=$!
+  wait "${dmg_staple_pid}" || staple_failed=1
+  wait "${app_staple_pid}" || staple_failed=1
+  if [[ "${staple_failed}" -ne 0 ]]; then
+    die "stapling failed"
+  fi
 }
 
 create_app_zip() {
@@ -214,12 +229,14 @@ verify_app_zip() {
     die "ZIP holds ${got_version} (${got_build}), expected ${version} (${build})"
   fi
 
-  codesign --verify --deep --strict --verbose=2 "${unpacked_app}"
   if [[ "${notarized}" == "true" ]]; then
     local req
     req="$(<"${UPDATE_REQUIREMENT}")"
+    xcrun stapler validate "${unpacked_app}"
     spctl --assess --type execute --verbose=2 "${unpacked_app}"
-    codesign --verify --deep --strict -R="${req}" "${unpacked_app}"
+    codesign --verify --deep --strict --verbose=2 -R="${req}" "${unpacked_app}"
+  else
+    codesign --verify --deep --strict --verbose=2 "${unpacked_app}"
   fi
 
   rm -rf "${unpack_dir}"
@@ -236,12 +253,20 @@ create_dmg() {
   ln -s /Applications "${root}/Applications"
   rm -f "${dmg}"
 
-  hdiutil create -quiet \
-    -volname "${VOLUME_NAME}" \
-    -srcfolder "${root}" \
-    -format UDZO \
-    -ov \
-    "${dmg}"
+  if command -v diskutil >/dev/null && diskutil image create from -h >/dev/null 2>&1; then
+    diskutil image create from \
+      --format ULFO \
+      --volumeName "${VOLUME_NAME}" \
+      "${root}" \
+      "${dmg}" >/dev/null
+  else
+    hdiutil create -quiet \
+      -volname "${VOLUME_NAME}" \
+      -srcfolder "${root}" \
+      -format ULFO \
+      -ov \
+      "${dmg}"
+  fi
 
   if [[ "${identity}" == "-" ]]; then
     echo "app is signed ad hoc; leaving DMG unsigned" >&2
@@ -287,12 +312,13 @@ verify_dmg() {
     die "DMG holds ${got_version} (${got_build}), expected ${version} (${build})"
   fi
 
-  codesign --verify --deep --strict --verbose=2 "${mounted_app}"
   if [[ "${notarized}" == "true" ]]; then
     local req
     req="$(<"${UPDATE_REQUIREMENT}")"
     spctl --assess --type execute --verbose=2 "${mounted_app}"
-    codesign --verify --deep --strict -R="${req}" "${mounted_app}"
+    codesign --verify --deep --strict --verbose=2 -R="${req}" "${mounted_app}"
+  else
+    codesign --verify --deep --strict --verbose=2 "${mounted_app}"
   fi
 
   hdiutil detach -quiet "${MOUNT_POINT}"
@@ -356,30 +382,44 @@ main() {
   local identity
   identity="$(dmg_identity)"
 
+  local zip_name="TableBricks-${version}-macos-arm64.zip"
+  local zip="${BUILD_DIR}/${zip_name}"
+  local dmg_name="TableBricks-${version}-macos-arm64.dmg"
+  local dmg="${BUILD_DIR}/${dmg_name}"
+
+  create_dmg "${dmg}" "${identity}"
   if [[ "${notarize_dmg}" == "true" ]]; then
-    notarize_app
+    notarize_release "${dmg}" "${APP_DIR}"
   else
     echo "skipping notarization" >&2
   fi
 
-  local zip_name="TableBricks-${version}-macos-arm64.zip"
-  local zip="${BUILD_DIR}/${zip_name}"
-  create_app_zip "${zip}"
-  verify_app_zip "${zip}" "${version}" "${build}" "${notarize_dmg}"
-
-  local dmg_name="TableBricks-${version}-macos-arm64.dmg"
-  local dmg="${BUILD_DIR}/${dmg_name}"
-  create_dmg "${dmg}" "${identity}"
-  if [[ "${notarize_dmg}" == "true" ]]; then
-    notarize "${dmg}" "${dmg}" "dmg"
-  fi
-  verify_dmg "${dmg}" "${version}" "${build}" "${notarize_dmg}"
-
   (
+    create_app_zip "${zip}"
+    verify_app_zip "${zip}" "${version}" "${build}" "${notarize_dmg}"
     cd "${BUILD_DIR}"
     shasum -a 256 "${zip_name}" >"${zip_name}.sha256"
+  ) &
+  ZIP_PID=$!
+
+  verify_dmg "${dmg}" "${version}" "${build}" "${notarize_dmg}"
+  (
+    cd "${BUILD_DIR}"
     shasum -a 256 "${dmg_name}" >"${dmg_name}.sha256"
   )
+
+  local zip_status=0
+  wait "${ZIP_PID}" || zip_status=$?
+  ZIP_PID=""
+
+  if [[ -n "${NOTARY_LOG_PID}" ]]; then
+    wait "${NOTARY_LOG_PID}" || true
+    NOTARY_LOG_PID=""
+  fi
+
+  if [[ "${zip_status}" -ne 0 ]]; then
+    die "ZIP packaging or verification failed"
+  fi
 
   echo "built ${dmg} and ${zip} (${version} build ${build})"
 }

@@ -210,7 +210,7 @@ EOF
 
   local deb_path="${out_dir}/${PACKAGE_NAME}_${pkg_version}_${deb_arch}.deb"
   rm -f "${deb_path}" "${deb_path}.sha256"
-  dpkg-deb --root-owner-group --build "${deb_root}" "${deb_path}" >/dev/null
+  dpkg-deb --root-owner-group -Zzstd -z9 --build "${deb_root}" "${deb_path}" >/dev/null
 
   dpkg-deb --info "${deb_path}" >/dev/null
   local deb_contents
@@ -241,6 +241,7 @@ build_rpm() {
     --quiet \
     --target "${rpm_arch}" \
     --define "_topdir ${rpm_topdir}" \
+    --define "_binary_payload w6T0.zstdio" \
     --define "pkg_version ${pkg_version}" \
     --define "pkg_release ${pkg_release}" \
     --define "stage_dir ${stage_dir}" \
@@ -357,10 +358,25 @@ main() {
   stage_tree "${binary_path}" "${stage_dir}"
   install -d "${out_dir}"
 
-  if [[ "${format}" == "all" || "${format}" == "deb" ]]; then
+  if [[ "${format}" == "all" ]]; then
+    local deb_pid rpm_pid
+    local deb_status=0 rpm_status=0
+    build_deb "${stage_dir}" "${pkg_version}" "${deb_arch}" "${out_dir}" &
+    deb_pid=$!
+    build_rpm "${stage_dir}" "${pkg_version}" "${release_arg}" "${rpm_arch}" "${out_dir}" &
+    rpm_pid=$!
+
+    wait "${deb_pid}" || deb_status=$?
+    wait "${rpm_pid}" || rpm_status=$?
+    if (( deb_status != 0 )); then
+      exit "${deb_status}"
+    fi
+    if (( rpm_status != 0 )); then
+      exit "${rpm_status}"
+    fi
+  elif [[ "${format}" == "deb" ]]; then
     build_deb "${stage_dir}" "${pkg_version}" "${deb_arch}" "${out_dir}"
-  fi
-  if [[ "${format}" == "all" || "${format}" == "rpm" ]]; then
+  else
     build_rpm "${stage_dir}" "${pkg_version}" "${release_arg}" "${rpm_arch}" "${out_dir}"
   fi
 }
