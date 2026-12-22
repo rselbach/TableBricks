@@ -792,10 +792,8 @@ fn build_result_grid(
                     .and_then(SessionState::active_query_tab_mut)
                     .and_then(QueryTabState::active_result_if_visible_mut)
                 {
-                    if !res_mut.table.is_selected(&row_id) {
-                        res_mut.table.select(row_id.clone());
-                        res_mut.selection = GridSelection::Row(row_key);
-                    }
+                    res_mut.table.select(row_id.clone());
+                    res_mut.selection = GridSelection::Row(row_key);
                     res_mut.row_menu = Some((row_key, press));
                 }
             });
@@ -907,7 +905,9 @@ fn build_result_grid(
             };
 
             let right_aligned = is_numeric_udt(&col_meta.udt_name);
-            let mut inner = row().role("none").w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
+            let pad = table_style.cell_pad;
+            let mut inner = row().role("none").grow(1.0).h_full().min_w(0.0)
+                .ml(-pad).mr(-pad).px(pad).gap(4.0).center_y();
             if right_aligned {
                 inner = inner.child(spacer()).child(display_el);
             } else {
@@ -915,7 +915,6 @@ fn build_result_grid(
             }
             if is_cell_edited {
                 inner = inner
-                    .px(4.0)
                     .radius(radius_xs)
                     .fill(warn_bg)
                     .border(0.5, warn_border);
@@ -937,7 +936,19 @@ fn build_result_grid(
             let fk_for_press = col_fks.clone();
             let anchor_for_cell = anchor_key.clone();
 
+            if res.selection == GridSelection::Cell(row_key, col_idx) {
+                inner = inner.outline(1.5, -1.5, text_accent);
+            }
             inner = inner
+                .on_secondary_press(move |s: &mut AppState, press, _| {
+                    s.clear_active_session_menus();
+                    s.select_table_cell(row_key, col_idx);
+                    if let Some(res) = s.active_session_mut().and_then(SessionState::active_query_tab_mut)
+                        .and_then(QueryTabState::active_result_if_visible_mut)
+                    {
+                        res.row_menu = Some((row_key, press));
+                    }
+                })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if platform::is_primary_mod(tx.mods()) && !fk_for_press.is_empty() {
                         if fk_for_press.len() == 1 {
@@ -1131,17 +1142,6 @@ fn build_query_row_context_menu(
     let engine = session.profile.engine;
     let safety = session.profile.safety;
     let col_count = res.statement.columns.len();
-    let fallback_col = res
-        .edit_target()
-        .and_then(|t| t.column_sources.iter().position(Option::is_some))
-        .unwrap_or(0);
-    let target_col_idx = res
-        .selection
-        .column_for(row_key)
-        .unwrap_or(fallback_col)
-        .min(col_count.saturating_sub(1));
-
-    let editable = res.can_edit_cell(engine, safety, row_key, target_col_idx).is_ok();
     let can_insert = res
         .can_edit_target(engine, safety)
         .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
@@ -1159,24 +1159,11 @@ fn build_query_row_context_menu(
         RowKey::Existing(_) => "Delete Row",
     };
 
-    let mut menu = context_menu("query-row-ctx", grid_host, Some(press)).item(
-        MenuItem::new("Edit Cell")
-            .disabled(!editable)
-            .on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
-                s.begin_cell_edit(row_key, target_col_idx, tx);
-            }),
-    );
-
-    if res
-        .edit_target()
-        .and_then(|t| t.source_column(target_col_idx))
-        .is_some_and(|c| c.nullable)
-    {
-        menu = menu.item(
-            MenuItem::new("Set Cell to NULL")
-                .disabled(!editable)
-                .on_select(move |s: &mut AppState| s.stage_cell_null(row_key, target_col_idx)),
-        );
+    let mut menu = context_menu("query-row-ctx", grid_host, Some(press));
+    if let Some(col) = res.selection.column_for(row_key) {
+        let nullable = res.edit_target().and_then(|t| t.source_column(col)).is_some_and(|c| c.nullable);
+        let editable = res.can_edit_cell(engine, safety, row_key, col).is_ok();
+        menu = table_grid::cell_menu_items(menu, res, row_key, col, editable, nullable);
     }
 
     menu = menu

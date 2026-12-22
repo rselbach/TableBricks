@@ -555,10 +555,8 @@ fn build_data_grid(
             let mut r = r.on_secondary_press(move |s: &mut AppState, press, _| {
                 s.clear_active_session_menus();
                 if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-                    if !t.data_table.is_selected(&row_id) {
-                        t.data_table.select(row_id.clone());
-                        t.selection = GridSelection::Row(row_key);
-                    }
+                    t.data_table.select(row_id.clone());
+                    t.selection = GridSelection::Row(row_key);
                     t.row_menu = Some((row_key, press));
                 }
             });
@@ -665,7 +663,9 @@ fn build_data_grid(
             };
 
             let right_aligned = is_numeric_udt(&col_meta.udt_name);
-            let mut inner = row().role("none").w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
+            let pad = table_style.cell_pad;
+            let mut inner = row().role("none").grow(1.0).h_full().min_w(0.0)
+                .ml(-pad).mr(-pad).px(pad).gap(4.0).center_y();
             if right_aligned {
                 inner = inner.child(spacer()).child(display_el);
             } else {
@@ -673,7 +673,6 @@ fn build_data_grid(
             }
             if is_cell_edited {
                 inner = inner
-                    .px(4.0)
                     .radius(radius_xs)
                     .fill(warn_bg)
                     .border(0.5, warn_border);
@@ -688,7 +687,17 @@ fn build_data_grid(
             let fk_for_press = col_fks.clone();
             let anchor_for_cell = anchor_key.clone();
 
+            if tab.selection == GridSelection::Cell(row_key, col_idx) {
+                inner = inner.outline(1.5, -1.5, text_accent);
+            }
             inner = inner
+                .on_secondary_press(move |s: &mut AppState, press, _| {
+                    s.clear_active_session_menus();
+                    s.select_table_cell(row_key, col_idx);
+                    if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                        tab.row_menu = Some((row_key, press));
+                    }
+                })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if platform::is_primary_mod(tx.mods()) && !fk_for_press.is_empty() {
                         if fk_for_press.len() == 1 {
@@ -928,6 +937,36 @@ fn build_data_grid(
     }
 }
 
+pub(super) fn cell_menu_items(
+    menu: rune_kit::Menu,
+    grid: &dyn GridRows,
+    row: RowKey,
+    col: usize,
+    editable: bool,
+    nullable: bool,
+) -> rune_kit::Menu {
+    let deleted = matches!(row, RowKey::Existing(idx) if grid.staged().is_row_deleted(idx));
+    let mut menu = menu.item(
+        MenuItem::new("Edit Cell")
+            .disabled(!editable || deleted)
+            .on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
+                s.clear_active_session_menus();
+                s.begin_cell_edit(row, col, tx);
+            }),
+    );
+    if nullable {
+        menu = menu.item(
+            MenuItem::new("Set Cell to NULL")
+                .disabled(!editable || deleted)
+                .on_select(move |s: &mut AppState| {
+                    s.clear_active_session_menus();
+                    s.stage_cell_null(row, col);
+                }),
+        );
+    }
+    menu
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_row_context_menu(
     session: &SessionState,
@@ -950,33 +989,16 @@ fn build_row_context_menu(
                 || editable
         }
     };
-    let target_col_idx = tab
-        .selection
-        .column_for(row_key)
-        .unwrap_or(0)
-        .min(page.columns.len().saturating_sub(1));
-
     let delete_label = match row_key {
         RowKey::Draft(_) => "Remove Draft Row",
         RowKey::Existing(idx) if tab.staged.is_row_deleted(idx) => "Undo Row Delete",
         RowKey::Existing(_) => "Delete Row",
     };
 
-    let mut menu = context_menu("table-row-ctx", grid_host, Some(press))
-        .item(
-            MenuItem::new("Edit Cell")
-                .disabled(!editable)
-                .on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
-                    s.begin_cell_edit(row_key, target_col_idx, tx);
-                }),
-        );
-
-    if page.columns.get(target_col_idx).is_some_and(|c| c.nullable) {
-        menu = menu.item(
-            MenuItem::new("Set Cell to NULL")
-                .disabled(!editable)
-                .on_select(move |s: &mut AppState| s.stage_cell_null(row_key, target_col_idx)),
-        );
+    let mut menu = context_menu("table-row-ctx", grid_host, Some(press));
+    if let Some(col) = tab.selection.column_for(row_key) {
+        let nullable = page.columns.get(col).is_some_and(|c| c.nullable);
+        menu = cell_menu_items(menu, tab, row_key, col, editable, nullable);
     }
 
     menu = menu

@@ -10950,13 +10950,13 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
             .is_some_and(|n| n.is_error && n.message.contains("computed"))
     );
 
-    rt.update(|s, tx| {
-        assert!(s.begin_cell_edit(RowKey::Existing(0), 1, tx));
-    });
-    settle_frames(&mut rt);
+    let name = find_el_by_path_suffix(&rt.elements(), "/r-0/c-1").expect("name").rect;
+    right_click(&mut rt, name[0] + 14.0, name[1] + 12.0);
+    click_menu_item(&mut rt, "Edit Cell");
     assert!(rt.find("inline-cell-editor").is_some());
     rt.update(|s, _| {
         let edit = s.inline_cell_edit_mut();
+        assert_eq!(edit.text, "Troy Barnes");
         edit.text = "Troy \"Butt Soup\" Barnes".to_owned();
         edit.anchor = edit.text.len();
         edit.focus = edit.text.len();
@@ -12369,6 +12369,62 @@ fn click_menu_item(rt: &mut Runtime<AppState>, label: &str) {
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     settle_frames(rt);
+}
+
+#[test]
+fn right_click_targets_the_pressed_cell_and_never_guesses_a_gutter_column() {
+    for (scene, column, index) in [
+        ("workspace-data-grid-dark", "full_name", 2),
+        ("workspace-sql-editor-dark", "c-2", 2),
+    ] {
+        let mut rt = sample_runtime(true);
+        apply_scene(&mut rt, scene);
+        settle_frames(&mut rt);
+        let rect = find_el_by_path_suffix(&rt.elements(), &format!("/r-0/{column}"))
+            .expect("name cell").rect;
+        for offset in [rect[2] / 2.0, 2.0] {
+            right_click(&mut rt, rect[0] + offset, rect[1] + rect[3] / 2.0);
+            let session = rt.state.active_session().expect("session");
+            let selection = match session.active_table_tab() {
+                Some(tab) => tab.selection,
+                None => session.active_query_tab().expect("query").active_result_state().expect("result").selection,
+            };
+            assert_eq!(selection.column_for(RowKey::Existing(0)), Some(index), "{scene} at {offset}");
+            rt.key(KeyEvent::from(Key::Escape));
+            settle_frames(&mut rt);
+            rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
+            settle_frames(&mut rt);
+        }
+        let gutter = find_el_by_path_suffix(&rt.elements(), "/r-0/#").expect("row number").rect;
+        right_click(&mut rt, gutter[0] + 12.0, gutter[1] + 12.0);
+        assert!(!rt.elements().iter().any(|el| el.label.as_deref() == Some("Edit Cell")));
+        click_menu_item(&mut rt, "Refresh");
+    }
+}
+
+#[test]
+fn cell_menu_closes_after_null_and_disables_edits_until_delete_is_undone() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+    let email = find_el_by_path_suffix(&rt.elements(), "/r-0/email").expect("email").rect;
+    let open = |rt: &mut Runtime<AppState>| right_click(rt, email[0] + 12.0, email[1] + 12.0);
+    open(&mut rt);
+    click_menu_item(&mut rt, "Set Cell to NULL");
+    let tab = rt.state.active_session().expect("session").active_table_tab().expect("table");
+    assert!(tab.row_menu.is_none());
+    assert_eq!(tab.effective_cell(RowKey::Existing(0), 3), CellValue::Null);
+
+    open(&mut rt);
+    click_menu_item(&mut rt, "Delete Row");
+    open(&mut rt);
+    for label in ["Edit Cell", "Set Cell to NULL"] {
+        assert!(rt.elements().iter().any(|e| e.label.as_deref() == Some(label) && e.disabled));
+    }
+    click_menu_item(&mut rt, "Undo Row Delete");
+    open(&mut rt);
+    click_menu_item(&mut rt, "Edit Cell");
+    assert!(rt.find("inline-cell-editor").is_some());
 }
 
 #[test]
