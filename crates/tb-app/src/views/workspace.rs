@@ -142,7 +142,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
                 .label("Connections")
                 .help("Connections")
                 .shortcut("mod+shift+k")
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
                 .build(k),
         )
         .child(
@@ -153,7 +153,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
                 .help("Open database")
                 .shortcut("mod+k")
                 .disabled(!has_connected || !supports_multi_db)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Database, tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Database, tx))
                 .build(k)
                 .key("toolbar-open-db"),
         )
@@ -163,7 +163,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
                 .control_size(ControlSize::Regular)
                 .icon(&icons::SQL_QUERY)
                 .shortcut("mod+t")
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
                 .build(k)
                 .key("toolbar-new-sql"),
         );
@@ -176,7 +176,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
             Button::new("Apply Profile")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.apply_updated_profile_to_active_session(tx);
                 })
                 .build(k)
@@ -222,7 +222,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
                 .label("Toggle console log")
                 .help("Toggle console log")
                 .shortcut("mod+2")
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     platform::dispatch_action(s, Action::ToggleConsole, tx);
                 })
                 .build(k),
@@ -238,7 +238,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
                 .label("Toggle inspector")
                 .help("Toggle inspector")
                 .shortcut("mod+3")
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     platform::dispatch_action(s, Action::ToggleInspector, tx);
                 })
                 .build(k),
@@ -250,7 +250,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
                 .label("Settings")
                 .help("Settings")
                 .shortcut("mod+comma")
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     platform::dispatch_action(s, Action::OpenSettings, tx);
                 })
                 .build(k)
@@ -274,7 +274,6 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
             row()
                 .key("toolbar/status-pill")
                 .role("button")
-                .label("Reconnect database")
                 .focusable(true)
                 .h(28.0)
                 .px(12.0)
@@ -285,7 +284,7 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
                 .border(0.5, err_pal.pill_border)
                 .hover(c.hover)
                 .press(c.pressed)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.reconnect_active(tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.reconnect_active(tx))
                 .child(el().size(7.0, 7.0).radius(3.5).fill(err_pal.dot))
                 .child(
                     text(format!("{tag}  |  Database is disconnected — Click to reconnect"))
@@ -335,11 +334,11 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
             if session.profile.engine.supports_multi_database() {
                 pill = pill
                     .role("button")
-                    .label("Switch database")
+                    .label(format!("{tag} {summary} — Switch database"))
                     .focusable(true)
                     .hover(c.hover)
                     .press(c.pressed)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Database, tx));
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Database, tx));
             }
             pill.help(format!("{summary} · {}", data.server_version)).child(pill_badge(
                 "toolbar/env-tag",
@@ -424,7 +423,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
             .label("New SQL query")
             .help("New SQL query")
             .shortcut("mod+t")
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
             .build(k)
             .key("sidebar-new-query-btn"),
         SidebarTab::History => IconButton::new(&icons::TRASH)
@@ -604,7 +603,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .icon(&icons::PLUS)
-                            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
+                            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
                             .build(k),
                     )
                     .child(spacer())
@@ -772,7 +771,7 @@ fn build_object_item(session: &SessionState, data: &ConnectedData, obj: &DbObjec
         .fill(if selected { c.layer_03 } else { rune::Color::TRANSPARENT })
         .hover(c.hover)
         .press(c.pressed)
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.select_object(schema_for_sel.clone(), name_for_sel.clone(), tx);
         })
         .child(disclosure)
@@ -1031,7 +1030,7 @@ fn build_no_db_stage(data: &ConnectedData, k: &Kit) -> El {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::DATABASE)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.select_database(name.clone(), tx))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.select_database(name.clone(), tx))
                 .build(k),
         );
     }
@@ -1114,7 +1113,7 @@ fn build_console_drawer(session: &SessionState, container_h: f32, k: &Kit) -> El
                 }
             }
         })
-        .on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
             s.reset_console_height(sid);
             tx.instant();
         })
@@ -1187,7 +1186,7 @@ fn build_console_drawer(session: &SessionState, container_h: f32, k: &Kit) -> El
             .selection_group(true);
         for (i, entry) in session.console_entries.iter().enumerate() {
             let meta = format!("-- {} ({} ms)", entry.timestamp, entry.duration_ms);
-            let highlights = syntax::highlight(Some("sql"), &entry.sql);
+            let highlights = syntax::Highlighter::builtin().highlight(Some("sql"), &entry.sql);
             let spans = syntax_theme.spans(&highlights, 0);
 
             let mut item = col()
@@ -1314,7 +1313,7 @@ fn build_saved_query_item(q: &SavedQuery, selected: bool, k: &Kit) -> El {
         .fill(if selected { c.layer_03 } else { rune::Color::TRANSPARENT })
         .hover(c.hover)
         .press(c.pressed)
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.open_saved_query(query_id, tx))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_saved_query(query_id, tx))
         .child(
             col()
                 .grow(1.0)
@@ -1367,7 +1366,7 @@ fn build_history_item(entry: &QueryHistoryEntry, k: &Kit) -> El {
         .fill(rune::Color::TRANSPARENT)
         .hover(c.hover)
         .press(c.pressed)
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.open_history_entry(entry_id, tx))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_history_entry(entry_id, tx))
         .child(el().mt(5.0).size(7.0, 7.0).radius(3.5).fill(dot_color))
         .child(
             col()

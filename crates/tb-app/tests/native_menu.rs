@@ -181,12 +181,12 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     assert!(rt.find("app-menu-bar").is_some());
     for slug in ["file", "edit", "view", "connection", "query", "go", "help"] {
         assert!(
-            rt.find(&format!("menubar/btn/{slug}")).is_some(),
+            rt.find(&format!("{slug}-trigger")).is_some(),
             "missing menu bar button for {slug}"
         );
     }
 
-    let (fx, fy) = rt.find("menubar/btn/file").expect("File button");
+    let (fx, fy) = rt.find("file-trigger").expect("File button");
     rt.pointer_down(fx, fy);
     rt.pointer_up(fx, fy);
     rt.frame(0.0);
@@ -194,7 +194,7 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     assert!(rt.find("File/Settings").is_some());
     assert!(rt.find("File/Quit").is_some());
 
-    let (vx, vy) = rt.find("menubar/btn/view").expect("View button");
+    let (vx, vy) = rt.find("view-trigger").expect("View button");
     rt.pointer_move(vx, vy);
     rt.frame(0.0);
     assert_eq!(rt.state.menu_bar.open_menu, Some(2));
@@ -254,7 +254,7 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
     rt.pointer_up(lx, ly);
     rt.frame(0.0);
 
-    let (ex, ey) = rt.find("menubar/btn/edit").expect("Edit button");
+    let (ex, ey) = rt.find("edit-trigger").expect("Edit button");
     rt.pointer_down(ex, ey);
     rt.pointer_up(ex, ey);
     rt.frame(0.0);
@@ -279,7 +279,7 @@ fn linux_menu_bar_supports_click_hover_scrub_keyboard_nav_edit_focus_restore_and
         rt.state.launcher_search.text
     );
 
-    let (vx, vy) = rt.find("menubar/btn/view").expect("View button");
+    let (vx, vy) = rt.find("view-trigger").expect("View button");
     rt.pointer_down(vx, vy);
     rt.pointer_up(vx, vy);
     rt.frame(0.0);
@@ -432,41 +432,4 @@ fn macos_info_plist_contains_native_about_panel_metadata() {
         let value = rest[start..start + end].trim();
         assert!(!value.is_empty(), "empty Info.plist value for {key}");
     }
-}
-
-#[test]
-fn macos_info_plist_disables_rune_concurrent_symbol_prewarm() {
-    // Workaround for an upstream Rune bug (`rune::platform::macos::launch::begin` spawning
-    // `NSImage.imageWithSystemSymbolName:` on a background thread concurrently with
-    // `NSApplication.sharedApplication`), which causes macOS WindowServer/Dock to flag
-    // TableBricks as "Application Not Responding" even while the app runs normally.
-    let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/macos/Info.plist");
-    let contents = fs::read_to_string(&plist_path).expect("read Info.plist");
-
-    let env_idx = contents
-        .find("<key>LSEnvironment</key>")
-        .expect("missing LSEnvironment in Info.plist");
-    let after_env = &contents[env_idx..];
-    let dict_start = after_env
-        .find("<dict>")
-        .expect("missing <dict> for LSEnvironment")
-        + "<dict>".len();
-    let dict_end = after_env[dict_start..]
-        .find("</dict>")
-        .expect("unterminated <dict> for LSEnvironment");
-    let env_dict = &after_env[dict_start..dict_start + dict_end];
-
-    let key_tag = "<key>RUNE_LAUNCH_PLAIN</key>";
-    let key_idx = env_dict
-        .find(key_tag)
-        .expect("missing RUNE_LAUNCH_PLAIN in LSEnvironment");
-    let rest = &env_dict[key_idx + key_tag.len()..];
-    let start = rest
-        .find("<string>")
-        .expect("missing <string> value for RUNE_LAUNCH_PLAIN")
-        + "<string>".len();
-    let end = rest[start..]
-        .find("</string>")
-        .expect("unterminated <string> value for RUNE_LAUNCH_PLAIN");
-    assert_eq!(rest[start..start + end].trim(), "1");
 }

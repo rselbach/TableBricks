@@ -167,7 +167,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
         let browse_btn = Button::new("Browse…")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.browse_sqlite_file(tx))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.browse_sqlite_file(tx))
             .build(k)
             .key("form-sqlite-browse");
 
@@ -491,7 +491,6 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
     let footer = row()
         .key("form-footer")
         .w_full()
-        .pt(4.0)
         .gap(8.0)
         .center_y()
         .child(
@@ -515,7 +514,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
                 .disabled(saving)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.save_connection_form(false, tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.save_connection_form(false, tx))
                 .build(k),
         )
         .child(
@@ -523,7 +522,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .disabled(saving)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.save_connection_form(true, tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.save_connection_form(true, tx))
                 .build(k),
         );
 
@@ -546,13 +545,14 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
         })
         .child(top_card)
         .child(conn_card)
-        .child(feedback)
-        .child(footer);
+        .child(feedback);
 
     Dialog::new("connection-form", title)
         .open(true)
         .width(560.0)
         .fit()
+        .body_scrollable(true)
+        .footer(footer)
         .on_close(|s: &mut AppState| s.dismiss_connection_form())
         .child(body)
         .build(k, layer);
@@ -602,31 +602,28 @@ pub fn build_import_url(modal: &ImportUrlState, k: &Kit, layer: &mut Vec<El>) {
         body = body.child(text(err).font(k.ty.ui_compact).color(c.danger.fg).wrap().w_full());
     }
 
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(spacer())
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
-                    .build(k),
-            )
-            .child(
-                Button::new("Import")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.submit_import_url(tx))
-                    .build(k),
-            ),
-    );
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
+                .build(k),
+        )
+        .child(
+            Button::new("Import")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_import_url(tx))
+                .build(k),
+        );
 
     Dialog::new("import-url", "Import Connection URL")
         .open(true)
         .width(500.0)
         .fit()
+        .footer(footer)
         .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
         .child(body)
         .build(k, layer);
@@ -661,31 +658,28 @@ pub fn build_password_prompt(prompt: &PasswordPromptState, k: &Kit, layer: &mut 
         body = body.child(text(err).font(k.ty.ui_compact).color(c.danger.fg).wrap().w_full());
     }
 
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(spacer())
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
-                    .build(k),
-            )
-            .child(
-                Button::new("Connect")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.submit_password_prompt(tx))
-                    .build(k),
-            ),
-    );
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
+                .build(k),
+        )
+        .child(
+            Button::new("Connect")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_password_prompt(tx))
+                .build(k),
+        );
 
     Dialog::new("password-prompt", "Authentication Required")
         .open(true)
         .width(420.0)
         .fit()
+        .footer(footer)
         .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
         .child(body)
         .build(k, layer);
@@ -730,33 +724,30 @@ pub fn build_delete_confirm(s: &AppState, id: ConnectionId, k: &Kit, layer: &mut
                 .child(text(err).font(k.ty.ui_compact).color(c.danger.fg).wrap().w_full()),
         );
     }
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(spacer())
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .disabled(deleting)
-                    .on_press(|s: &mut AppState| s.close_delete_confirm())
-                    .build(k),
-            )
-            .child(
-                Button::new(if deleting { "Deleting…" } else { "Delete" })
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Regular)
-                    .disabled(deleting)
-                    .on_press(move |s: &mut AppState| s.delete_connection(id))
-                    .build(k),
-            ),
-    );
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .disabled(deleting)
+                .on_press(|s: &mut AppState| s.close_delete_confirm())
+                .build(k),
+        )
+        .child(
+            Button::new(if deleting { "Deleting…" } else { "Delete" })
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .disabled(deleting)
+                .on_press(move |s: &mut AppState| s.delete_connection(id))
+                .build(k),
+        );
 
     Dialog::new("delete-confirm", "Delete Connection")
         .open(true)
         .width(420.0)
         .fit()
+        .footer(footer)
         .on_close(|s: &mut AppState| {
             if s.pending_profile_delete.is_none() {
                 s.close_delete_confirm();

@@ -314,7 +314,7 @@ fn append_notes_section(
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
                         .icon(&icons::ARROW_UP_RIGHT)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_update_notes(tx))
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.open_update_notes(tx))
                         .build(k)
                         .key("update-card-open-notes-btn"),
                 )
@@ -346,7 +346,7 @@ fn accent_cta(
         .fill(pal.accent_bg)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(icon(&icons::UPDATE_CIRCLE, 12.0).color(pal.accent_fg))
         .child(text(label).font(k.ty.small_medium).color(pal.accent_fg))
 }

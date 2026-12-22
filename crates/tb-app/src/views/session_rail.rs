@@ -67,7 +67,7 @@ pub fn build(
             .control_size(ControlSize::Small)
             .icon(&icons::PLUS)
             .shortcut("mod+shift+k")
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
             .build(k)
             .w_full()
             .key("session-rail-add")
@@ -78,7 +78,7 @@ pub fn build(
             .label("Open Connection")
             .help("Open Connection")
             .shortcut("mod+shift+k")
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
             .build(k)
             .key("session-rail-add")
     };
@@ -130,7 +130,7 @@ pub fn build(
                 }
             }
         })
-        .on_double_press_tx(|s: &mut AppState, tx: &mut Tx| {
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| {
             s.reset_session_rail_width();
             tx.instant();
         })
@@ -275,7 +275,7 @@ fn env_palettes(
 }
 
 fn attach_tile_handlers(tile: El, sid: SessionId) -> El {
-    tile.on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.switch_to_session(sid, tx))
+    tile.on_press(move |s: &mut AppState, tx: &mut Tx| s.switch_to_session(sid, tx))
         .on_middle_press(move |s: &mut AppState, tx: &mut Tx| s.close_session(sid, tx))
         .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
             s.rail_hovered_session = None;
@@ -338,7 +338,7 @@ fn build_expanded_row(
                 .center()
                 .inert()
                 .child(Spinner::new().size(8.0).color(env_pal.strip).build(k))
-                .absolute(15.0, 15.0),
+                .absolute(13.0, 13.0),
         );
     } else if is_offline {
         icon_box = icon_box.child(
@@ -347,7 +347,7 @@ fn build_expanded_row(
                 .fill(env_pal.dot)
                 .border(1.5, rail_pal.rail_bg)
                 .inert()
-                .absolute(18.0, 18.0),
+                .absolute(17.0, 17.0),
         );
     } else if sess.profile.safety != SafetyPolicy::Unrestricted {
         icon_box = icon_box.child(
@@ -358,7 +358,7 @@ fn build_expanded_row(
                 .center()
                 .inert()
                 .child(icon(&icons::SHIELD, 7.5).color(env_pal.strip))
-                .absolute(15.0, 15.0),
+                .absolute(13.0, 13.0),
         );
     }
 
@@ -386,7 +386,17 @@ fn build_expanded_row(
         );
     }
 
-    let a11y_label = format!("{} — {primary_label}", sess.profile.name);
+    let staged = sess.staged_edit_count();
+    let badge_label = if staged > 99 {
+        "99+".to_owned()
+    } else {
+        staged.to_string()
+    };
+    let a11y_label = if staged > 0 {
+        format!("{} — {primary_label}, {badge_label} staged", sess.profile.name)
+    } else {
+        format!("{} — {primary_label}", sess.profile.name)
+    };
     let mut r = row()
         .key(format!("session-rail/item/{}", sid.get()))
         .role("tab")
@@ -420,13 +430,7 @@ fn build_expanded_row(
         r = r.fill(Color::TRANSPARENT).hover(c.hover);
     }
 
-    let staged = sess.staged_edit_count();
     if staged > 0 {
-        let badge_label = if staged > 99 {
-            "99+".to_owned()
-        } else {
-            staged.to_string()
-        };
         r = r.child(
             el().key(format!("session-rail/staged/{}", sid.get()))
                 .h(14.0)
@@ -453,7 +457,7 @@ fn build_expanded_row(
         .focusable(false)
         .group_opacity(0.0, 1.0)
         .child(icon(k.glyph.close, 10.0).color(c.text_muted))
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.close_session(sid, tx));
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.close_session(sid, tx));
     r = r.child(close_btn);
 
     attach_tile_handlers(r, sid)
@@ -510,12 +514,12 @@ fn build_compact_tile(
     }
 
     let staged = sess.staged_edit_count();
+    let badge_label = if staged > 99 {
+        "99+".to_owned()
+    } else {
+        staged.to_string()
+    };
     if staged > 0 {
-        let badge_label = if staged > 99 {
-            "99+".to_owned()
-        } else {
-            staged.to_string()
-        };
         let badge = el()
             .key(format!("session-rail/staged/{}", sid.get()))
             .h(14.0)
@@ -526,8 +530,8 @@ fn build_compact_tile(
             .border(1.0, c.warning.border)
             .center()
             .inert()
-            .child(text(badge_label).font(k.ty.small_medium).color(c.warning.fg))
-            .absolute(24.0, -3.0);
+            .child(text(badge_label.clone()).font(k.ty.small_medium).color(c.warning.fg))
+            .pin(Some(0.0), Some(0.0), None, None);
         icon_box = icon_box.child(badge);
     }
 
@@ -540,7 +544,7 @@ fn build_compact_tile(
             .center()
             .inert()
             .child(Spinner::new().size(10.0).color(env_pal.strip).build(k))
-            .absolute(26.0, 24.0);
+            .absolute(24.0, 22.0);
         icon_box = icon_box.child(spin);
     } else if is_offline {
         let dot = el()
@@ -549,7 +553,7 @@ fn build_compact_tile(
             .fill(env_pal.dot)
             .border(1.5, rail_pal.rail_bg)
             .inert()
-            .absolute(30.0, 28.0);
+            .absolute(29.0, 27.0);
         icon_box = icon_box.child(dot);
     } else if sess.profile.safety != SafetyPolicy::Unrestricted {
         let shield = el()
@@ -560,7 +564,7 @@ fn build_compact_tile(
             .center()
             .inert()
             .child(icon(&icons::SHIELD, 9.0).color(env_pal.strip))
-            .absolute(26.0, 24.0);
+            .absolute(24.0, 22.0);
         icon_box = icon_box.child(shield);
     }
 
@@ -569,7 +573,11 @@ fn build_compact_tile(
     let db_title = sess
         .current_database_name()
         .unwrap_or(sess.profile.engine.label());
-    let a11y_label = format!("{} — {}", sess.profile.name, db_title);
+    let a11y_label = if staged > 0 {
+        format!("{} — {db_title}, {badge_label} staged", sess.profile.name)
+    } else {
+        format!("{} — {db_title}", sess.profile.name)
+    };
 
     let mut tile = col()
         .key(format!("session-rail/item/{}", sid.get()))
@@ -592,7 +600,8 @@ fn build_compact_tile(
                 .w_full()
                 .align(Align::Center)
                 .truncate()
-                .max_lines(1),
+                .max_lines(1)
+                .a11y_hidden(),
         );
 
     if is_active {
@@ -621,7 +630,7 @@ fn build_compact_tile(
         .focusable(false)
         .group_opacity(0.0, 1.0)
         .child(icon(k.glyph.close, 9.0).color(c.text_muted))
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.close_session(sid, tx))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.close_session(sid, tx))
         .absolute(4.0, 1.0);
     tile.child(close_btn)
 }

@@ -556,7 +556,7 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             true
         }
         Action::Quit => {
-            tx.quit();
+            tx.request_quit();
             true
         }
         Action::EditUndo
@@ -864,6 +864,9 @@ impl MenuNode {
                 .enabled(enabled)
                 .checked(checked);
                 if let Some(m) = menu {
+                    if let Some((_, ch)) = MENU_BAR_MENUS.iter().find(|(t, _)| *t == m) {
+                        item = item.menu_access_key(*ch);
+                    }
                     item = item.menu(m);
                 }
                 if let Some(a) = after {
@@ -880,6 +883,9 @@ impl MenuNode {
             Self::Separator { menu, after } => {
                 let mut item = MenuItem::separator();
                 if let Some(m) = menu {
+                    if let Some((_, ch)) = MENU_BAR_MENUS.iter().find(|(t, _)| *t == m) {
+                        item = item.menu_access_key(*ch);
+                    }
                     item = item.menu(m);
                 }
                 if let Some(a) = after {
@@ -901,6 +907,9 @@ impl MenuNode {
                 )
                 .id(id);
                 if let Some(m) = menu {
+                    if let Some((_, ch)) = MENU_BAR_MENUS.iter().find(|(t, _)| *t == m) {
+                        item = item.menu_access_key(*ch);
+                    }
                     item = item.menu(m);
                 }
                 item
@@ -1209,7 +1218,7 @@ pub fn install_native_menu(
     app: rune::App<AppState>,
     initial: MenuContext,
 ) -> rune::App<AppState> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let app = native_menu_items(initial)
             .into_iter()
@@ -1224,7 +1233,7 @@ pub fn install_native_menu(
             }
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = initial;
         app

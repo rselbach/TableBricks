@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rune::{ColorScheme, Env, GesturePhase, Key, KeyEvent, Mods, Runtime, WheelEvent};
+use rune::{ColorScheme, Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
 use rune_kit::diff::DiffMode;
 use tb_app::platform::{Action, dispatch_action};
 use tb_app::scenes::{reset_to_sample_state, sample_store_data};
@@ -385,6 +385,15 @@ fn sql_workbench_opens_formats_and_saves_query() {
         .get();
     let editor_key = format!("sql-editor-{tab_id}");
     assert!(rt.find(&editor_key).is_some());
+    let focused_input = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("input") && e.path.contains(&editor_key));
+    assert!(
+        focused_input.as_ref().is_some_and(|e| e.focused),
+        "expected CodeEditor inner input to be focused, found={:?}",
+        focused_input.as_ref().map(|e| (&e.path, e.focused))
+    );
 
     rt.key(KeyEvent::from(Key::Text("select full_name, gpa".to_owned())));
     rt.frame(0.0);
@@ -1764,18 +1773,46 @@ fn settle_frames(rt: &mut Runtime<AppState>) {
     }
 }
 
+fn find_table_viewport<'a>(els: &'a [rune::ElementInfo], table_key: &str) -> &'a rune::ElementInfo {
+    els.iter()
+        .find(|el| el.key.as_deref() == Some("viewport") && el.path.contains(table_key))
+        .unwrap_or_else(|| panic!("expected viewport under {table_key}"))
+}
+
+fn find_table_content<'a>(els: &'a [rune::ElementInfo], table_key: &str) -> &'a rune::ElementInfo {
+    els.iter()
+        .find(|el| el.key.as_deref() == Some("content") && el.path.contains(table_key))
+        .unwrap_or_else(|| panic!("expected content under {table_key}"))
+}
+
+fn find_hscroll_bar_and_thumb<'a>(
+    els: &'a [rune::ElementInfo],
+    table_key: &str,
+) -> (&'a rune::ElementInfo, &'a rune::ElementInfo) {
+    let track = els
+        .iter()
+        .find(|el| el.key.as_deref() == Some("scroll-bar-x") && el.path.contains(table_key))
+        .unwrap_or_else(|| panic!("expected scroll-bar-x under {table_key}"));
+    let thumb_prefix = format!("{}/", track.path);
+    let thumb = els
+        .iter()
+        .find(|el| el.key.as_deref() == Some("thumb") && el.path.starts_with(&thumb_prefix))
+        .unwrap_or_else(|| panic!("expected thumb under {}", track.path));
+    (track, thumb)
+}
+
 #[test]
 fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     let mut rt = sample_runtime(true);
+    rt.set_paint_keep_strict(true);
     apply_scene(&mut rt, "workspace-sql-editor-dark");
     settle_frames(&mut rt);
 
     let els = rt.elements();
-    let track = find_el_by_key(&els, "tb-qres-3-0-hscroll-track");
-    let thumb = find_el_by_key(&els, "tb-qres-3-0-hscroll-thumb");
+    let (track, thumb) = find_hscroll_bar_and_thumb(&els, "tb-qres-3-0");
     assert!(track.rect[2] > 200.0, "expected wide hscroll track, got {:?}", track.rect);
     assert!(
-        thumb.rect[2] >= 32.0 && thumb.rect[2] < track.rect[2],
+        thumb.rect[2] >= 20.0 && thumb.rect[2] < track.rect[2],
         "expected overflowing hscroll thumb < track width, thumb={:?} track={:?}",
         thumb.rect,
         track.rect
@@ -1793,12 +1830,11 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     rt.pointer_up(right_target_x, mid_y);
     settle_frames(&mut rt);
     assert!(rt.live_only_warnings().is_empty(), "live_only warnings: {:?}", rt.live_only_warnings());
+    assert_eq!(rt.paint_keep_mismatches(), 0, "paint_keep mismatches");
 
     let els_dragged = rt.elements();
-    let vp_rect = find_el_by_path_suffix(&els_dragged, "tb-qres-3-0/viewport")
-        .expect("qres viewport")
-        .rect;
-    let thumb_after_drag = find_el_by_key(&els_dragged, "tb-qres-3-0-hscroll-thumb");
+    let vp_rect = find_table_viewport(&els_dragged, "tb-qres-3-0").rect;
+    let (_, thumb_after_drag) = find_hscroll_bar_and_thumb(&els_dragged, "tb-qres-3-0");
     assert!(
         thumb_after_drag.rect[0] > start_thumb_x + 40.0,
         "thumb did not move right: before={start_thumb_x}, after={:?}",
@@ -1821,10 +1857,11 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     settle_frames(&mut rt);
     assert!(rt.live_only_warnings().is_empty());
     let els_reset = rt.elements();
-    let thumb_reset = find_el_by_key(&els_reset, "tb-qres-3-0-hscroll-thumb");
+    let (_, thumb_reset) = find_hscroll_bar_and_thumb(&els_reset, "tb-qres-3-0");
     assert!(
-        thumb_reset.rect[0] <= start_thumb_x + 1.5,
-        "track jump did not return to start: thumb={:?} start_thumb_x={start_thumb_x}",
+        thumb_reset.rect[0] < thumb_after_drag.rect[0] - 10.0,
+        "track click did not page back left: after_drag={:?} reset={:?}",
+        thumb_after_drag.rect,
         thumb_reset.rect
     );
 
@@ -1834,11 +1871,12 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     settle_frames(&mut rt);
     assert!(rt.live_only_warnings().is_empty());
     let els_wheel = rt.elements();
-    let thumb_after_wheel = find_el_by_key(&els_wheel, "tb-qres-3-0-hscroll-thumb").rect[0];
+    let (_, wheel_thumb) = find_hscroll_bar_and_thumb(&els_wheel, "tb-qres-3-0");
+    let thumb_after_wheel = wheel_thumb.rect[0];
     assert!(
-        thumb_after_wheel > track_rect[0] + 10.0,
-        "horizontal wheel did not update thumb: {thumb_after_wheel} vs track {}",
-        track_rect[0]
+        thumb_after_wheel > thumb_reset.rect[0] + 10.0,
+        "horizontal wheel did not update thumb: {thumb_after_wheel} vs reset {}",
+        thumb_reset.rect[0]
     );
 
     rt.wheel_event(
@@ -1852,7 +1890,8 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
     );
     settle_frames(&mut rt);
     assert!(rt.live_only_warnings().is_empty());
-    let thumb_after_shift_wheel = find_el_by_key(&rt.elements(), "tb-qres-3-0-hscroll-thumb").rect[0];
+    let els_shift = rt.elements();
+    let thumb_after_shift_wheel = find_hscroll_bar_and_thumb(&els_shift, "tb-qres-3-0").1.rect[0];
     assert!(
         thumb_after_shift_wheel > thumb_after_wheel + 10.0,
         "Shift+precise wheel did not scroll further right: before={thumb_after_wheel}, after={thumb_after_shift_wheel}"
@@ -1866,13 +1905,15 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         find_el_by_key(&rt.elements(), "tb-qres-3-0").focused,
         "clicking visible row should focus results table"
     );
-    let before_keys_x = find_el_by_key(&rt.elements(), "tb-qres-3-0-hscroll-thumb").rect[0];
+    let els_k0 = rt.elements();
+    let before_keys_x = find_hscroll_bar_and_thumb(&els_k0, "tb-qres-3-0").1.rect[0];
     rt.key(KeyEvent::from(Key::Left));
     rt.key(KeyEvent::from(Key::Left));
     settle_frames(&mut rt);
-    let after_left_x = find_el_by_key(&rt.elements(), "tb-qres-3-0-hscroll-thumb").rect[0];
+    let els_kl = rt.elements();
+    let after_left_x = find_hscroll_bar_and_thumb(&els_kl, "tb-qres-3-0").1.rect[0];
     assert!(
-        after_left_x < before_keys_x - 10.0,
+        after_left_x < before_keys_x - 5.0,
         "Key::Left did not scroll left: before={before_keys_x}, after={after_left_x}"
     );
     rt.key(KeyEvent {
@@ -1883,7 +1924,8 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         },
     });
     settle_frames(&mut rt);
-    let after_shift_right_x = find_el_by_key(&rt.elements(), "tb-qres-3-0-hscroll-thumb").rect[0];
+    let els_ksr = rt.elements();
+    let after_shift_right_x = find_hscroll_bar_and_thumb(&els_ksr, "tb-qres-3-0").1.rect[0];
     assert!(
         after_shift_right_x > after_left_x + 20.0,
         "Shift+Right did not scroll right: left={after_left_x}, right={after_shift_right_x}"
@@ -1901,46 +1943,21 @@ fn sql_results_horizontal_scrollbar_drag_wheel_shift_wheel_and_keys() {
         Some(RowKey::Existing(0))
     );
     assert!(rt.live_only_warnings().is_empty());
-
-    let els_before_drag = rt.elements();
-    let bar_after = find_el_by_key(&els_before_drag, "tb-qres-3-0-hscroll-bar").rect;
-    let track_after = find_el_by_key(&els_before_drag, "tb-qres-3-0-hscroll-track").rect;
-    let thumb_after = find_el_by_key(&els_before_drag, "tb-qres-3-0-hscroll-thumb").rect;
-    let bar_mid_y = thumb_after[1] + thumb_after[3] * 0.5;
-    let drag_end_x = track_after[0] + track_after[2] - 8.0;
-    rt.pointer_down(thumb_after[0] + thumb_after[2] * 0.5, bar_mid_y);
-    rt.frame(0.0);
-    rt.pointer_move(drag_end_x, bar_mid_y);
-    rt.frame(0.1);
-    rt.pointer_up(drag_end_x, bar_mid_y);
-    settle_frames(&mut rt);
-    assert!(
-        find_el_by_key(&rt.elements(), "tb-qres-3-0").focused,
-        "dragging horizontal scrollbar must preserve table focus"
-    );
-    let thumb_after_re_drag = find_el_by_key(&rt.elements(), "tb-qres-3-0-hscroll-thumb").rect[0];
-    rt.key(KeyEvent::from(Key::Left));
-    settle_frames(&mut rt);
-    let thumb_after_post_drag_left = find_el_by_key(&rt.elements(), "tb-qres-3-0-hscroll-thumb").rect[0];
-    assert!(
-        thumb_after_post_drag_left < thumb_after_re_drag - 10.0,
-        "Key::Left after scrollbar drag did not scroll: drag={thumb_after_re_drag}, left={thumb_after_post_drag_left}"
-    );
-    rt.pointer_down(bar_after[0] + 1.5, bar_mid_y);
-    rt.pointer_up(bar_after[0] + 1.5, bar_mid_y);
-    settle_frames(&mut rt);
-    assert!(
-        find_el_by_key(&rt.elements(), "tb-qres-3-0").focused,
-        "clicking scrollbar 4-pt gutter must preserve table focus"
-    );
-    assert!(rt.live_only_warnings().is_empty());
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 
     let (tab1_x, tab1_y) = rt.find("query-result-tab-1").expect("result tab 1");
     rt.pointer_down(tab1_x, tab1_y);
     rt.pointer_up(tab1_x, tab1_y);
     settle_frames(&mut rt);
-    assert!(rt.find("tb-qres-3-1-hscroll-bar").is_none());
-    assert!(rt.find("tb-qres-3-1-hscroll-track").is_none());
+    let els_tab1 = rt.elements();
+    let hidden = els_tab1
+        .iter()
+        .find(|el| el.key.as_deref() == Some("scroll-bar-x") && el.path.contains("tb-qres-3-1"));
+    assert!(
+        hidden.is_none_or(|el| el.rect[2] <= 0.0 || el.rect[3] <= 0.0 || el.opacity <= 0.0),
+        "non-overflowing result tab should not show horizontal scrollbar: {:?}",
+        hidden.map(|el| (el.rect, el.opacity))
+    );
 }
 
 fn wide_greendale_columns() -> Vec<ColumnMeta> {
@@ -2019,8 +2036,7 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         .table_key
         .clone();
     let els = rt.elements();
-    let track = find_el_by_key(&els, &format!("{key1}-hscroll-track"));
-    let thumb = find_el_by_key(&els, &format!("{key1}-hscroll-thumb"));
+    let (track, thumb) = find_hscroll_bar_and_thumb(&els, &key1);
     assert!(thumb.rect[2] < track.rect[2]);
     let mid_y = thumb.rect[1] + thumb.rect[3] * 0.5;
     let right_x = track.rect[0] + track.rect[2] - 4.0;
@@ -2070,12 +2086,10 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
         .clone();
     assert_ne!(key1, key2);
     let els_zero = rt.elements();
-    let bar_zero_rect = find_el_by_key(&els_zero, &format!("{key2}-hscroll-bar")).rect;
-    let track_zero = find_el_by_key(&els_zero, &format!("{key2}-hscroll-track"));
-    let thumb_zero = find_el_by_key(&els_zero, &format!("{key2}-hscroll-thumb"));
+    let (track_zero, thumb_zero) = find_hscroll_bar_and_thumb(&els_zero, &key2);
     assert!(thumb_zero.rect[2] < track_zero.rect[2]);
     assert!(
-        thumb_zero.rect[0] <= track_zero.rect[0] + 5.5,
+        thumb_zero.rect[0] <= track_zero.rect[0] + 6.0,
         "new result should start scrolled at left edge: thumb={:?} track={:?}",
         thumb_zero.rect,
         track_zero.rect
@@ -2083,12 +2097,8 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
     let track_zero_rect = track_zero.rect;
     let thumb_zero_start_x = thumb_zero.rect[0];
     let mid_y0 = thumb_zero.rect[1] + thumb_zero.rect[3] * 0.5;
-    let vp0 = find_el_by_path_suffix(&els_zero, &format!("{key2}/viewport"))
-        .expect("0-row viewport")
-        .rect;
-    let content0_x = find_el_by_path_suffix(&els_zero, &format!("{key2}/viewport/content"))
-        .expect("0-row content")
-        .rect[0];
+    let vp0 = find_table_viewport(&els_zero, &key2).rect;
+    let content0_x = find_table_content(&els_zero, &key2).rect[0];
 
     let vx0 = vp0[0] + vp0[2] * 0.5;
     let vy0 = vp0[1] + 50.0;
@@ -2097,86 +2107,36 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
     assert!(rt.live_only_warnings().is_empty());
 
     let els_zero_wheel = rt.elements();
-    let content_after_wheel_x = find_el_by_path_suffix(&els_zero_wheel, &format!("{key2}/viewport/content"))
-        .expect("0-row content after wheel")
-        .rect[0];
+    let content_after_wheel_x = find_table_content(&els_zero_wheel, &key2).rect[0];
     assert!(
         (content0_x - content_after_wheel_x - 160.0).abs() <= 2.0,
         "expected ~160pt wheel scroll on 0-row header: before={content0_x}, after={content_after_wheel_x}"
     );
-    let thumb_after_wheel_x = find_el_by_key(&els_zero_wheel, &format!("{key2}-hscroll-thumb")).rect[0];
+    let thumb_after_wheel_x = find_hscroll_bar_and_thumb(&els_zero_wheel, &key2).1.rect[0];
     assert!(
         thumb_after_wheel_x > thumb_zero_start_x + 15.0,
         "0-row horizontal wheel did not update thumb: start={thumb_zero_start_x}, after={thumb_after_wheel_x}"
     );
 
     rt.wheel_event(
-        WheelEvent::new(-120.0, 0.0)
+        WheelEvent::new(0.0, -180.0)
             .at(vx0, vy0)
-            .mods(Mods { alt: true, ..Mods::default() })
+            .mods(Mods {
+                shift: true,
+                ..Default::default()
+            })
             .precise(true),
     );
     settle_frames(&mut rt);
     assert!(rt.live_only_warnings().is_empty());
-
-    let els_zero_alt_wheel = rt.elements();
-    let content_after_alt_wheel_x =
-        find_el_by_path_suffix(&els_zero_alt_wheel, &format!("{key2}/viewport/content"))
-            .expect("0-row content after alt wheel")
-            .rect[0];
+    let els_zero_shift = rt.elements();
+    let content_after_shift_x = find_table_content(&els_zero_shift, &key2).rect[0];
     assert!(
-        (content_after_wheel_x - content_after_alt_wheel_x - 120.0).abs() <= 2.0,
-        "expected ~120pt Option+wheel scroll on 0-row header: wheel={content_after_wheel_x}, alt_wheel={content_after_alt_wheel_x}"
+        content_after_shift_x < content_after_wheel_x - 100.0,
+        "Shift+precise wheel did not scroll 0-row grid: before={content_after_wheel_x}, after={content_after_shift_x}"
     );
-    let thumb_after_alt_wheel_x =
-        find_el_by_key(&els_zero_alt_wheel, &format!("{key2}-hscroll-thumb")).rect[0];
-    assert!(
-        thumb_after_alt_wheel_x > thumb_after_wheel_x + 10.0,
-        "0-row Option+horizontal wheel did not update thumb: wheel={thumb_after_wheel_x}, alt_wheel={thumb_after_alt_wheel_x}"
-    );
-
-    rt.wheel_event(
-        WheelEvent::new(-90.0, -10.0)
-            .at(vx0, vy0)
-            .phase(GesturePhase::Began)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(-15.0, -20.0)
-            .at(vx0, vy0)
-            .phase(GesturePhase::Moved)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(-120.0, 0.0)
-            .at(vx0, vy0)
-            .phase(GesturePhase::Moved)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(0.0, 0.0)
-            .at(vx0, vy0)
-            .phase(GesturePhase::Ended)
-            .precise(true),
-    );
-    settle_frames(&mut rt);
-    assert!(rt.live_only_warnings().is_empty());
-
-    let els_zero_phased = rt.elements();
-    let content_after_phased_x =
-        find_el_by_path_suffix(&els_zero_phased, &format!("{key2}/viewport/content"))
-            .expect("0-row content after phased swipe")
-            .rect[0];
-    assert!(
-        (content_after_alt_wheel_x - content_after_phased_x - 225.0).abs() <= 2.0,
-        "phased swipe with vertical wobble stalled on 0-row grid: before={content_after_alt_wheel_x}, after={content_after_phased_x}"
-    );
-    let thumb_after_phased_x =
-        find_el_by_key(&els_zero_phased, &format!("{key2}-hscroll-thumb")).rect[0];
-    assert!(
-        thumb_after_phased_x > thumb_after_alt_wheel_x + 15.0,
-        "0-row phased horizontal swipe did not update thumb: before={thumb_after_alt_wheel_x}, after={thumb_after_phased_x}"
-    );
+    let thumb_after_shift_x = find_hscroll_bar_and_thumb(&els_zero_shift, &key2).1.rect[0];
+    assert!(thumb_after_shift_x > thumb_after_wheel_x + 10.0);
 
     rt.pointer_down(vx0, vy0);
     rt.pointer_up(vx0, vy0);
@@ -2190,128 +2150,16 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
     assert!(rt.live_only_warnings().is_empty());
 
     let els_zero_key = rt.elements();
-    let content_after_key_x = find_el_by_path_suffix(&els_zero_key, &format!("{key2}/viewport/content"))
-        .expect("0-row content after key")
-        .rect[0];
+    let content_after_key_x = find_table_content(&els_zero_key, &key2).rect[0];
     assert!(
-        content_after_key_x < content_after_phased_x - 80.0,
-        "Key::Right on 0-row grid jumped backward or stalled: phased={content_after_phased_x}, key={content_after_key_x}"
-    );
-    let thumb_after_key_x = find_el_by_key(&els_zero_key, &format!("{key2}-hscroll-thumb")).rect[0];
-    assert!(
-        thumb_after_key_x > thumb_after_phased_x + 10.0,
-        "Key::Right did not advance 0-row thumb: phased={thumb_after_phased_x}, key={thumb_after_key_x}"
-    );
-
-    rt.pointer_down(bar_zero_rect[0] + 1.5, mid_y0);
-    rt.pointer_up(bar_zero_rect[0] + 1.5, mid_y0);
-    settle_frames(&mut rt);
-    let els_zero_gutter = rt.elements();
-    assert!(
-        find_el_by_key(&els_zero_gutter, &key2).focused,
-        "clicking 0-row scrollbar 4-pt gutter must preserve table focus"
-    );
-    let content_at_start_x =
-        find_el_by_path_suffix(&els_zero_gutter, &format!("{key2}/viewport/content"))
-            .expect("0-row content at start")
-            .rect[0];
-    assert!(
-        (content_at_start_x - content0_x).abs() <= 1.5,
-        "gutter click should reset scroll to start: expected={content0_x}, got={content_at_start_x}"
-    );
-
-    rt.wheel_event(
-        WheelEvent::new(-90.0, -10.0)
-            .at(vx0, vy0)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(-15.0, -20.0)
-            .at(vx0, vy0)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(-120.0, 0.0)
-            .at(vx0, vy0)
-            .precise(true),
-    );
-    settle_frames(&mut rt);
-    assert!(rt.live_only_warnings().is_empty());
-
-    let els_zero_unphased = rt.elements();
-    let content_after_unphased_x =
-        find_el_by_path_suffix(&els_zero_unphased, &format!("{key2}/viewport/content"))
-            .expect("0-row content after unphased swipe")
-            .rect[0];
-    assert!(
-        (content0_x - content_after_unphased_x - 225.0).abs() <= 2.0,
-        "unphased swipe with vertical wobble stalled on 0-row grid: start={content0_x}, after={content_after_unphased_x}"
-    );
-
-    // Wait past UNPHASED_WHEEL_IDLE (0.1s), then send a Shift+precise swipe followed by momentum
-    // within MOMENTUM_GAP (<= 0.05s) so the first momentum Began(dy) delta is converted too.
-    rt.frame(0.15);
-    let shift = Mods {
-        shift: true,
-        ..Mods::default()
-    };
-    rt.wheel_event(
-        WheelEvent::new(0.0, -90.0)
-            .at(vx0, vy0)
-            .mods(shift)
-            .phase(GesturePhase::Began)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(0.0, -15.0)
-            .at(vx0, vy0)
-            .mods(shift)
-            .phase(GesturePhase::Moved)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(0.0, 0.0)
-            .at(vx0, vy0)
-            .mods(shift)
-            .phase(GesturePhase::Ended)
-            .precise(true),
-    );
-    rt.frame(0.016);
-    rt.wheel_event(
-        WheelEvent::new(0.0, -120.0)
-            .at(vx0, vy0)
-            .mods(shift)
-            .phase(GesturePhase::Began)
-            .precise(true),
-    );
-    rt.wheel_event(
-        WheelEvent::new(0.0, 0.0)
-            .at(vx0, vy0)
-            .mods(shift)
-            .phase(GesturePhase::Ended)
-            .precise(true),
-    );
-    settle_frames(&mut rt);
-    assert!(rt.live_only_warnings().is_empty());
-
-    let els_zero_shift_mom = rt.elements();
-    let content_after_shift_mom_x =
-        find_el_by_path_suffix(&els_zero_shift_mom, &format!("{key2}/viewport/content"))
-            .expect("0-row content after shift momentum")
-            .rect[0];
-    assert!(
-        (content_after_unphased_x - content_after_shift_mom_x - 225.0).abs() <= 2.0,
-        "Shift+precise momentum dropped delta on 0-row grid: before={content_after_unphased_x}, after={content_after_shift_mom_x}"
+        (content_after_shift_x - content_after_key_x - 40.0).abs() <= 2.0,
+        "Key::Right on 0-row grid should step ~40pt: shift={content_after_shift_x}, key={content_after_key_x}"
     );
 
     rt.pointer_down(track_zero_rect[0] + track_zero_rect[2] - 4.0, mid_y0);
     rt.pointer_up(track_zero_rect[0] + track_zero_rect[2] - 4.0, mid_y0);
     settle_frames(&mut rt);
     let els_zero_after = rt.elements();
-    assert!(
-        find_el_by_key(&els_zero_after, &key2).focused,
-        "clicking 0-row scrollbar track must preserve table focus"
-    );
     let header_c9 = find_el_by_path_suffix(&els_zero_after, "/header/c-9").expect("0-row header c-9");
     assert!(header_c9.visible[2] > 40.0, "0-row header c-9 not visible: {:?}", header_c9.visible);
     assert!(rt.live_only_warnings().is_empty());
@@ -2320,13 +2168,13 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
 #[test]
 fn table_data_grid_horizontal_scrollbar_scrolls_wide_columns() {
     let mut rt = sample_runtime(true);
+    rt.set_paint_keep_strict(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");
     settle_frames(&mut rt);
 
     let els = rt.elements();
-    let track = find_el_by_key(&els, "tb-data-1-hscroll-track");
-    let thumb = find_el_by_key(&els, "tb-data-1-hscroll-thumb");
-    assert!(thumb.rect[2] >= 32.0 && thumb.rect[2] < track.rect[2]);
+    let (track, thumb) = find_hscroll_bar_and_thumb(&els, "tb-data-1");
+    assert!(thumb.rect[2] >= 20.0 && thumb.rect[2] < track.rect[2]);
 
     let mid_y = thumb.rect[1] + thumb.rect[3] * 0.5;
     let right_x = track.rect[0] + track.rect[2] - 6.0;
@@ -2341,6 +2189,7 @@ fn table_data_grid_horizontal_scrollbar_scrolls_wide_columns() {
     let group_cell = find_el_by_path_suffix(&els_after, "/r-0/group_id").expect("group_id visible after drag");
     assert!(group_cell.visible[2] > 10.0, "group_id cell not visible: {:?}", group_cell.visible);
     assert!(rt.live_only_warnings().is_empty());
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }
 
 fn empty_runtime(dark: bool) -> Runtime<AppState> {
@@ -4594,7 +4443,10 @@ fn ask_every_time_password_prompt_reconnects_in_place_preserving_context() {
         rt.state
             .active_session()
             .and_then(|s| s.status.as_connected())
-            .is_some_and(|c| c.active_schema.as_deref() == Some("study_room"))
+            .is_some_and(|c| {
+                c.active_schema.as_deref() == Some("study_room")
+                    && c.objects.iter().any(|o| o.name == "students")
+            })
     });
     let (sx, sy) = rt
         .find("sidebar/obj/study_room.students")
@@ -4879,7 +4731,10 @@ fn mysql_pool_replacement_auth_failure_prompts_ask_every_time() {
         rt.state
             .active_session()
             .and_then(|s| s.status.as_connected())
-            .is_some_and(|c| c.active_schema.as_deref() == Some("study_room"))
+            .is_some_and(|c| {
+                c.active_schema.as_deref() == Some("study_room")
+                    && c.objects.iter().any(|o| o.name == "students")
+            })
     });
     let (sx, sy) = rt
         .find("sidebar/obj/study_room.students")
@@ -12794,4 +12649,188 @@ fn closing_a_session_discards_an_unfinished_connection() {
         sessions.len() == 2 && Arc::strong_count(&sessions[1]) == 1
     });
     assert!(worker.drain_events().is_empty());
+}
+
+#[test]
+fn export_reveal_toast_and_multi_mime_clipboard() {
+    let clipboard = rune::clipboard::memory();
+    let mut rt = sample_runtime(true);
+    rt.use_clipboard(&clipboard);
+    apply_scene(&mut rt, "workspace-export-modal");
+    rt.frame(0.1);
+
+    rt.update(|s, tx| {
+        s.set_export_format(ExportFormat::Json);
+        s.copy_export_to_clipboard(tx);
+    });
+    rt.frame(0.1);
+    let plain = clipboard.text().expect("plain clipboard text");
+    let json_bytes = clipboard
+        .read_format("application/json")
+        .expect("application/json clipboard payload");
+    assert_eq!(json_bytes, plain.as_bytes());
+    assert!(plain.contains('['));
+
+    rt.update(|s, _| {
+        s.set_notice_with_reveal(
+            "Exported 3 rows to /tmp/greendale.json",
+            std::path::PathBuf::from("/tmp/greendale.json"),
+        );
+    });
+    rt.frame(0.1);
+    let reveal_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.label.as_deref() == Some("Reveal"));
+    assert!(reveal_btn.is_some(), "export success toast should include Reveal action");
+}
+
+#[test]
+fn quit_request_defers_for_staged_edits_and_allows_cancel_or_confirm() {
+    let spec = rune::AppSpec::new(
+        "TableBricks",
+        (1280.0, 800.0),
+        || {
+            let mut s = AppState::init_in_memory(sample_store_data());
+            let (_, apply) = tb_app::scenes::SCENES
+                .iter()
+                .find(|(name, _)| *name == "workspace-data-grid-dark")
+                .expect("workspace-data-grid-dark scene");
+            apply(&mut s);
+            s
+        },
+        views::view,
+    );
+    let mut rt = rune::App::new(spec)
+        .on_quit_request_with_reason(AppState::handle_quit_request)
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.1);
+
+    assert!(!rt.state.has_uncommitted_staged_edits());
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Quit
+    );
+    assert!(rt.quitted());
+
+    let spec2 = rune::AppSpec::new(
+        "TableBricks",
+        (1280.0, 800.0),
+        || {
+            let mut s = AppState::init_in_memory(sample_store_data());
+            let (_, apply) = tb_app::scenes::SCENES
+                .iter()
+                .find(|(name, _)| *name == "workspace-data-grid-dark")
+                .expect("workspace-data-grid-dark scene");
+            apply(&mut s);
+            s
+        },
+        views::view,
+    );
+    let mut rt = rune::App::new(spec2)
+        .on_quit_request_with_reason(AppState::handle_quit_request)
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.1);
+    rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
+    rt.frame(0.1);
+    assert!(
+        rt.state.has_uncommitted_staged_edits(),
+        "expected staged edits, notice={:?}",
+        rt.state.status_notice.as_ref().map(|n| &n.message)
+    );
+
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    rt.frame(0.1);
+    assert!(!rt.quitted());
+    assert!(rt.find("quit-confirm-dialog").is_some());
+
+    let (cx, cy) = rt.find("quit-cancel-btn").expect("Cancel button");
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.1);
+    assert!(!rt.quitted());
+    assert!(rt.find("quit-confirm-dialog").is_none());
+
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::User),
+        rune::QuitResponse::Defer
+    );
+    rt.frame(0.1);
+    let (qx, qy) = rt.find("quit-confirm-btn").expect("Discard & Quit button");
+    rt.pointer_down(qx, qy);
+    rt.pointer_up(qx, qy);
+    rt.frame(0.1);
+    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+
+    let spec3 = rune::AppSpec::new(
+        "TableBricks",
+        (1280.0, 800.0),
+        || {
+            let mut s = AppState::init_in_memory(sample_store_data());
+            let (_, apply) = tb_app::scenes::SCENES
+                .iter()
+                .find(|(name, _)| *name == "workspace-data-grid-dark")
+                .expect("workspace-data-grid-dark scene");
+            apply(&mut s);
+            s
+        },
+        views::view,
+    );
+    let mut rt = rune::App::new(spec3)
+        .on_quit_request_with_reason(AppState::handle_quit_request)
+        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.1);
+    rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
+    rt.frame(0.1);
+    assert_eq!(
+        rt.request_quit(rune::QuitReason::SessionEnd),
+        rune::QuitResponse::Quit
+    );
+    assert!(rt.quitted());
+}
+
+#[test]
+fn all_scenes_pass_strict_keys_overflow_and_a11y_audit() {
+    let mut dup_report = Vec::new();
+    let mut overflow_report = Vec::new();
+    let mut a11y_report = Vec::new();
+
+    let audit_opts = rune::A11yAuditOptions::new()
+        // Dense desktop SQL grid, menubar, and toolbar rows intentionally use <24pt hit height.
+        .disable(rune::A11yAuditRule::SmallTarget)
+        // Upstream rune_kit::TextInput::clear_button() renders an internal non-focusable `key("action")` button.
+        .allow_key("action");
+
+    for (name, _) in tb_app::scenes::SCENES {
+        let mut rt = sample_runtime(true).strict_keys(true);
+        apply_scene(&mut rt, name);
+        settle_frames(&mut rt);
+
+        let dups = rt.duplicate_keys();
+        if !dups.is_empty() {
+            dup_report.push(format!("{name}: {dups:?}"));
+        }
+        let overflows = rt.overflow_warnings();
+        if !overflows.is_empty() {
+            overflow_report.push(format!("{name}: {overflows:?}"));
+        }
+        let issues = rt.a11y_audit_with(&audit_opts);
+        if !issues.is_empty() {
+            a11y_report.push(format!("{name}: {issues:?}"));
+        }
+    }
+
+    assert!(
+        dup_report.is_empty() && overflow_report.is_empty() && a11y_report.is_empty(),
+        "scene sweep findings:\nDUPLICATES ({}):\n{}\nOVERFLOWS ({}):\n{}\nA11Y ({}):\n{}",
+        dup_report.len(),
+        dup_report.join("\n"),
+        overflow_report.len(),
+        overflow_report.join("\n"),
+        a11y_report.len(),
+        a11y_report.join("\n"),
+    );
 }

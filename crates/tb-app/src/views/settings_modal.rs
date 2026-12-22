@@ -1,4 +1,4 @@
-use rune::{ColorScheme, El, Tx, col, row, spacer, text};
+use rune::{ColorScheme, El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, SegmentedControl, Switch};
 use tb_update::UpdateStatus;
 
@@ -188,7 +188,7 @@ pub fn build_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .variant(action_variant)
                         .control_size(ControlSize::Regular)
                         .disabled(action_disabled)
-                        .on_press_tx(perform_update_action)
+                        .on_press(perform_update_action)
                         .build(k)
                         .key("settings-update-action-btn"),
                 ),
@@ -286,25 +286,19 @@ pub fn build_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     }
 
-    body = body.child(
-        row()
-            .w_full()
-            .pt(2.0)
-            .child(spacer())
-            .child(
-                Button::new("Done")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
-                    .build(k)
-                    .key("settings-done-btn"),
-            ),
-    );
+    let footer = Button::new("Done")
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
+        .build(k)
+        .key("settings-done-btn");
 
     Dialog::new("settings-modal", "Settings")
         .open(true)
         .width(480.0)
         .fit()
+        .body_scrollable(true)
+        .footer(footer)
         .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
         .child(body)
         .build(k, layer);

@@ -388,6 +388,7 @@ impl CredentialBackend for SystemCredentialBackend {
     fn delete(&self, service: &str) -> Result<(), String> {
         Credentials::system()
             .delete(service)
+            .map(|_| ())
             .map_err(|err| err.to_string())
     }
 }
@@ -412,7 +413,10 @@ impl CredentialBackend for MemoryCredentialBackend {
     }
 
     fn delete(&self, service: &str) -> Result<(), String> {
-        self.0.delete(service).map_err(|err| err.to_string())
+        self.0
+            .delete(service)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 }
 

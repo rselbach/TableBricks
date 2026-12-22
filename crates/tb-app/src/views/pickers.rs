@@ -64,7 +64,10 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
         .build(k)
         .key("picker-search");
 
-    let mut rows_col = col().key("picker-rows").w_full().gap(2.0);
+    let mut rows_col = col().key("picker-rows").role("listbox").label(title).w_full().gap(2.0);
+    if let Some(idx) = highlighted {
+        rows_col = rows_col.active_descendant(format!("picker/item/{idx}"));
+    }
     if items.is_empty() {
         rows_col = rows_col.child(
             row()
@@ -109,7 +112,7 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
             Button::new("Manage Connections…")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.overlay = OverlayState::None;
                     s.screen = Screen::Launcher;
                     s.sync_window_title(tx);
@@ -132,7 +135,7 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .disabled(highlighted.is_none())
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| activate_highlighted(s, tx))
+                .on_press(|s: &mut AppState, tx: &mut Tx| activate_highlighted(s, tx))
                 .build(k),
         );
 
@@ -241,7 +244,7 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
         .radius(k.radius.sm)
         .fill(if highlighted { c.layer_03 } else { rune::Color::TRANSPARENT })
         .hover(c.hover)
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| activate_index(s, idx, tx));
+        .on_press(move |s: &mut AppState, tx: &mut Tx| activate_index(s, idx, tx));
 
     match entry {
         PickerEntry::Database {
@@ -252,7 +255,6 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
             open,
         } => {
             let mut r = base
-                .label(name)
                 .child(icon(&icons::DATABASE, 14.0).color(if *active { c.text_accent } else { c.icon_muted }))
                 .child(
                     text(name)
@@ -283,7 +285,6 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
             open_count,
         } => {
             let mut r = base
-                .label(name)
                 .child(el().size(8.0, 8.0).radius(4.0).fill(env_pal.dot))
                 .child(
                     text(name)
@@ -330,7 +331,6 @@ fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> 
                 _ => &icons::TABLE,
             };
             let mut r = base
-                .label(name)
                 .child(icon(obj_icon, 14.0).color(c.icon_muted))
                 .child(
                     text(name)

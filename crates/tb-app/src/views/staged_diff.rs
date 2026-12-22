@@ -143,6 +143,7 @@ fn build_drawer_inner(
         .label("Diff layout mode")
         .as_tabs()
         .fit()
+        .scrolls(false)
         .on_pick(|s: &mut AppState, idx, _| {
             s.set_staged_diff_mode(if idx == 1 { DiffMode::Split } else { DiffMode::Unified });
         })
@@ -158,7 +159,7 @@ fn build_drawer_inner(
                 .control_size(ControlSize::Small)
                 .icon(&icons::COPY)
                 .disabled(sql_for_copy.is_empty())
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     tx.copy(sql_for_copy.clone());
                     s.set_notice("Copied transaction SQL to clipboard", false);
                 })
@@ -238,6 +239,7 @@ fn build_drawer_inner(
         let diff = DiffView::new(AppState::active_staged_diff, AppState::active_staged_diff_mut)
             .key(diff_view_key)
             .scroll_bar(true)
+            .a11y_line_labels(true)
             .build(s, k)
             .w_full()
             .grow(1.0)

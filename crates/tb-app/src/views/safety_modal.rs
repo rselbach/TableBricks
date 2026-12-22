@@ -1,4 +1,4 @@
-use rune::{El, ScrollSpec, col, rich, row, spacer, text};
+use rune::{El, ScrollSpec, col, rich, row, text};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit};
 use tb_core::{EnvTag, StatementRisk};
@@ -56,7 +56,7 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
     let syntax_theme = SyntaxTheme::from_kit(k);
     let mut stmt_list = col().w_full().gap(8.0);
     for (idx, stmt) in modal.statements.iter().enumerate() {
-        let highlights = syntax::highlight(Some("sql"), &stmt.sql);
+        let highlights = syntax::Highlighter::builtin().highlight(Some("sql"), &stmt.sql);
         let spans = syntax_theme.spans(&highlights, 0);
         let (risk_bg, risk_fg, risk_border) = match stmt.risk {
             StatementRisk::Destructive => (c.danger.bg, c.danger.fg, c.danger.border),
@@ -139,35 +139,30 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
         );
     }
 
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .pt(4.0)
-            .child(spacer())
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
-                    .build(k)
-                    .key("safety-cancel-btn"),
-            )
-            .child(
-                Button::new("Execute SQL")
-                    .variant(if modal.is_destructive {
-                        ButtonVariant::Danger
-                    } else {
-                        ButtonVariant::Contrast
-                    })
-                    .control_size(ControlSize::Regular)
-                    .icon(&icons::PLAY)
-                    .disabled(!can_execute)
-                    .on_press(|s: &mut AppState| s.confirm_safety_modal())
-                    .build(k)
-                    .key("safety-confirm-execute-btn"),
-            ),
-    );
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
+                .build(k)
+                .key("safety-cancel-btn"),
+        )
+        .child(
+            Button::new("Execute SQL")
+                .variant(if modal.is_destructive {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Contrast
+                })
+                .control_size(ControlSize::Regular)
+                .icon(&icons::PLAY)
+                .disabled(!can_execute)
+                .on_press(|s: &mut AppState| s.confirm_safety_modal())
+                .build(k)
+                .key("safety-confirm-execute-btn"),
+        );
 
     let title = if modal.is_destructive {
         "Confirm Destructive SQL"
@@ -179,6 +174,8 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
         .open(true)
         .width(540.0)
         .fit()
+        .body_scrollable(true)
+        .footer(footer)
         .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
         .child(body)
         .build(k, layer);

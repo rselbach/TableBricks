@@ -40,7 +40,8 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
         .child(
             el().key("launcher-logo")
                 .h(38.0)
-                .pixels_fit(icons::app_icon(), SurfaceFit::Fit),
+                .pixels_fit(icons::app_icon(), SurfaceFit::Fit)
+                .a11y_hidden(),
         )
         .child(
             col().key("launcher-title-col")
@@ -64,7 +65,7 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
                     .control_size(ControlSize::Large)
                     .icon(&icons::PLUS)
                     .shortcut("mod+n")
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_new_connection_form(tx))
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_connection_form(tx))
                     .build(k)
                     .w_full(),
             ),
@@ -76,7 +77,7 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
                     .control_size(ControlSize::Regular)
                     .icon(&icons::LINK_IMPORT)
                     .shortcut("mod+i")
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_import_url_dialog(tx))
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.open_import_url_dialog(tx))
                     .build(k)
                     .w_full(),
             ),
@@ -128,7 +129,7 @@ fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
                     .hover(c.hover)
                     .press(c.pressed)
                     .focusable(true)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         s.switch_to_session(sid, tx);
                     })
                     .child(el().size(7.0, 7.0).radius(3.5).fill(env_pal.dot))
@@ -180,7 +181,7 @@ fn env_filter_row(label: &str, env: Option<EnvTag>, count: usize, active: bool, 
     row()
         .key(format!("launcher/filter/{label}"))
         .role("button")
-        .label(label)
+        .label(format!("{label} ({count})"))
         .focusable(true)
         .w_full()
         .h(28.0)
@@ -267,7 +268,7 @@ fn build_main_panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .label("New connection")
                         .help("New connection")
                         .shortcut("mod+n")
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_new_connection_form(tx))
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_connection_form(tx))
                         .build(k),
                 )
                 .child(
@@ -277,7 +278,7 @@ fn build_main_panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .label("Settings")
                         .help("Settings")
                         .shortcut("mod+comma")
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             platform::dispatch_action(s, Action::OpenSettings, tx);
                         })
                         .build(k)
@@ -539,7 +540,7 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
             Button::new("Edit")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| s.open_edit_connection_form(id, tx))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_edit_connection_form(id, tx))
                 .build(k),
         )
         .child(
@@ -550,7 +551,7 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.start_or_focus_connection(id, None, None, tx);
                 })
                 .build(k),
@@ -572,7 +573,7 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
         .hover(c.hover)
         .press(c.pressed)
         .on_press(move |s: &mut AppState| s.launcher_selected = Some(id))
-        .on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
             s.start_or_focus_connection(id, None, None, tx);
         })
         .on_secondary_press(move |s: &mut AppState, press, _| {

@@ -47,6 +47,7 @@ pub fn run() {
             s.menu_bar.close();
             s.popup_menu = Some(req);
         })
+        .on_quit_request_with_reason(AppState::handle_quit_request)
         .on_quit(|s: &mut AppState, _| s.install_update_on_quit());
 
     let initial_menu_ctx = platform::MenuContext::for_launcher(initial_scheme);

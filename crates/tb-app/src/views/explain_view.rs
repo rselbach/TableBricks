@@ -66,7 +66,7 @@ pub fn build_explain_pane(tab: &QueryTabState, supports_analyze: bool, k: &Kit) 
     let summary_bar = build_summary_bar(tab, plan, supports_analyze, k);
 
     let body = if tab.explain_raw_json {
-        let highlights = syntax::highlight(Some("json"), &plan.raw_json);
+        let highlights = syntax::Highlighter::builtin().highlight(Some("json"), &plan.raw_json);
         let spans = SyntaxTheme::from_kit(k).spans(&highlights, 0);
         k.scroll_bar(
             col()
@@ -172,6 +172,7 @@ fn build_summary_bar(tab: &QueryTabState, plan: &ExplainPlan, supports_analyze: 
         .label("Explain view mode")
         .as_tabs()
         .fit()
+        .scrolls(false)
         .on_pick(|s: &mut crate::state::AppState, idx, _| {
             if let Some(q) = s
                 .active_session_mut()
@@ -215,7 +216,7 @@ fn build_summary_bar(tab: &QueryTabState, plan: &ExplainPlan, supports_analyze: 
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
             .icon(&icons::COPY)
-            .on_press_tx(move |s: &mut crate::state::AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut crate::state::AppState, tx: &mut Tx| {
                 tx.copy(raw_for_copy.clone());
                 s.set_notice("Copied EXPLAIN JSON to clipboard", false);
             })

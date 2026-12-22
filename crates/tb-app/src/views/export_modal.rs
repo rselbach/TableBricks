@@ -13,6 +13,7 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
         .label("Export format")
         .as_tabs()
         .fit()
+        .scrolls(false)
         .on_pick(|s: &mut AppState, idx, _| {
             s.set_export_format(ExportFormat::from_index(idx));
         })
@@ -36,7 +37,7 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
     };
 
     let preview_child = if let Some(lang) = lang {
-        let highlights = syntax::highlight(Some(lang), &preview_text);
+        let highlights = syntax::Highlighter::builtin().highlight(Some(lang), &preview_text);
         let spans = SyntaxTheme::from_kit(k).spans(&highlights, 0);
         rich(&preview_text, spans)
             .font(k.ty.mono)
@@ -103,56 +104,53 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
         body = body.child(Field::new().label("Target Table").control(target_input).build(k));
     }
 
-    body = body
+    body = body.child(
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(format!("Preview (first {preview_count} rows)"))
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted),
+            )
+            .child(preview_box),
+    );
+
+    let footer = row()
+        .gap(8.0)
         .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(format!("Preview (first {preview_count} rows)"))
-                        .font(k.ty.small_medium)
-                        .color(c.text_muted),
-                )
-                .child(preview_box),
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
+                .build(k)
+                .key("export-cancel-btn"),
         )
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .pt(4.0)
-                .child(spacer())
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
-                        .build(k)
-                        .key("export-cancel-btn"),
-                )
-                .child(
-                    Button::new("Copy to Clipboard")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .icon(&icons::COPY)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.copy_export_to_clipboard(tx))
-                        .build(k)
-                        .key("export-copy-btn"),
-                )
-                .child(
-                    Button::new("Save to File…")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .icon(&icons::DOWNLOAD)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.save_export_to_file(tx))
-                        .build(k)
-                        .key("export-save-btn"),
-                ),
+            Button::new("Copy to Clipboard")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::COPY)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.copy_export_to_clipboard(tx))
+                .build(k)
+                .key("export-copy-btn"),
+        )
+        .child(
+            Button::new("Save to File…")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::DOWNLOAD)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.save_export_to_file(tx))
+                .build(k)
+                .key("export-save-btn"),
         );
 
     Dialog::new("export-modal", "Export Data")
         .open(true)
         .width(580.0)
         .fit()
+        .body_scrollable(true)
+        .footer(footer)
         .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
         .child(body)
         .build(k, layer);

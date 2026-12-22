@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 
 use rune::{
-    Align, Cursor, Cx, Drag, El, Phase, PointerEvent, PointerPress, ScrollSpec, Tx, col, el, icon, row, spacer, text,
-    text_input,
+    Align, ClipboardOffer, Cursor, Cx, Drag, El, Phase, PointerEvent, PointerPress, Tx, col, el, icon, row,
+    spacer, text,
 };
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Checkbox, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit, MenuItem,
-    Placement, RollingText, Select, SelectAppearance, Spinner, Table, TableColumn, TextInput, context_menu,
+    Button, ButtonVariant, Cell, Checkbox, CodeEditor, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit,
+    MenuItem, Placement, RollingText, ScrollBarStyle, Select, SelectAppearance, Spinner, Table, TableColumn, TextInput,
+    context_menu,
 };
 use tb_core::{
     CellValue, DbEngine, DbObjectKind, ExportFormat, FkLookupComponent, ForeignKeyRef, SafetyPolicy, StagedCellValue,
@@ -26,7 +27,7 @@ use crate::views::table_grid::{
     self, INLINE_EDITOR_WINDOW_MARGIN, InlineEditorBounds, cell_pill_el, initial_col_width, is_numeric_udt,
     mount_fk_peek_popover, mount_inline_cell_editor,
 };
-use crate::views::table_scroll::wrap_table_hscroll;
+use crate::views::table_scroll::attach_table_hscroll_shim;
 
 pub fn build_query_tab(
     s: &AppState,
@@ -100,7 +101,7 @@ fn build_action_bar(
     };
 
     let mut left = row()
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .child(
             text(format!("Ln {line}, Col {col_num}"))
@@ -139,20 +140,8 @@ fn build_action_bar(
                     .color(c.text_base)
                     .value(tick_val)
                     .trailing()
-                    .build(k),
-            )
-            .child(
-                Button::new(if tab.cancelling { "Cancelling…" } else { "Cancel" })
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Small)
-                    .icon(&icons::STOP_SQUARE)
-                    .shortcut("mod+period")
-                    .disabled(tab.cancelling)
-                    .on_press(|s: &mut AppState| {
-                        s.cancel_active_query();
-                    })
                     .build(k)
-                    .key("query-cancel-btn"),
+                    .px(2.0),
             );
     }
 
@@ -188,8 +177,8 @@ fn build_action_bar(
         .key("query-action-bar")
         .w_full()
         .h(38.0)
-        .px(10.0)
-        .gap(8.0)
+        .px(8.0)
+        .gap(6.0)
         .center_y()
         .fill(c.layer_01)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
@@ -197,7 +186,7 @@ fn build_action_bar(
         .child(spacer())
         .child(
             row()
-                .gap(6.0)
+                .gap(4.0)
                 .center_y()
                 .child(limit_select)
                 .child(
@@ -231,7 +220,7 @@ fn build_action_bar(
                         .control_size(ControlSize::Small)
                         .icon(&icons::BOOKMARK)
                         .shortcut("mod+s")
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.open_save_query_modal(tx);
                         })
                         .build(k)
@@ -250,107 +239,58 @@ fn build_action_bar(
                         .build(k)
                         .key("query-run-all-btn"),
                 )
-                .child(
+                .child(if tab.running {
+                    Button::new(if tab.cancelling { "Cancelling…" } else { "Cancel" })
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::STOP_SQUARE)
+                        .shortcut("mod+period")
+                        .disabled(tab.cancelling)
+                        .on_press(|s: &mut AppState| {
+                            s.cancel_active_query();
+                        })
+                        .build(k)
+                        .key("query-cancel-btn")
+                } else {
                     Button::new("Run")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
                         .icon(&icons::PLAY)
                         .shortcut("mod+enter")
-                        .disabled(tab.running)
                         .on_press(|s: &mut AppState| {
                             s.run_active_query(false);
                         })
                         .build(k)
-                        .key("query-run-cur-btn"),
-                ),
+                        .key("query-run-cur-btn")
+                }),
         )
 }
 
 fn build_editor_pane(tab: &QueryTabState, editor_h: f32, k: &Kit) -> El {
     let c = &k.c;
     let code_style = k.ty.mono.lh(20.0);
-    let line_h = code_style.line_px();
-    let (cur_line, _) = tab.cursor_line_col();
+    let placeholder = format!(
+        "-- Write SQL here ({} Run Current, {} Run All)",
+        platform::shortcut_label(Action::RunCurrentQuery),
+        platform::shortcut_label(Action::RunAllQueries),
+    );
 
-    let line_count = if tab.editor.text.is_empty() {
-        1
-    } else {
-        tab.editor.text.lines().count() + usize::from(tab.editor.text.ends_with('\n'))
-    };
-
-    let mut gutter = col()
-        .key(format!("sql-gutter-{}", tab.tab_id.get()))
-        .w(46.0)
-        .py(10.0)
-        .pr(8.0)
-        .pl(6.0)
-        .fill(c.layer_01)
-        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_muted);
-
-    for n in 1..=line_count {
-        gutter = gutter.child(
-            row()
-                .w_full()
-                .h(line_h)
-                .justify_end()
-                .center_y()
-                .child(
-                    text(n.to_string())
-                        .font(code_style)
-                        .color(if n == cur_line { c.text_base } else { c.text_faint }),
-                ),
-        );
-    }
-
-    let highlighted = syntax::highlight(Some("sql"), &tab.editor.text);
-    let spans = SyntaxTheme::from_kit(k).spans(&highlighted, 0);
-
-    let editor_input = text_input(&tab.editor, code_style)
+    let editor = CodeEditor::new(&tab.editor)
         .key(format!("sql-editor-{}", tab.tab_id.get()))
+        .language("sql")
+        .style(code_style)
         .label("SQL query editor")
-        .w_full()
-        .min_h((editor_h - 22.0).max(80.0))
-        .color(c.text_base)
-        .caret(c.text_accent, c.text_accent.alpha(0.24))
-        .placeholder(
-            format!(
-                "-- Write SQL here ({} Run Current, {} Run All)",
-                platform::shortcut_label(Action::RunCurrentQuery),
-                platform::shortcut_label(Action::RunAllQueries),
-            ),
-            c.text_faint,
-        )
-        .decorations(spans)
+        .placeholder(placeholder)
+        .plain()
+        .height(editor_h.max(110.0))
+        .scroll_bar(true)
         .line_home_end(true)
         .reveal_caret_on_focus(true)
+        .highlight_active_line(true)
+        .highlight_matching_brackets(true)
         .on_edit(AppState::active_query_editor_mut)
-        .on_submit(|s: &mut AppState, _| s.insert_newline_in_active_query_editor());
-
-    let editor_row = row()
+        .build(k)
         .w_full()
-        .items_start()
-        .child(gutter)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .py(10.0)
-                .px(12.0)
-                .child(editor_input),
-        );
-
-    let scroller = k
-        .scroll_bar(
-            col()
-                .key(format!("sql-editor-scroll-{}", tab.tab_id.get()))
-                .w_full()
-                .h_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(editor_row),
-        )
-        .w_full()
-        .h_full()
         .min_h(0.0);
 
     col()
@@ -359,7 +299,7 @@ fn build_editor_pane(tab: &QueryTabState, editor_h: f32, k: &Kit) -> El {
         .h(editor_h)
         .min_h(110.0)
         .fill(c.bg_base)
-        .child(scroller)
+        .child(editor)
 }
 
 fn build_split_handle(total_h: f32, k: &Kit) -> El {
@@ -652,7 +592,7 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
                         .control_size(ControlSize::Mini)
                         .icon(&icons::PLUS)
                         .disabled(!can_insert)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.insert_staged_row(tx);
                         })
                         .build(k)
@@ -696,7 +636,7 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .icon(&icons::DOWNLOAD)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.open_export_modal_for_active_tab(tx);
                     })
                     .build(k)
@@ -827,14 +767,12 @@ fn build_result_grid(
         table = table.column(column);
     }
 
-    let row_hscroll = res.hscroll.clone();
     let can_insert = !res.committing
         && res
             .can_edit_target(session.profile.engine, session.profile.safety)
             .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
     let mut built = table
         .row(move |s: &AppState, visual_idx, r| {
-            let r = row_hscroll.attach_row(r);
             let Some(res) = s
                 .active_session()
                 .and_then(SessionState::active_query_tab)
@@ -969,7 +907,7 @@ fn build_result_grid(
             };
 
             let right_aligned = is_numeric_udt(&col_meta.udt_name);
-            let mut inner = row().w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
+            let mut inner = row().role("none").w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
             if right_aligned {
                 inner = inner.child(spacer()).child(display_el);
             } else {
@@ -1000,7 +938,7 @@ fn build_result_grid(
             let anchor_for_cell = anchor_key.clone();
 
             inner = inner
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if platform::is_primary_mod(tx.mods()) && !fk_for_press.is_empty() {
                         if fk_for_press.len() == 1 {
                             let (ref fk, ref comps) = fk_for_press[0];
@@ -1012,7 +950,7 @@ fn build_result_grid(
                         s.select_table_cell(row_key, col_idx);
                     }
                 })
-                .on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.begin_cell_edit(row_key, col_idx, tx);
                 });
 
@@ -1034,7 +972,7 @@ fn build_result_grid(
                     .fill(null_bg)
                     .border(0.5, null_border)
                     .hover(hover_bg)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if platform::is_primary_mod(tx.mods()) && col_fks.len() == 1 {
                             let (ref fk, ref comps) = col_fks[0];
                             s.jump_to_foreign_key(fk.clone(), comps.clone(), tx);
@@ -1052,6 +990,7 @@ fn build_result_grid(
         .scroll_wide(true)
         .virtual_columns(true)
         .frozen_columns(1)
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).always_visible())
         .name(format!("{} result rows", tab.title))
         .on_select(|s: &mut AppState, row_id, _| s.select_active_tab_row(row_id))
         .build(s, k)
@@ -1075,7 +1014,7 @@ fn build_result_grid(
         });
 
     if can_insert {
-        built = built.on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        built = built.on_double_press(move |s: &mut AppState, tx: &mut Tx| {
             let Some(point) = tx.press_point() else {
                 return;
             };
@@ -1110,8 +1049,7 @@ fn build_result_grid(
         built
     };
 
-    let has_rows = res.visual_row_count() > 0;
-    let grid_host = wrap_table_hscroll(&res.table_key, &res.hscroll, grid, has_rows, cx, k);
+    let grid_host = attach_table_hscroll_shim(&res.table_key, grid, cx);
 
     let visible_anchor = anchor_rect.filter(|&[ax, ay, aw, ah]| {
         grid_rect.is_none_or(|[gx, gy, gw, gh]| {
@@ -1308,11 +1246,17 @@ fn build_query_row_context_menu(
 
     menu.separator()
         .item(MenuItem::new("Copy Row as JSON").on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
-            tx.copy(json_text.clone());
+            let offer = ClipboardOffer::new()
+                .mime("application/json", json_text.as_bytes().to_vec())
+                .text(json_text.clone());
+            tx.copy_formats(offer);
             s.set_notice("Copied row as JSON", false);
         }))
         .item(MenuItem::new("Copy Row as SQL INSERT").on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
-            tx.copy(insert_text.clone());
+            let offer = ClipboardOffer::new()
+                .mime("application/sql", insert_text.as_bytes().to_vec())
+                .text(insert_text.clone());
+            tx.copy_formats(offer);
             s.set_notice("Copied row as SQL INSERT", false);
         }))
         .separator()
@@ -1343,7 +1287,7 @@ fn build_dml_card(res: &QueryResultTabState, k: &Kit) -> El {
         Some(n) => format!("{n} rows affected"),
         None => "Statement executed successfully".to_owned(),
     };
-    let highlighted = syntax::highlight(Some("sql"), &res.statement.sql);
+    let highlighted = syntax::Highlighter::builtin().highlight(Some("sql"), &res.statement.sql);
     let spans = SyntaxTheme::from_kit(k).spans(&highlighted, 0);
 
     col()
@@ -1494,7 +1438,7 @@ pub fn build_save_query_modal(modal: &SaveQueryModalState, k: &Kit, layer: &mut 
                 Button::new("Save Query")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Regular)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.submit_save_query_modal(tx))
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_save_query_modal(tx))
                     .build(k)
                     .key("save-query-submit-btn"),
             ),

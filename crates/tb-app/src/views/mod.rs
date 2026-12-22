@@ -16,7 +16,7 @@ pub mod update_card;
 pub mod workspace;
 
 use rune::{ColorScheme, Cx, El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, Toast, ToastRegion};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, Toast, ToastRegion};
 
 use crate::platform;
 use crate::state::{AppState, OverlayState, Screen};
@@ -49,7 +49,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .on_key_preview(platform::handle_global_key);
 
-    if platform::show_in_window_menu_bar() {
+    if !cx.has_native_menubar() {
         base = base.child(menu_bar::build(s, &k, &mut layer));
     }
 
@@ -102,16 +102,29 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         OverlayState::About => {
             menu_bar::build_about_modal(s, &k, &mut layer);
         }
+        OverlayState::QuitConfirm => {
+            build_quit_confirm_modal(&k, &mut layer);
+        }
     }
 
     if let Some(notice) = &s.status_notice {
         let dot_color = if notice.is_error { k.c.danger.fg } else { k.c.success.fg };
-        let toast = Toast::new("tb-notice", &notice.message)
+        let mut toast = Toast::new("tb-notice", &notice.message)
             .lead(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
-            .on_close(AppState::dismiss_status_notice)
+            .on_close(AppState::dismiss_status_notice);
+        if let Some(path) = &notice.reveal_path {
+            let reveal_path = path.clone();
+            toast = toast.action(&k, "Reveal", false, move |s: &mut AppState, tx: &mut Tx| {
+                match tx.reveal_path(&reveal_path) {
+                    Ok(()) => s.dismiss_status_notice(),
+                    Err(err) => s.set_notice(format!("Could not reveal file: {err}"), true),
+                }
+            });
+        }
+        let toast = toast
             .build(&k)
             .on_hover_change(AppState::hover_status_notice)
-            .on_background_press_tx(AppState::pin_status_notice);
+            .on_background_press(AppState::pin_status_notice);
         layer.push(ToastRegion::new().toast(toast).build(&k));
     }
 
@@ -147,7 +160,7 @@ pub fn pill_badge(
 ) -> El {
     let label = label.into();
     row()
-        .key(key)
+        .key(key.into())
         .h(18.0)
         .px(6.0)
         .center()
@@ -165,6 +178,47 @@ pub fn empty_cta(label: &str, k: &Kit, primary: bool, on_press: fn(&mut AppState
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Regular)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(k)
+}
+
+fn build_quit_confirm_modal(k: &Kit, layer: &mut Vec<El>) {
+    let body = col()
+        .w_full()
+        .px(20.0)
+        .pb(18.0)
+        .child(
+            text("You have uncommitted staged changes. Quitting now will discard them.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(AppState::cancel_quit)
+                .build(k)
+                .key("quit-cancel-btn"),
+        )
+        .child(
+            Button::new("Discard & Quit")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(AppState::confirm_quit)
+                .build(k)
+                .key("quit-confirm-btn"),
+        );
+
+    Dialog::new("quit-confirm", "Uncommitted Changes")
+        .open(true)
+        .width(420.0)
+        .fit()
+        .footer(footer)
+        .on_close_tx(AppState::cancel_quit)
+        .child(body)
+        .build(k, layer);
 }

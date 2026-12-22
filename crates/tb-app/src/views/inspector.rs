@@ -394,7 +394,7 @@ fn build_typed_field(
             Button::new(btn_label)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.jump_to_foreign_key(fk_jump.clone(), comps_jump.clone(), tx);
                 })
                 .build(k)
@@ -430,7 +430,7 @@ fn build_typed_field(
                 .control_size(ControlSize::Mini)
                 .label(format!("Edit {}", col_meta.name))
                 .help("Edit value in grid")
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.begin_cell_edit(row_key, idx, tx);
                 })
                 .build(k)
@@ -444,7 +444,7 @@ fn build_typed_field(
             .control_size(ControlSize::Mini)
             .label(format!("Copy {}", col_meta.name))
             .help("Copy value")
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 tx.copy(copy_val.clone());
                 s.set_notice(format!("Copied {col_name}"), false);
             })
@@ -496,7 +496,7 @@ fn build_typed_field(
                 raw.clone()
             };
             let syntax_theme = SyntaxTheme::from_kit(k);
-            let highlights = syntax::highlight(Some("json"), &text_to_show);
+            let highlights = syntax::Highlighter::builtin().highlight(Some("json"), &text_to_show);
             let spans = syntax_theme.spans(&highlights, 0);
             value_box.child(
                 rich(&text_to_show, spans)

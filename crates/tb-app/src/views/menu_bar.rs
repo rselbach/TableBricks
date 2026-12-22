@@ -1,6 +1,7 @@
-use rune::{Color, El, SurfaceFit, Tx, col, el, row, spacer, text};
+use rune::{El, SurfaceFit, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, Menu, MenuEntry, MenuItem, Placement, scrim_tx,
+    Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, Menu, MenuEntry, MenuItem, Menubar, MenubarMenu,
+    Placement,
 };
 
 use crate::icons;
@@ -12,96 +13,56 @@ pub const MENU_BAR_HEIGHT: f32 = 28.0;
 pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let ctx = MenuContext::from_state(s);
-    let any_open = s.menu_bar.open_menu.is_some();
+    let open_key = s
+        .menu_bar
+        .open_menu
+        .and_then(|idx| MENU_BAR_MENUS.get(idx))
+        .map(|(title, _)| title.to_ascii_lowercase());
 
-    let mut menu_layer: Vec<El> = Vec::new();
-    let mut bar = row()
-        .key("app-menu-bar")
-        .role("menubar")
+    let mut menubar = Menubar::new("app-menu-bar")
         .label("Application menu")
-        .absolute(0.0, 0.0)
+        .control_size(ControlSize::Small)
+        .gap(2.0)
+        .open(open_key.as_deref())
+        .on_open_change_tx(|s: &mut AppState, open, tx: &mut Tx| match open {
+            Some(slug) => {
+                if let Some(idx) = MENU_BAR_MENUS
+                    .iter()
+                    .position(|(title, _)| title.eq_ignore_ascii_case(slug))
+                {
+                    s.menu_bar.open(idx, tx);
+                }
+            }
+            None => s.menu_bar.close(),
+        });
+
+    if let Some(ref key) = s.menu_bar.restore_focus {
+        menubar = menubar.focus_return(key.clone());
+    }
+
+    for &(title, mnemonic) in MENU_BAR_MENUS {
+        let slug = title.to_ascii_lowercase();
+        let mut menu = Menu::new(slug)
+            .label(title)
+            .placement(Placement::BottomStart)
+            .gutter(2.0)
+            .min_width(220.0);
+        for node in platform::menu_bar_entries(ctx, title) {
+            menu = push_menu_node(menu, node, s.menu_bar.open_submenu);
+        }
+        menubar = menubar.menu(MenubarMenu::new(title, menu).access_key(mnemonic));
+    }
+
+    let bar = menubar.build(k, layer);
+    row()
+        .key("app-menu-bar-shell")
         .w_full()
         .h(MENU_BAR_HEIGHT)
         .px(6.0)
-        .gap(2.0)
         .center_y()
         .fill(c.bg_deep)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
-        .preserve_focus_on_press(true)
-        .transition(rune::Transition::identity());
-
-    for (idx, &(title, _mnemonic)) in MENU_BAR_MENUS.iter().enumerate() {
-        let is_open = s.menu_bar.open_menu == Some(idx);
-        let slug = title.to_ascii_lowercase();
-        let menu_key = format!("menubar-{slug}");
-
-        let mut trigger = row()
-            .key(format!("menubar/btn/{slug}"))
-            .role("menuitem")
-            .label(title)
-            .h(22.0)
-            .px(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(if is_open { c.layer_02 } else { Color::TRANSPARENT })
-            .hover(if is_open { c.layer_02 } else { c.hover })
-            .press(c.pressed)
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                if s.menu_bar.open_menu == Some(idx) {
-                    s.menu_bar.close_and_restore_focus(tx);
-                } else {
-                    s.menu_bar.open(idx, tx);
-                }
-            })
-            .child(
-                text(title)
-                    .font(k.ty.ui_compact)
-                    .color(if is_open { c.text_base } else { c.text_muted }),
-            );
-
-        if any_open && !is_open {
-            trigger = trigger.on_hover_change(move |s: &mut AppState, inside: bool, _| {
-                if inside && s.menu_bar.open_menu.is_some() {
-                    s.menu_bar.open_menu = Some(idx);
-                    s.menu_bar.open_submenu = None;
-                }
-            });
-        }
-
-        let mut menu = Menu::new(menu_key)
-            .label(title)
-            .trigger(trigger)
-            .placement(Placement::BottomStart)
-            .gutter(2.0)
-            .min_width(220.0)
-            .open(is_open);
-
-        if is_open {
-            for node in platform::menu_bar_entries(ctx, title) {
-                menu = push_menu_node(menu, node, s.menu_bar.open_submenu);
-            }
-        }
-
-        bar = bar.child(menu.build(k, &mut menu_layer));
-    }
-
-    if any_open && !menu_layer.is_empty() {
-        layer.push(scrim_tx("app-menu-bar-scrim", |s: &mut AppState, tx: &mut Tx| {
-            s.menu_bar.close_and_restore_focus(tx);
-        }));
-        layer.push(bar.modal_tx(true, |s: &mut AppState, tx: &mut Tx| {
-            s.menu_bar.close_and_restore_focus(tx);
-        }));
-        layer.extend(menu_layer);
-    } else {
-        layer.push(bar);
-    }
-
-    el().key("app-menu-bar-spacer")
-        .w_full()
-        .h(MENU_BAR_HEIGHT)
-        .fill(c.bg_deep)
-        .inert()
+        .child(bar)
 }
 
 fn push_menu_node(menu: Menu, node: MenuNode, open_submenu: Option<&'static str>) -> Menu {
@@ -245,7 +206,7 @@ pub fn build_about_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     Button::new("GitHub")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Regular)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             platform::dispatch_action(
                                 s,
                                 Action::OpenExternalUrl("https://github.com/rselbach/TableBricks"),

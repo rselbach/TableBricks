@@ -1,15 +1,15 @@
 use std::borrow::Cow;
 
 use rune::{
-    Align, Color, Cx, El, Key, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col, el, icon, rich,
-    row, spacer, text, text_input,
+    Align, ClipboardOffer, Color, Cx, El, Key, KeyEvent, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col,
+    el, icon, rich, row, spacer, text, text_input,
 };
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, Divider, IconButton, IconButtonVariant, Kit, MenuItem, Placement,
-    SegmentedControl, Select, SelectAppearance, SortDir, Spinner, TabStrip, Table, TableColumn, TextInput,
-    context_menu, popover, scrim,
+    ScrollBarStyle, SegmentedControl, Select, SelectAppearance, SortDir, Spinner, TabStrip, Table, TableColumn,
+    TextInput, context_menu, popover, scrim,
 };
 use tb_core::engine::encode_hex;
 use tb_core::{
@@ -24,7 +24,7 @@ use crate::state::{
     ActiveCellEdit, AppState, FkPeekState, GridRows, GridSelection, RowKey, SessionState, TabContent,
     TableTabState, TableViewMode, parse_tab_id,
 };
-use crate::views::table_scroll::wrap_table_hscroll;
+use crate::views::table_scroll::attach_table_hscroll_shim;
 use crate::views::{empty_cta, format_bytes, pill_badge};
 
 pub fn build_tab_bar(session: &SessionState, k: &Kit, cx: &Cx<AppState>) -> El {
@@ -93,7 +93,7 @@ pub fn build_tab_bar(session: &SessionState, k: &Kit, cx: &Cx<AppState>) -> El {
         .label("New SQL query")
         .help("New SQL query")
         .shortcut("mod+t")
-        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
         .build(k)
         .key("tab-bar-new-query-btn");
 
@@ -541,11 +541,9 @@ fn build_data_grid(
         table = table.column(column);
     }
 
-    let data_hscroll = tab.data_hscroll.clone();
     let can_insert = !tab.committing && tab.can_edit_table(session.profile.safety).is_ok();
     let mut built = table
         .row(move |s: &AppState, visual_idx, r| {
-            let r = data_hscroll.attach_row(r);
             let Some(tab) = s.active_session().and_then(SessionState::active_table_tab) else {
                 return r;
             };
@@ -667,7 +665,7 @@ fn build_data_grid(
             };
 
             let right_aligned = is_numeric_udt(&col_meta.udt_name);
-            let mut inner = row().w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
+            let mut inner = row().role("none").w_full().h(22.0).min_w(0.0).gap(4.0).center_y();
             if right_aligned {
                 inner = inner.child(spacer()).child(display_el);
             } else {
@@ -691,7 +689,7 @@ fn build_data_grid(
             let anchor_for_cell = anchor_key.clone();
 
             inner = inner
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if platform::is_primary_mod(tx.mods()) && !fk_for_press.is_empty() {
                         if fk_for_press.len() == 1 {
                             let (ref fk, ref comps) = fk_for_press[0];
@@ -703,7 +701,7 @@ fn build_data_grid(
                         s.select_table_cell(row_key, col_idx);
                     }
                 })
-                .on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.begin_cell_edit(row_key, col_idx, tx);
                 });
 
@@ -725,7 +723,7 @@ fn build_data_grid(
                     .fill(null_bg)
                     .border(0.5, null_border)
                     .hover(hover_bg)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if platform::is_primary_mod(tx.mods()) && col_fks.len() == 1 {
                             let (ref fk, ref comps) = col_fks[0];
                             s.jump_to_foreign_key(fk.clone(), comps.clone(), tx);
@@ -743,6 +741,7 @@ fn build_data_grid(
         .scroll_wide(true)
         .virtual_columns(true)
         .frozen_columns(1)
+        .scroll_bar_styled(ScrollBarStyle::from_kit(k).always_visible())
         .name(format!("{}.{} rows", tab.schema, tab.object_name))
         .on_sort(|s: &mut AppState, col_id, dir, _| {
             if col_id != "#" {
@@ -770,7 +769,7 @@ fn build_data_grid(
         });
 
     if can_insert {
-        built = built.on_double_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        built = built.on_double_press(move |s: &mut AppState, tx: &mut Tx| {
             let Some(point) = tx.press_point() else {
                 return;
             };
@@ -822,14 +821,7 @@ fn build_data_grid(
     } else {
         built
     };
-    let grid_host = wrap_table_hscroll(
-        &format!("tb-data-{}", tab.tab_id.get()),
-        &tab.data_hscroll,
-        grid_host,
-        tab.visual_row_count() > 0,
-        cx,
-        k,
-    );
+    let grid_host = attach_table_hscroll_shim(&format!("tb-data-{}", tab.tab_id.get()), grid_host, cx);
 
     let visible_anchor = anchor_rect.filter(|&[ax, ay, aw, ah]| {
         grid_rect.is_none_or(|[gx, gy, gw, gh]| {
@@ -1048,11 +1040,17 @@ fn build_row_context_menu(
 
     menu.separator()
         .item(MenuItem::new("Copy Row as JSON").on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
-            tx.copy(json_text.clone());
+            let offer = ClipboardOffer::new()
+                .mime("application/json", json_text.as_bytes().to_vec())
+                .text(json_text.clone());
+            tx.copy_formats(offer);
             s.set_notice("Copied row as JSON", false);
         }))
         .item(MenuItem::new("Copy Row as SQL INSERT").on_select_tx(move |s: &mut AppState, tx: &mut Tx| {
-            tx.copy(insert_text.clone());
+            let offer = ClipboardOffer::new()
+                .mime("application/sql", insert_text.as_bytes().to_vec())
+                .text(insert_text.clone());
+            tx.copy_formats(offer);
             s.set_notice("Copied row as SQL INSERT", false);
         }))
         .separator()
@@ -1205,7 +1203,7 @@ pub(crate) fn mount_fk_peek_popover(engine: DbEngine, peek: &FkPeekState, k: &Ki
                     Button::new("Open in Tab →")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.jump_to_foreign_key(fk_jump.clone(), comps_jump.clone(), tx);
                         })
                         .build(k)
@@ -1413,7 +1411,6 @@ fn build_structure_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppS
     let faint = c.text_faint;
 
     let header_h = rune_kit::TableStyle::from_kit(k).header_height;
-    let struct_hscroll = tab.structure_hscroll.clone();
     let columns_table = Table::new(
         |s: &AppState| s.active_structure_table(),
         |s: &mut AppState| s.active_structure_table_mut(),
@@ -1439,7 +1436,6 @@ fn build_structure_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppS
     .column(TableColumn::new("default", "Default").width(148.0).min(96.0).max(320.0))
     .column(TableColumn::new("keys", "Constraints / FK").width(172.0).min(100.0).max(360.0))
     .column(TableColumn::new("comment", "Comment").flex(1.0).min(140.0))
-    .row(move |_, _, r| struct_hscroll.attach_row(r))
     .cell(move |s: &AppState, row_idx, col_id| {
         let Some(st) = s
             .active_session()
@@ -1473,6 +1469,7 @@ fn build_structure_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppS
     })
     .zebra(true)
     .scroll_wide(true)
+    .scroll_bar_styled(ScrollBarStyle::from_kit(k).always_visible())
     .name("Table columns structure")
     .build(s, k)
     .w_full()
@@ -1483,14 +1480,7 @@ fn build_structure_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppS
             open_table_space_menu(s, PointerPress { x: ev.window_x, y: ev.window_y });
         }
     });
-    let columns_table = wrap_table_hscroll(
-        &format!("tb-struct-{}", tab.tab_id.get()),
-        &tab.structure_hscroll,
-        columns_table,
-        !structure.columns.is_empty(),
-        cx,
-        k,
-    );
+    let columns_table = attach_table_hscroll_shim(&format!("tb-struct-{}", tab.tab_id.get()), columns_table, cx);
 
     let ddl_section = build_ddl_section(tab, structure, k);
 
@@ -1552,7 +1542,7 @@ fn build_ddl_section(tab: &TableTabState, structure: &TableStructure, k: &Kit) -
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Mini)
                 .icon(&icons::COPY)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     tx.copy(ddl_for_copy.clone());
                     s.set_notice("Copied DDL to clipboard", false);
                 })
@@ -1562,7 +1552,7 @@ fn build_ddl_section(tab: &TableTabState, structure: &TableStructure, k: &Kit) -
     let mut section = col().key("structure-ddl-section").w_full().child(header);
     if tab.ddl_expanded {
         let syntax_theme = SyntaxTheme::from_kit(k);
-        let highlights = syntax::highlight(Some("sql"), &structure.stats.ddl);
+        let highlights = syntax::Highlighter::builtin().highlight(Some("sql"), &structure.stats.ddl);
         let spans = syntax_theme.spans(&highlights, 0);
         let scroll_body = k
             .scroll_bar(
@@ -1649,7 +1639,6 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
     let warn_fg = c.warning.fg;
     let accent = c.text_accent;
     let muted = c.text_muted;
-    let idx_hscroll = tab.indexes_hscroll.clone();
 
     let built = Table::new(
         |s: &AppState| s.active_indexes_table(),
@@ -1674,7 +1663,6 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
             .align(Align::End),
     )
     .column(TableColumn::new("definition", "Definition").flex(1.0).min(300.0))
-    .row(move |_, _, r| idx_hscroll.attach_row(r))
     .cell(move |s: &AppState, row_idx, col_id| {
         let Some(idx) = s
             .active_session()
@@ -1705,6 +1693,7 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
     })
     .zebra(true)
     .scroll_wide(true)
+    .scroll_bar_styled(ScrollBarStyle::from_kit(k).always_visible())
     .name("Table indexes")
     .build(s, k)
     .w_full()
@@ -1716,14 +1705,7 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
         }
     });
 
-    wrap_table_hscroll(
-        &format!("tb-idx-{}", tab.tab_id.get()),
-        &tab.indexes_hscroll,
-        built,
-        !structure.indexes.is_empty(),
-        cx,
-        k,
-    )
+    attach_table_hscroll_shim(&format!("tb-idx-{}", tab.tab_id.get()), built, cx)
 }
 
 fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -1733,6 +1715,7 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
         .label("Table sub-view")
         .as_tabs()
         .fit()
+        .scrolls(false)
         .on_pick(|s: &mut AppState, idx, _| {
             s.set_active_tab_view_mode(TableViewMode::from_index(idx));
         })
@@ -1782,7 +1765,7 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
                     .control_size(ControlSize::Mini)
                     .icon(&icons::PLUS)
                     .disabled(!can_edit)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.insert_staged_row(tx);
                     })
                     .build(k)
@@ -1807,7 +1790,7 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
                     .help("Export table page")
                     .shortcut("mod+e")
                     .disabled(!can_export)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.open_export_modal_for_active_tab(tx);
                     })
                     .build(k)

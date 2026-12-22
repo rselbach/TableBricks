@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use chrono::Local;
 use indexmap::IndexMap;
-use rune::{ColorScheme, FileDialogOptions, KeyEvent, PointerPress, PopupMenuRequest, TextEdit, Tx};
+use rune::{
+    ClipboardOffer, ColorScheme, FileDialogOptions, KeyEvent, PointerPress, PopupMenuRequest, QuitReason, QuitResponse,
+    TextEdit, Tx,
+};
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::shell::TabDragState;
 use rune_kit::{PaneState, SortDir, TableState};
@@ -31,7 +34,6 @@ use tb_core::sql::{
 use tb_update::{UpdateFailure, UpdateStatus};
 
 use crate::update::{UpdateBridge, UpdateHostEvent, UpdateUiState, manual_check_notice};
-use crate::views::table_scroll::TableHScroll;
 use crate::worker::{WorkerBridge, WorkerCmd, WorkerEvent};
 
 pub const STATUS_NOTICE_DURATION_SECS: f64 = 4.0;
@@ -57,6 +59,7 @@ pub struct StatusNotice {
     pub is_error: bool,
     pub hovered: bool,
     pub timer: StatusNoticeTimer,
+    pub reveal_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,12 +497,13 @@ pub enum OverlayState {
     DeleteConfirm(ConnectionId),
     Settings,
     About,
+    QuitConfirm,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingMenuKey {
     pub event: KeyEvent,
-    pub ready: bool,
+    pub queued_at: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -535,7 +539,7 @@ impl MenuBarState {
         self.close();
         if let Some(key) = self.restore_focus.take() {
             tx.focus(key, false);
-            self.pending_key = Some(PendingMenuKey { event, ready: false });
+            self.pending_key = Some(PendingMenuKey { event, queued_at: None });
             tx.wake_after(Duration::ZERO);
         } else {
             tx.send_key(event);
@@ -897,11 +901,8 @@ pub struct TableTabState {
     pub structure: Option<TableStructure>,
     pub structure_error: Option<String>,
     pub data_table: TableState,
-    pub data_hscroll: TableHScroll,
     pub structure_table: TableState,
-    pub structure_hscroll: TableHScroll,
     pub indexes_table: TableState,
-    pub indexes_hscroll: TableHScroll,
     pub selection: GridSelection,
     pub editing_cell: Option<ActiveCellEdit>,
     pub row_menu: Option<(RowKey, PointerPress)>,
@@ -958,11 +959,8 @@ impl TableTabState {
             structure: None,
             structure_error: None,
             data_table: TableState::new().key(format!("tb-data-{tid}")),
-            data_hscroll: TableHScroll::default(),
             structure_table: TableState::new().key(format!("tb-struct-{tid}")),
-            structure_hscroll: TableHScroll::default(),
             indexes_table: TableState::new().key(format!("tb-idx-{tid}")),
-            indexes_hscroll: TableHScroll::default(),
             selection: GridSelection::None,
             editing_cell: None,
             row_menu: None,
@@ -1195,7 +1193,6 @@ pub struct QueryResultTabState {
     pub pending_statement: Option<QueryStatementResult>,
     pub table_key: String,
     pub table: TableState,
-    pub hscroll: TableHScroll,
     pub selection: GridSelection,
     pub editing_cell: Option<ActiveCellEdit>,
     pub row_menu: Option<(RowKey, PointerPress)>,
@@ -1225,7 +1222,6 @@ impl QueryResultTabState {
             pending_statement: None,
             table: TableState::new().key(table_key.clone()),
             table_key,
-            hscroll: TableHScroll::default(),
             selection: GridSelection::None,
             editing_cell: None,
             row_menu: None,
@@ -3080,6 +3076,7 @@ impl AppState {
     pub fn browse_sqlite_file(&mut self, tx: &mut Tx) {
         let mut options = FileDialogOptions {
             title: "Choose SQLite Database File".to_owned(),
+            confirm_label: Some("Open".to_owned()),
             ..Default::default()
         }
         .filter("SQLite Database", &["db", "sqlite", "sqlite3", "db3"]);
@@ -4925,7 +4922,7 @@ impl AppState {
         session.active_tab = Some(tab_id);
         let editor_key = format!("sql-editor-{}", tab_id.get());
         self.sync_window_title(tx);
-        tx.focus_when_shown(editor_key, true);
+        tx.focus_when_shown_in(editor_key, "input", true);
     }
 
     pub fn insert_newline_in_active_query_editor(&mut self) {
@@ -5879,7 +5876,15 @@ impl AppState {
         );
         let row_count = modal.rows.len();
         let label = modal.format.label();
-        tx.copy(content);
+        let mime = match modal.format {
+            ExportFormat::Csv => "text/csv",
+            ExportFormat::Json => "application/json",
+            ExportFormat::SqlInsert => "application/sql",
+        };
+        let offer = ClipboardOffer::new()
+            .mime(mime, content.as_bytes().to_vec())
+            .text(content);
+        tx.copy_formats(offer);
         self.overlay = OverlayState::None;
         self.set_notice(format!("Copied {row_count} rows as {label}"), false);
     }
@@ -5901,6 +5906,7 @@ impl AppState {
         let options = FileDialogOptions {
             title: format!("Export as {}", modal.format.label()),
             file_name: Some(filename),
+            confirm_label: Some("Export".to_owned()),
             ..Default::default()
         }
         .filter(modal.format.filter_name(), &[modal.format.extension()]);
@@ -5909,7 +5915,10 @@ impl AppState {
             Ok(Some(path)) => match atomic_write_bytes(&path, content.as_bytes()) {
                 Ok(()) => {
                     s.overlay = OverlayState::None;
-                    s.set_notice(format!("Exported {row_count} rows to {}", path.display()), false);
+                    s.set_notice_with_reveal(
+                        format!("Exported {row_count} rows to {}", path.display()),
+                        path,
+                    );
                 }
                 Err(err) => {
                     s.set_notice(format!("Failed to write export file: {err}"), true);
@@ -6540,7 +6549,7 @@ impl AppState {
         });
         if let Some(tab_id) = existing_tab {
             self.activate_tab(tab_id, tx);
-            tx.focus_when_shown(format!("sql-editor-{}", tab_id.get()), true);
+            tx.focus_when_shown_in(format!("sql-editor-{}", tab_id.get()), "input", true);
             return;
         }
         let tab_id = self.alloc_tab_id();
@@ -6554,7 +6563,7 @@ impl AppState {
         session.tabs.push(tab);
         session.active_tab = Some(tab_id);
         self.sync_window_title(tx);
-        tx.focus_when_shown(format!("sql-editor-{}", tab_id.get()), true);
+        tx.focus_when_shown_in(format!("sql-editor-{}", tab_id.get()), "input", true);
     }
 
     pub fn open_history_entry(&mut self, entry_id: i64, tx: &mut Tx) {
@@ -6575,7 +6584,7 @@ impl AppState {
         session.tabs.push(tab);
         session.active_tab = Some(tab_id);
         self.sync_window_title(tx);
-        tx.focus_when_shown(format!("sql-editor-{}", tab_id.get()), true);
+        tx.focus_when_shown_in(format!("sql-editor-{}", tab_id.get()), "input", true);
     }
 
     pub fn delete_saved_query(&mut self, id: SavedQueryId) {
@@ -8239,6 +8248,14 @@ impl AppState {
     }
 
     pub fn set_notice(&mut self, message: impl Into<String>, is_error: bool) {
+        self.set_notice_inner(message.into(), is_error, None);
+    }
+
+    pub fn set_notice_with_reveal(&mut self, message: impl Into<String>, path: PathBuf) {
+        self.set_notice_inner(message.into(), false, Some(path));
+    }
+
+    fn set_notice_inner(&mut self, message: String, is_error: bool, reveal_path: Option<PathBuf>) {
         let was_hovered = self.status_notice.as_ref().is_some_and(|n| n.hovered);
         let duration = if is_error {
             STATUS_NOTICE_ERROR_DURATION_SECS
@@ -8251,10 +8268,11 @@ impl AppState {
             StatusNoticeTimer::Pending { duration }
         };
         self.status_notice = Some(StatusNotice {
-            message: message.into(),
+            message,
             is_error,
             hovered: was_hovered,
             timer,
+            reveal_path,
         });
     }
 
@@ -8459,14 +8477,23 @@ impl AppState {
         }
     }
 
-    fn tick_pending_menu_key(&mut self, tx: &mut Tx) -> bool {
+    fn tick_pending_menu_key(&mut self, now: f64, tx: &mut Tx) -> bool {
         let Some(pending) = self.menu_bar.pending_key.as_mut() else {
             return false;
         };
-        if !pending.ready {
-            pending.ready = true;
-            tx.wake_after(Duration::ZERO);
-            return false;
+        // Wait for the clock to advance past the frame that closed the menu and restored focus;
+        // Rune's same-clock `AppSpec::poll` follow-up rounds run before view commit.
+        match pending.queued_at {
+            None => {
+                pending.queued_at = Some(now);
+                tx.wake_after(Duration::ZERO);
+                return false;
+            }
+            Some(queued_at) if now <= queued_at => {
+                tx.wake_after(Duration::ZERO);
+                return false;
+            }
+            Some(_) => {}
         }
         if let Some(pending) = self.menu_bar.pending_key.take() {
             tx.send_key(pending.event);
@@ -8477,7 +8504,7 @@ impl AppState {
 
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.apply_worker_events(tx);
-        changed |= self.tick_pending_menu_key(tx);
+        changed |= self.tick_pending_menu_key(now, tx);
         changed |= self.tick_status_notice(now, tx);
         changed
     }
@@ -8549,6 +8576,26 @@ impl AppState {
         self.sessions
             .values()
             .any(SessionState::has_staged_edits_or_committing)
+    }
+
+    pub fn handle_quit_request(&mut self, reason: QuitReason, _tx: &mut Tx) -> QuitResponse {
+        if reason == QuitReason::SessionEnd || !self.has_uncommitted_staged_edits() {
+            return QuitResponse::Quit;
+        }
+        self.overlay = OverlayState::QuitConfirm;
+        QuitResponse::Defer
+    }
+
+    pub fn confirm_quit(&mut self, tx: &mut Tx) {
+        self.overlay = OverlayState::None;
+        tx.quit();
+    }
+
+    pub fn cancel_quit(&mut self, tx: &mut Tx) {
+        if matches!(self.overlay, OverlayState::QuitConfirm) {
+            self.overlay = OverlayState::None;
+        }
+        tx.cancel_quit();
     }
 
     pub fn sync_window_title(&self, tx: &mut Tx) {
