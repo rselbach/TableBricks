@@ -6174,6 +6174,10 @@ impl AppState {
                     self.set_notice("Active statement has no tabular result to export", false);
                     return true;
                 }
+                if res.statement.columns.is_empty() {
+                    self.set_notice("No columns available to export", false);
+                    return true;
+                }
                 let (schema, table_name) = match res.edit_target() {
                     Some(t) => (Some(t.schema.clone()), t.table.clone()),
                     None => (None, "query_result".to_owned()),

@@ -769,6 +769,7 @@ fn explain_parser_computes_exclusive_metrics_and_skew() {
 
     let qres = QueryStatementResult {
         sql: "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM public.students".to_owned(),
+        has_result_set: true,
         columns: vec![ColumnMeta {
             name: "QUERY PLAN".to_owned(),
             data_type: "json".to_owned(),
@@ -1761,6 +1762,7 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
 
     let mysql_json_res = QueryStatementResult {
         sql: "EXPLAIN FORMAT=JSON SELECT * FROM students".to_owned(),
+        has_result_set: true,
         columns: vec![text_col("EXPLAIN")],
         rows: vec![vec![CellValue::Text(mysql_json.to_owned())]],
         raw_rows: Vec::new(),
@@ -1776,6 +1778,7 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
 
     let mysql_analyze_res = QueryStatementResult {
         sql: "EXPLAIN ANALYZE SELECT * FROM students".to_owned(),
+        has_result_set: true,
         columns: vec![text_col("EXPLAIN")],
         rows: vec![vec![CellValue::Text(analyze_tree.to_owned())]],
         raw_rows: Vec::new(),
@@ -1792,6 +1795,7 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
 
     let sqlite_res = QueryStatementResult {
         sql: "EXPLAIN QUERY PLAN SELECT * FROM students".to_owned(),
+        has_result_set: true,
         columns: vec![
             text_col("id"),
             text_col("parent"),
@@ -1819,6 +1823,7 @@ fn explain_parsers_handle_mysql_json_analyze_tree_sqlite_plan_and_result_extract
 
     let normal_res = QueryStatementResult {
         sql: "SELECT full_name FROM students".to_owned(),
+        has_result_set: true,
         columns: vec![text_col("full_name")],
         rows: vec![vec![CellValue::Text("Troy Barnes".to_owned())]],
         raw_rows: Vec::new(),
@@ -7547,4 +7552,48 @@ fn staged_changes_with_sources_maps_aliases_skips_computed_and_checks_composite_
             missing_columns: vec!["campus_id".to_owned()],
         }
     );
+}
+
+#[test]
+fn zero_column_result_set_is_tabular_and_never_reports_rows_affected() {
+    let zero_col = QueryStatementResult {
+        sql: "SELECT FROM people.students WHERE id IN (SELECT student_id FROM people.club_memberships WHERE club_id = 31)".to_owned(),
+        has_result_set: true,
+        columns: Vec::new(),
+        rows: vec![Vec::new(); 30],
+        raw_rows: vec![Vec::new(); 30],
+        edit_target: None,
+        rows_affected: None,
+        truncated: false,
+        total_rows_seen: 30,
+        elapsed_ms: 1,
+        error: None,
+    };
+    assert!(zero_col.is_tabular());
+    assert_eq!(zero_col.summary_label(), "30 rows · 1 ms");
+
+    let zero_col_empty = QueryStatementResult {
+        rows: Vec::new(),
+        raw_rows: Vec::new(),
+        total_rows_seen: 0,
+        ..zero_col
+    };
+    assert!(zero_col_empty.is_tabular());
+    assert_eq!(zero_col_empty.summary_label(), "0 rows · 1 ms");
+
+    let dml = QueryStatementResult {
+        sql: "UPDATE people.students SET active = true".to_owned(),
+        has_result_set: false,
+        columns: Vec::new(),
+        rows: Vec::new(),
+        raw_rows: Vec::new(),
+        edit_target: None,
+        rows_affected: Some(30),
+        truncated: false,
+        total_rows_seen: 0,
+        elapsed_ms: 2,
+        error: None,
+    };
+    assert!(!dml.is_tabular());
+    assert_eq!(dml.summary_label(), "30 rows affected · 2 ms");
 }

@@ -391,7 +391,43 @@ fn live_postgres_introspection_data_grid_and_structure_roundtrip() {
             .await
             .expect("execute DML update");
         assert!(!dml.results[0].is_tabular());
+        assert!(!dml.results[0].has_result_set);
         assert_eq!(dml.results[0].rows_affected, Some(1));
+
+        let (zero_col_batch, _) = session
+            .execute_sql(
+                &[
+                    "SELECT FROM public.students WHERE student_id IN (SELECT student_id FROM public.students)".to_owned(),
+                    "SELECT FROM public.students WHERE false".to_owned(),
+                ],
+                None,
+            )
+            .await
+            .expect("execute zero-column SELECT statements");
+        assert_eq!(zero_col_batch.results.len(), 2);
+        assert!(zero_col_batch.results[0].has_result_set);
+        assert!(zero_col_batch.results[0].is_tabular());
+        assert!(zero_col_batch.results[0].columns.is_empty());
+        assert_eq!(zero_col_batch.results[0].rows.len(), 4);
+        assert_eq!(zero_col_batch.results[0].total_rows_seen, 4);
+        assert_eq!(zero_col_batch.results[0].rows_affected, None);
+        assert!(zero_col_batch.results[1].has_result_set);
+        assert!(zero_col_batch.results[1].is_tabular());
+        assert!(zero_col_batch.results[1].columns.is_empty());
+        assert!(zero_col_batch.results[1].rows.is_empty());
+        assert_eq!(zero_col_batch.results[1].rows_affected, None);
+
+        let (zero_col_limited, _) = session
+            .execute_sql(&["SELECT FROM public.students".to_owned()], Some(2))
+            .await
+            .expect("execute row-limited zero-column SELECT");
+        assert!(zero_col_limited.results[0].has_result_set);
+        assert!(zero_col_limited.results[0].is_tabular());
+        assert!(zero_col_limited.results[0].columns.is_empty());
+        assert_eq!(zero_col_limited.results[0].rows.len(), 2);
+        assert_eq!(zero_col_limited.results[0].total_rows_seen, 4);
+        assert!(zero_col_limited.results[0].truncated);
+        assert_eq!(zero_col_limited.results[0].rows_affected, None);
 
         let (bad_batch, _) = session
             .execute_sql(

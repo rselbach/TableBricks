@@ -1068,6 +1068,7 @@ mod tests {
 
         let sl_res = QueryStatementResult {
             sql: "EXPLAIN QUERY PLAN SELECT * FROM students".to_owned(),
+            has_result_set: true,
             columns: ["id", "parent", "notused", "detail"]
                 .into_iter()
                 .map(|n| ColumnMeta {

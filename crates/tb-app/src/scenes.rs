@@ -490,6 +490,7 @@ fn scene_workspace_sql_editor_dark(s: &mut AppState) {
         0,
         QueryStatementResult {
             sql: "SELECT student_id, id, full_name, email, enrolled, gpa, profile, created_at, group_id FROM public.students WHERE enrolled = true ORDER BY student_id".to_owned(),
+            has_result_set: true,
             columns: cols,
             rows: enrolled_rows,
             raw_rows: Vec::new(),
@@ -509,6 +510,7 @@ fn scene_workspace_sql_editor_dark(s: &mut AppState) {
         1,
         QueryStatementResult {
             sql: "SELECT COUNT(*) AS active_students FROM public.students WHERE enrolled = true".to_owned(),
+            has_result_set: true,
             columns: vec![ColumnMeta {
                 name: "active_students".to_owned(),
                 data_type: "bigint".to_owned(),
@@ -579,6 +581,7 @@ fn scene_workspace_sql_saved_queries(s: &mut AppState) {
         0,
         QueryStatementResult {
             sql: saved_sql,
+            has_result_set: false,
             columns: Vec::new(),
             rows: Vec::new(),
             raw_rows: Vec::new(),

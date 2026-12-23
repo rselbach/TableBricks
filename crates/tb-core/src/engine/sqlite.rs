@@ -315,8 +315,10 @@ impl SqliteSession {
                             duration_ms: elapsed_ms,
                             error: None,
                         });
+                        let has_result_set = !stmt_outcome.columns.is_empty();
                         results.push(QueryStatementResult {
                             sql: stmt_sql.to_owned(),
+                            has_result_set,
                             columns: stmt_outcome.columns,
                             rows: stmt_outcome.rows,
                             raw_rows: stmt_outcome.raw_rows,
@@ -341,6 +343,7 @@ impl SqliteSession {
                         });
                         results.push(QueryStatementResult {
                             sql: stmt_sql.to_owned(),
+                            has_result_set: false,
                             columns: Vec::new(),
                             rows: Vec::new(),
                             raw_rows: Vec::new(),

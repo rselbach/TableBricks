@@ -2238,6 +2238,7 @@ impl MysqlSession {
                                 });
                                 results.push(QueryStatementResult {
                                     sql: err_sql,
+                                    has_result_set: false,
                                     columns: Vec::new(),
                                     rows: Vec::new(),
                                     raw_rows: Vec::new(),
@@ -2265,6 +2266,7 @@ impl MysqlSession {
                             });
                             results.push(QueryStatementResult {
                                 sql: stmt.to_owned(),
+                                has_result_set: false,
                                 columns: Vec::new(),
                                 rows: Vec::new(),
                                 raw_rows: Vec::new(),
@@ -2289,6 +2291,7 @@ impl MysqlSession {
                             });
                             results.push(QueryStatementResult {
                                 sql: stmt.to_owned(),
+                                has_result_set: false,
                                 columns: Vec::new(),
                                 rows: Vec::new(),
                                 raw_rows: Vec::new(),
@@ -2336,6 +2339,7 @@ impl MysqlSession {
                             });
                             results.push(QueryStatementResult {
                                 sql: stmt.to_owned(),
+                                has_result_set: false,
                                 columns: Vec::new(),
                                 rows: Vec::new(),
                                 raw_rows: Vec::new(),
@@ -2437,6 +2441,7 @@ impl MysqlSession {
                             });
                             results.push(QueryStatementResult {
                                 sql: stmt.to_owned(),
+                                has_result_set: false,
                                 columns: Vec::new(),
                                 rows: Vec::new(),
                                 raw_rows: Vec::new(),
@@ -2483,8 +2488,10 @@ impl MysqlSession {
                             duration_ms: elapsed_ms,
                             error: None,
                         });
+                        let has_result_set = !columns.is_empty();
                         results.push(QueryStatementResult {
                             sql: stmt.to_owned(),
+                            has_result_set,
                             columns,
                             rows,
                             raw_rows,
@@ -2549,6 +2556,7 @@ impl MysqlSession {
                         });
                         results.push(QueryStatementResult {
                             sql: stmt.to_owned(),
+                            has_result_set: false,
                             columns: Vec::new(),
                             rows: Vec::new(),
                             raw_rows: Vec::new(),

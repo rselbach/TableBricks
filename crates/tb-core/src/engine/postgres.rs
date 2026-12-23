@@ -2134,6 +2134,7 @@ impl PostgresSession {
                         });
                         results.push(QueryStatementResult {
                             sql: stmt.to_owned(),
+                            has_result_set: false,
                             columns: Vec::new(),
                             rows: Vec::new(),
                             raw_rows: Vec::new(),
@@ -2183,6 +2184,7 @@ impl PostgresSession {
                             });
                             results.push(QueryStatementResult {
                                 sql: stmt.to_owned(),
+                                has_result_set: false,
                                 columns: Vec::new(),
                                 rows: Vec::new(),
                                 raw_rows: Vec::new(),
@@ -2221,6 +2223,7 @@ impl PostgresSession {
                         });
                         results.push(QueryStatementResult {
                             sql: stmt.to_owned(),
+                            has_result_set: false,
                             columns: Vec::new(),
                             rows: Vec::new(),
                             raw_rows: Vec::new(),
@@ -2239,6 +2242,7 @@ impl PostgresSession {
                 let stream_res = self.client.simple_query_raw(stmt).await;
                 let stream_result = match stream_res {
                     Ok(stream) => {
+                        let mut has_result_set = false;
                         let mut columns: Vec<ColumnMeta> = Vec::new();
                         let mut rows: Vec<Vec<CellValue>> = Vec::new();
                         let mut raw_rows: Vec<Vec<RawCellValue>> = Vec::new();
@@ -2251,6 +2255,7 @@ impl PostgresSession {
                         while let Some(item) = next_simple_query_msg(stream.as_mut()).await {
                             match item {
                                 Ok(SimpleQueryMessage::RowDescription(desc)) => {
+                                    has_result_set = true;
                                     columns = desc
                                         .iter()
                                         .enumerate()
@@ -2314,7 +2319,18 @@ impl PostgresSession {
 
                         match stream_err {
                             Some(pg_err) => Err(pg_err),
-                            None => Ok((columns, rows, raw_rows, rows_affected, truncated, total_rows_seen)),
+                            None => {
+                                let rows_affected = if has_result_set { None } else { rows_affected };
+                                Ok((
+                                    has_result_set,
+                                    columns,
+                                    rows,
+                                    raw_rows,
+                                    rows_affected,
+                                    truncated,
+                                    total_rows_seen,
+                                ))
+                            }
                         }
                     }
                     Err(pg_err) => Err(pg_err),
@@ -2324,7 +2340,7 @@ impl PostgresSession {
                 }
 
                 match stream_result {
-                    Ok((mut columns, rows, raw_rows, rows_affected, truncated, total_rows_seen)) => {
+                    Ok((has_result_set, mut columns, rows, raw_rows, rows_affected, truncated, total_rows_seen)) => {
                         let after_scs = self.sync_standard_conforming_strings().await;
                         self.record_pg_stmt_success(stmt, live_scs, after_scs);
                         if let Some(ref mut tracker) = expected_tracker {
@@ -2350,6 +2366,7 @@ impl PostgresSession {
                         });
                         results.push(QueryStatementResult {
                             sql: stmt.to_owned(),
+                            has_result_set,
                             columns,
                             rows,
                             raw_rows,
@@ -2381,6 +2398,7 @@ impl PostgresSession {
                         });
                         results.push(QueryStatementResult {
                             sql: stmt.to_owned(),
+                            has_result_set: false,
                             columns: Vec::new(),
                             rows: Vec::new(),
                             raw_rows: Vec::new(),

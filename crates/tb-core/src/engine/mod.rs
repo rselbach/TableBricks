@@ -845,6 +845,7 @@ impl QueryEditTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueryStatementResult {
     pub sql: String,
+    pub has_result_set: bool,
     pub columns: Vec<ColumnMeta>,
     pub rows: Vec<Vec<CellValue>>,
     pub raw_rows: Vec<Vec<RawCellValue>>,
@@ -858,7 +859,7 @@ pub struct QueryStatementResult {
 
 impl QueryStatementResult {
     pub fn is_tabular(&self) -> bool {
-        !self.columns.is_empty()
+        self.has_result_set || !self.columns.is_empty()
     }
 
     pub fn raw_row(&self, idx: usize) -> Option<&[RawCellValue]> {

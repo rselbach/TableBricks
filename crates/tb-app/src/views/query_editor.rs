@@ -651,13 +651,26 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
                 k,
             ));
         } else if res.statement.is_tabular() && res.statement.error.is_none() {
+            let summary = if res.statement.columns.is_empty() {
+                if res.statement.rows.len() == 1 {
+                    format!("1 row · 0 columns · {} ms", res.statement.elapsed_ms)
+                } else {
+                    format!("{} rows · 0 columns · {} ms", res.statement.rows.len(), res.statement.elapsed_ms)
+                }
+            } else {
+                format!("{} rows · {} ms", res.statement.rows.len(), res.statement.elapsed_ms)
+            };
             summary_row = summary_row.child(
-                text(format!("{} rows · {} ms", res.statement.rows.len(), res.statement.elapsed_ms))
+                text(summary)
                     .font(k.ty.small)
                     .color(c.text_muted),
             );
         }
-        if res.statement.is_tabular() && res.statement.error.is_none() && !res.statement.rows.is_empty() {
+        if res.statement.is_tabular()
+            && res.statement.error.is_none()
+            && !res.statement.columns.is_empty()
+            && !res.statement.rows.is_empty()
+        {
             summary_row = summary_row.child(
                 Button::new("Export")
                     .variant(ButtonVariant::Ghost)
@@ -707,7 +720,7 @@ fn build_result_grid(
 ) -> El {
     let c = &k.c;
     if res.statement.columns.is_empty() {
-        return build_dml_card(res, k);
+        return build_zero_column_result(res, k);
     }
 
     let null_bg = c.layer_02;
@@ -1276,6 +1289,37 @@ fn build_query_row_context_menu(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+}
+
+fn build_zero_column_result(res: &QueryResultTabState, k: &Kit) -> El {
+    let c = &k.c;
+    let headline = if res.statement.truncated {
+        format!(
+            "Query returned {} of {} rows with 0 columns",
+            res.statement.rows.len(),
+            res.statement.total_rows_seen
+        )
+    } else if res.statement.rows.len() == 1 {
+        "Query returned 1 row with 0 columns".to_owned()
+    } else {
+        format!("Query returned {} rows with 0 columns", res.statement.rows.len())
+    };
+
+    col()
+        .key("query-zero-columns")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(6.0)
+        .padding(24.0)
+        .child(text(headline).font(k.ty.body_medium).color(c.text_base))
+        .child(
+            text("No columns were returned for this result set. Check your SELECT list if you expected column values.")
+                .font(k.ty.ui_compact)
+                .color(c.text_muted)
+                .wrap(),
+        )
 }
 
 fn build_dml_card(res: &QueryResultTabState, k: &Kit) -> El {

@@ -3202,6 +3202,7 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
             .expect("query tab");
         q.replace_results(vec![QueryStatementResult {
             sql: "SELECT * FROM public.greendale_roster WHERE student_id = 1422876;".to_owned(),
+            has_result_set: true,
             columns: wide_greendale_columns(),
             rows: single_row,
             raw_rows: Vec::new(),
@@ -3250,6 +3251,7 @@ fn sql_results_single_row_and_zero_row_wide_results_scroll_horizontally() {
             .expect("query tab");
         q.replace_results(vec![QueryStatementResult {
             sql: "SELECT * FROM public.greendale_roster WHERE false;".to_owned(),
+            has_result_set: true,
             columns: wide_greendale_columns(),
             rows: Vec::new(),
             raw_rows: Vec::new(),
@@ -4690,6 +4692,7 @@ impl DbSession for MockSession {
                 if let Some(err_msg) = stmt_error {
                     results.push(QueryStatementResult {
                         sql: sql.clone(),
+                        has_result_set: false,
                         columns: Vec::new(),
                         rows: Vec::new(),
                         raw_rows: Vec::new(),
@@ -4727,8 +4730,10 @@ impl DbSession for MockSession {
                 } else {
                     (Vec::new(), Vec::new(), Some(1))
                 };
+                let has_result_set = !columns.is_empty();
                 results.push(QueryStatementResult {
                     sql: sql.clone(),
+                    has_result_set,
                     columns,
                     rows,
                     raw_rows: Vec::new(),
@@ -14853,4 +14858,90 @@ fn all_scenes_pass_strict_keys_overflow_and_a11y_audit() {
         a11y_report.len(),
         a11y_report.join("\n"),
     );
+}
+
+#[test]
+fn zero_column_select_renders_result_view_instead_of_dml_rows_affected() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-sql-editor-dark");
+    settle_frames(&mut rt);
+
+    rt.update(|s, _| {
+        let q = s
+            .active_session_mut()
+            .expect("session")
+            .active_query_tab_mut()
+            .expect("query tab");
+        q.replace_results(vec![
+            QueryStatementResult {
+                sql: "select from people.students where id in (select student_id from people.club_memberships where club_id = 31)".to_owned(),
+                has_result_set: true,
+                columns: Vec::new(),
+                rows: vec![Vec::new(); 30],
+                raw_rows: vec![Vec::new(); 30],
+                edit_target: None,
+                rows_affected: None,
+                truncated: false,
+                total_rows_seen: 30,
+                elapsed_ms: 1,
+                error: None,
+            },
+            QueryStatementResult {
+                sql: "select from people.students where false".to_owned(),
+                has_result_set: true,
+                columns: Vec::new(),
+                rows: Vec::new(),
+                raw_rows: Vec::new(),
+                edit_target: None,
+                rows_affected: None,
+                truncated: false,
+                total_rows_seen: 0,
+                elapsed_ms: 1,
+                error: None,
+            },
+            QueryStatementResult {
+                sql: "select from people.students".to_owned(),
+                has_result_set: true,
+                columns: Vec::new(),
+                rows: vec![Vec::new(); 10],
+                raw_rows: vec![Vec::new(); 10],
+                edit_target: None,
+                rows_affected: None,
+                truncated: true,
+                total_rows_seen: 30,
+                elapsed_ms: 2,
+                error: None,
+            },
+        ]);
+    });
+    settle_frames(&mut rt);
+
+    assert!(has_text(&rt, "Result 1 (30)"));
+    assert!(has_text(&rt, "30 rows · 0 columns · 1 ms"));
+    assert!(has_text(&rt, "Query returned 30 rows with 0 columns"));
+    assert!(!has_text(&rt, "30 rows affected"));
+    assert!(!has_text(&rt, "Stmt 1 (30 rows)"));
+    assert!(rt.find("query-zero-columns").is_some());
+    assert!(rt.find("query-dml-summary").is_none());
+    assert!(rt.find("query-export-btn").is_none());
+
+    rt.update(|s, tx| {
+        assert!(s.open_export_modal_for_active_tab(tx));
+    });
+    settle_frames(&mut rt);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert!(has_text(&rt, "No columns available to export"));
+
+    rt.update(|s, _| s.select_active_query_result_tab(1));
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, "Result 2 (0)"));
+    assert!(has_text(&rt, "Query returned 0 rows with 0 columns"));
+    assert!(rt.find("query-dml-summary").is_none());
+
+    rt.update(|s, _| s.select_active_query_result_tab(2));
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, "Result 3 (10+)"));
+    assert!(has_text(&rt, "Showing 10 of 30 rows"));
+    assert!(has_text(&rt, "Query returned 10 of 30 rows with 0 columns"));
+    assert!(rt.find("query-dml-summary").is_none());
 }
