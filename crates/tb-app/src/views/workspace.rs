@@ -15,6 +15,7 @@ use crate::state::{
     SidebarTab, TabContent, WORKSPACE_MAIN_MIN_WIDTH,
 };
 use crate::theme;
+use crate::worker::LibraryDeletion;
 use crate::views::{empty_cta, inspector, pill_badge, query_editor, session_rail, staged_diff, table_grid, update_card};
 
 pub fn build(
@@ -399,7 +400,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
         .build(k);
 
     let trailing_action = match session.sidebar_tab {
-        SidebarTab::Items => IconButton::new(&icons::FILTER)
+        SidebarTab::Items => Some(IconButton::new(&icons::FILTER)
             .variant(if session.show_system_schemas {
                 IconButtonVariant::Ghost
             } else {
@@ -417,8 +418,8 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                     sess.show_system_schemas = !sess.show_system_schemas;
                 }
             })
-            .build(k),
-        SidebarTab::Queries => IconButton::new(&icons::PLUS)
+            .build(k)),
+        SidebarTab::Queries => Some(IconButton::new(&icons::PLUS)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Regular)
             .label("New SQL query")
@@ -426,16 +427,8 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
             .shortcut("mod+t")
             .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
             .build(k)
-            .key("sidebar-new-query-btn"),
-        SidebarTab::History => IconButton::new(&icons::TRASH)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Regular)
-            .label("Clear query history")
-            .help("Clear query history")
-            .disabled(session.query_history.is_empty())
-            .on_press(|s: &mut AppState| s.clear_query_history())
-            .build(k)
-            .key("sidebar-clear-history-btn"),
+            .key("sidebar-new-query-btn")),
+        SidebarTab::History => None,
     };
 
     let search_row = row()
@@ -443,7 +436,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
         .gap(6.0)
         .center_y()
         .child(el().grow(1.0).min_w(0.0).child(search))
-        .child(trailing_action);
+        .children(trailing_action);
 
     let mut sb = Sidebar::new()
         .label("Database objects")
@@ -624,7 +617,6 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                             .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
                 })
                 .collect();
-            let total = matches.len();
             if matches.is_empty() {
                 sb = sb.child(sidebar_message(
                     if session.query_history.is_empty() {
@@ -645,20 +637,13 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                 }
             }
             tab_footer = Some(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        Button::new("Clear History")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .disabled(session.query_history.is_empty())
-                            .on_press(|s: &mut AppState| s.clear_query_history())
-                            .build(k),
-                    )
-                    .child(spacer())
-                    .child(text(format!("{total}")).font(k.ty.small).color(c.text_faint)),
+                Button::new("Clear connection history…")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .disabled(session.query_history.is_empty())
+                    .on_press(AppState::request_clear_history)
+                    .build(k)
+                    .key("sidebar-clear-history-btn"),
             );
         }
     }
@@ -1258,30 +1243,34 @@ fn collapse_sql_preview(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn build_delete_saved_query(prompt: &str, deleting: bool, k: &Kit, layer: &mut Vec<El>) {
+pub fn build_library_confirmation(target: LibraryDeletion, prompt: &str, pending: bool, k: &Kit, layer: &mut Vec<El>) {
+    let (title, action) = match target {
+        LibraryDeletion::SavedQuery(_) => ("Delete Saved Query", if pending { "Deleting…" } else { "Delete" }),
+        LibraryDeletion::ConnectionHistory(_) => ("Clear Connection History", if pending { "Clearing…" } else { "Clear History" }),
+    };
     let footer = row()
         .gap(8.0)
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
-                .disabled(deleting)
-                .on_press(AppState::cancel_delete_saved_query)
+                .disabled(pending)
+                .on_press(AppState::cancel_library_deletion)
                 .build(k)
-                .key("delete-saved-query-cancel"),
+                .key("library-delete-cancel"),
         )
         .child(
-            Button::new(if deleting { "Deleting…" } else { "Delete" })
+            Button::new(action)
                 .variant(ButtonVariant::Danger)
-                .disabled(deleting)
-                .on_press(AppState::confirm_delete_saved_query)
+                .disabled(pending)
+                .on_press(AppState::confirm_library_deletion)
                 .build(k),
         );
-    Dialog::new("delete-saved-query", "Delete Saved Query")
+    Dialog::new("library-delete", title)
         .open(true)
         .width(420.0)
         .fit()
         .footer(footer)
-        .on_close(AppState::cancel_delete_saved_query)
+        .on_close(AppState::cancel_library_deletion)
         .child(
             col().w_full().px(20.0).pb(18.0)
                 .child(text(prompt).font(k.ty.ui).color(k.c.text_muted).wrap().w_full()),

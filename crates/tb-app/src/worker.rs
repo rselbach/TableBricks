@@ -33,6 +33,12 @@ fn default_session_connector() -> SessionConnector {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryDeletion {
+    SavedQuery(SavedQueryId),
+    ConnectionHistory(ConnectionId),
+}
+
 #[derive(Debug)]
 pub enum WorkerCmd {
     Connect {
@@ -123,13 +129,7 @@ pub enum WorkerCmd {
         name: String,
         sql: String,
     },
-    DeleteSavedQuery {
-        id: SavedQueryId,
-    },
-    ClearQueryHistory {
-        session_id: SessionId,
-        connection_id: Option<ConnectionId>,
-    },
+    DeleteFromLibrary(LibraryDeletion),
     Disconnect {
         session_id: SessionId,
     },
@@ -295,13 +295,9 @@ pub enum WorkerEvent {
         saved_queries: Vec<SavedQuery>,
         error: Option<String>,
     },
-    SavedQueryDeleted {
-        id: SavedQueryId,
+    LibraryDeleted {
+        target: LibraryDeletion,
         result: Result<(), String>,
-    },
-    HistoryCleared {
-        session_id: SessionId,
-        history: Vec<QueryHistoryEntry>,
     },
     OperationFailed {
         session_id: SessionId,
@@ -1039,6 +1035,8 @@ struct Worker {
     waker: Arc<std::sync::Mutex<Option<Waker>>>,
     active_cancels: QueryCancelMap,
     query_store: Option<Arc<QueryStore>>,
+    // Keep history reads and writes ordered through publication of their UI events.
+    history_events: tokio::sync::Mutex<()>,
     credentials: CredentialRunner,
 }
 
@@ -1236,6 +1234,7 @@ async fn worker_loop(
         event_tx,
         waker,
         query_store,
+        history_events: Default::default(),
         credentials,
     });
     let mut library_task = None;
@@ -1313,7 +1312,7 @@ async fn worker_loop(
 
         // Publish library snapshots in order so a late load or save cannot undo a deletion.
         let library = matches!(cmd, WorkerCmd::LoadQueryLibrary { .. } | WorkerCmd::SaveQuery { .. }
-            | WorkerCmd::DeleteSavedQuery { .. });
+            | WorkerCmd::DeleteFromLibrary(_));
         let previous = if library { library_task.take() } else { None };
         let task = tokio::spawn(async move {
             if let Some(previous) = previous {
@@ -1334,7 +1333,7 @@ async fn handle_cmd(
     cancel_target_session: Option<Arc<dyn DbSession>>,
     cred_rx: Option<PendingCredentialRx>,
 ) {
-    let Worker { sessions, connector, event_tx, waker, active_cancels, query_store, credentials } = worker_ctx;
+    let Worker { sessions, connector, event_tx, waker, active_cancels, query_store, history_events, credentials } = worker_ctx;
     match cmd {
         WorkerCmd::Connect { session_id, req_id, profile, prompt_password, database, preferred_schema } => {
             let password = resolve_password_with_rx(&profile, prompt_password, cred_rx).await;
@@ -2019,6 +2018,7 @@ async fn handle_cmd(
                 &executed_sql_text,
                 initial_sql_mode,
             );
+            let _publication;
             let recorded_history = if !skipped_for_mode_mismatch
                 && record_history
                 && !has_credentials
@@ -2063,6 +2063,7 @@ async fn handle_cmd(
                     rows_count,
                     error,
                 };
+                _publication = history_events.lock().await;
                 tokio::task::spawn_blocking(move || store.record_history(&entry).ok())
                     .await
                     .ok()
@@ -2095,6 +2096,7 @@ async fn handle_cmd(
             session_id,
             connection_id,
         } => {
+            let _publication = history_events.lock().await;
             let (saved_queries, history) = if let Some(store) = query_store.clone() {
                 tokio::task::spawn_blocking(move || {
                     let saved = store.list_saved_queries(Some(connection_id), None).unwrap_or_default();
@@ -2171,36 +2173,23 @@ async fn handle_cmd(
             );
         }
 
-        WorkerCmd::DeleteSavedQuery { id } => {
+        WorkerCmd::DeleteFromLibrary(target) => {
+            let _publication;
+            if matches!(target, LibraryDeletion::ConnectionHistory(_)) {
+                _publication = history_events.lock().await;
+            }
             let result = if let Some(store) = query_store.clone() {
-                tokio::task::spawn_blocking(move || store.delete_saved_query(id).map_err(|e| e.to_string()))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || match target {
+                    LibraryDeletion::SavedQuery(id) => store.delete_saved_query(id),
+                    LibraryDeletion::ConnectionHistory(id) => store.clear_history(Some(id)),
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|result| result.map_err(|e| e.to_string()))
             } else {
                 Err("Local query store is unavailable".to_owned())
             };
-            emit(event_tx, waker, WorkerEvent::SavedQueryDeleted { id, result });
-        }
-
-        WorkerCmd::ClearQueryHistory {
-            session_id,
-            connection_id,
-        } => {
-            let history = if let Some(store) = query_store.clone() {
-                tokio::task::spawn_blocking(move || {
-                    drop(store.clear_history(connection_id));
-                    Vec::new()
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            emit(
-                event_tx,
-                waker,
-                WorkerEvent::HistoryCleared { session_id, history },
-            );
+            emit(event_tx, waker, WorkerEvent::LibraryDeleted { target, result });
         }
 
         WorkerCmd::Disconnect { .. } => unreachable!("handled by the dispatcher"),

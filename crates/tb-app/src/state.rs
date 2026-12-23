@@ -34,7 +34,7 @@ use tb_core::sql::{
 use tb_update::{UpdateFailure, UpdateStatus};
 
 use crate::update::{UpdateBridge, UpdateHostEvent, UpdateUiState, manual_check_notice};
-use crate::worker::{WorkerBridge, WorkerCmd, WorkerEvent};
+use crate::worker::{LibraryDeletion, WorkerBridge, WorkerCmd, WorkerEvent};
 
 pub const STATUS_NOTICE_DURATION_SECS: f64 = 4.0;
 pub const STATUS_NOTICE_ERROR_DURATION_SECS: f64 = 6.0;
@@ -544,7 +544,7 @@ pub enum OverlayState {
     SafetyConfirm(Box<SafetyConfirmModalState>),
     Export(Box<ExportModalState>),
     DeleteConfirm(ConnectionId),
-    DeleteSavedQuery { id: SavedQueryId, prompt: String, deleting: bool },
+    DeleteFromLibrary { target: LibraryDeletion, prompt: String, pending: bool },
     Settings,
     About,
 }
@@ -6866,70 +6866,75 @@ impl AppState {
         };
         let scope = if query.connection_id.is_none() { "all connections" } else { &session.profile.name };
         let prompt = format!("Delete “{name}” from {scope}? Open tabs will keep their SQL as unsaved drafts.");
-        self.overlay = OverlayState::DeleteSavedQuery { id, prompt, deleting: false };
-        tx.focus_when_shown("delete-saved-query-cancel", true);
+        self.overlay = OverlayState::DeleteFromLibrary { target: LibraryDeletion::SavedQuery(id), prompt, pending: false };
+        tx.focus_when_shown("library-delete-cancel", true);
     }
 
-    pub(crate) fn cancel_delete_saved_query(&mut self) {
-        if matches!(self.overlay, OverlayState::DeleteSavedQuery { deleting: false, .. }) {
+    pub fn request_clear_history(&mut self, tx: &mut Tx) {
+        let Some(session) = self.active_session().filter(|s| !s.query_history.is_empty()) else { return };
+        let prompt = format!(
+            "Permanently delete all query history for “{}” across all databases? This includes older entries and entries hidden by search.",
+            session.profile.name
+        );
+        self.overlay = OverlayState::DeleteFromLibrary {
+            target: LibraryDeletion::ConnectionHistory(session.profile.id), prompt, pending: false,
+        };
+        tx.focus_when_shown("library-delete-cancel", true);
+    }
+
+    pub(crate) fn cancel_library_deletion(&mut self) {
+        if matches!(self.overlay, OverlayState::DeleteFromLibrary { pending: false, .. }) {
             self.overlay = OverlayState::None;
         }
     }
 
-    pub fn confirm_delete_saved_query(&mut self) {
-        let OverlayState::DeleteSavedQuery { id, deleting, .. } = &mut self.overlay else { return };
-        if *deleting {
+    pub fn confirm_library_deletion(&mut self) {
+        let OverlayState::DeleteFromLibrary { target, pending, .. } = &mut self.overlay else { return };
+        if *pending {
             return;
         }
-        let id = *id;
+        let target = *target;
         if let Some(worker) = &self.worker {
-            *deleting = worker.try_send(WorkerCmd::DeleteSavedQuery { id });
-            if *deleting {
+            *pending = worker.try_send(WorkerCmd::DeleteFromLibrary(target));
+            if *pending {
                 return;
             }
         } else if self.in_memory {
-            self.finish_delete_saved_query(id, Ok(()));
+            self.finish_library_deletion(target, Ok(()));
             return;
         }
-        self.finish_delete_saved_query(id, Err("Local query store is unavailable".to_owned()));
+        self.finish_library_deletion(target, Err("Local query store is unavailable".to_owned()));
     }
 
-    fn finish_delete_saved_query(&mut self, id: SavedQueryId, result: Result<(), String>) {
-        if matches!(self.overlay, OverlayState::DeleteSavedQuery { id: target, .. } if target == id) {
+    fn finish_library_deletion(&mut self, target: LibraryDeletion, result: Result<(), String>) {
+        if matches!(self.overlay, OverlayState::DeleteFromLibrary { target: current, .. } if current == target) {
             self.overlay = OverlayState::None;
         }
         if let Err(error) = result {
-            self.set_notice(format!("Could not delete saved query: {error}"), true);
+            let action = match target {
+                LibraryDeletion::SavedQuery(_) => "delete saved query",
+                LibraryDeletion::ConnectionHistory(_) => "clear connection history",
+            };
+            self.set_notice(format!("Could not {action}: {error}"), true);
             return;
         }
-        for session in self.sessions.values_mut() {
-            session.saved_queries.retain(|q| q.id != id);
-            for tab in session.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
-                if tab.saved_query_id == Some(id) {
-                    tab.saved_query_id = None;
-                    tab.saved_snapshot.clear();
+        match target {
+            LibraryDeletion::ConnectionHistory(id) => {
+                for session in self.sessions.values_mut().filter(|s| s.profile.id == id) {
+                    session.query_history.clear();
                 }
             }
-        }
-    }
-
-    pub fn clear_query_history(&mut self) {
-        let Screen::Workspace(session_id) = self.screen else {
-            return;
-        };
-        let Some(connection_id) = self.sessions.get(&session_id).map(|s| s.profile.id) else {
-            return;
-        };
-        for sess in self.sessions.values_mut() {
-            if sess.profile.id == connection_id {
-                sess.query_history.clear();
+            LibraryDeletion::SavedQuery(id) => {
+                for session in self.sessions.values_mut() {
+                    session.saved_queries.retain(|q| q.id != id);
+                    for tab in session.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
+                        if tab.saved_query_id == Some(id) {
+                            tab.saved_query_id = None;
+                            tab.saved_snapshot.clear();
+                        }
+                    }
+                }
             }
-        }
-        if let Some(worker) = &self.worker {
-            worker.send(WorkerCmd::ClearQueryHistory {
-                session_id,
-                connection_id: Some(connection_id),
-            });
         }
     }
 
@@ -7977,24 +7982,7 @@ impl AppState {
                 }
             }
 
-            WorkerEvent::SavedQueryDeleted { id, result } => self.finish_delete_saved_query(id, result),
-
-            WorkerEvent::HistoryCleared {
-                session_id,
-                history,
-            } => {
-                let origin_conn_id = self.sessions.get(&session_id).map(|s| s.profile.id);
-                if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.query_history = history.clone();
-                }
-                if let Some(conn_id) = origin_conn_id {
-                    for (&sid, other) in &mut self.sessions {
-                        if sid != session_id && other.profile.id == conn_id {
-                            other.query_history = history.clone();
-                        }
-                    }
-                }
-            }
+            WorkerEvent::LibraryDeleted { target, result } => self.finish_library_deletion(target, result),
 
             WorkerEvent::OperationFailed {
                 session_id,
@@ -9075,6 +9063,23 @@ mod tests {
     }
 
     #[test]
+    fn failed_history_clear_keeps_entries_and_reports_the_storage_error() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-connected-dark")
+            else { panic!("missing workspace scene") };
+        scene(&mut s);
+        let mut tx = Tx::default();
+        s.request_clear_history(&mut tx);
+        let OverlayState::DeleteFromLibrary { target, .. } = s.overlay else { panic!("confirmation") };
+        s.handle_worker_event(WorkerEvent::LibraryDeleted {
+            target, result: Err("Database is locked".into()),
+        }, &mut tx);
+        assert!(matches!(s.overlay, OverlayState::None));
+        assert!(s.active_session().is_some_and(|session| session.query_history.len() == 3));
+        assert!(s.status_notice.is_some_and(|n| n.is_error && n.message.contains("Database is locked")));
+    }
+
+    #[test]
     fn failed_saved_query_delete_preserves_the_library_and_open_editor() {
         let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
         let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-sql-saved-queries")
@@ -9086,7 +9091,9 @@ mod tests {
         q.editor.text = "SELECT * FROM study_groups".into();
         let mut tx = Tx::default();
         s.request_delete_saved_query(id, &mut tx);
-        s.handle_worker_event(WorkerEvent::SavedQueryDeleted { id, result: Err("Disk full".into()) }, &mut tx);
+        s.handle_worker_event(WorkerEvent::LibraryDeleted {
+            target: LibraryDeletion::SavedQuery(id), result: Err("Disk full".into()),
+        }, &mut tx);
         assert!(matches!(s.overlay, OverlayState::None));
         assert!(s.status_notice.is_some_and(|n| n.is_error && n.message.contains("Disk full")));
         let Some(session) = s.sessions.values().next() else { panic!("session") };

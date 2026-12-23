@@ -1010,6 +1010,42 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
 }
 
 #[test]
+fn clearing_filtered_history_confirms_the_whole_connection() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-connected-dark");
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.sidebar_pane.set_width(180.0);
+        session.sidebar_tab = SidebarTab::History;
+        session.sidebar_search = rune::TextEdit::new("Annie Edison");
+    });
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+    assert!(rt.find("sidebar/history/2").is_some());
+    assert!(rt.find("sidebar/history/1").is_none());
+    let footer = element_rect(&rt, "sidebar-footer");
+    let button = element_rect(&rt, "sidebar-clear-history-btn");
+    assert!(button[0] >= footer[0] && button[0] + button[2] <= footer[0] + footer[2], "{button:?} {footer:?}");
+    click_button_by_label(&mut rt, "Clear connection history…");
+    rt.frame(0.5);
+    let session = rt.state.active_session().expect("session");
+    assert!(rt.elements().iter().any(|e| e.text.as_ref().is_some_and(|text|
+        text.contains(&session.profile.name) && text.contains("all databases") && text.contains("hidden by search"))));
+    assert!(find_el_by_key(&rt.elements(), "library-delete-cancel").focused);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.5);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert_eq!(rt.state.active_session().expect("session").query_history.len(), 3);
+    click_button_by_label(&mut rt, "Clear connection history…");
+    rt.frame(0.5);
+    click_button_by_label(&mut rt, "Clear History");
+    rt.frame(0.5);
+    let session = rt.state.active_session().expect("session");
+    assert!(session.query_history.is_empty());
+    assert_eq!(session.saved_queries.len(), 3);
+}
+
+#[test]
 fn saved_query_deletion_requires_confirmation_and_keeps_open_sql() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-sql-saved-queries");
@@ -1028,14 +1064,14 @@ fn saved_query_deletion_requires_confirmation_and_keeps_open_sql() {
         assert_eq!(rt.state.active_session().expect("session").saved_queries.len(), 3);
     };
     request(&mut rt, global.id);
-    assert!(matches!(&rt.state.overlay, OverlayState::DeleteSavedQuery { prompt, .. }
+    assert!(matches!(&rt.state.overlay, OverlayState::DeleteFromLibrary { prompt, .. }
         if prompt.contains(&global.name) && prompt.contains("all connections")));
     rt.key(KeyEvent::from(Key::Escape));
     rt.frame(0.5);
     assert!(matches!(rt.state.overlay, OverlayState::None));
 
     request(&mut rt, open.id);
-    assert!(matches!(&rt.state.overlay, OverlayState::DeleteSavedQuery { prompt, .. }
+    assert!(matches!(&rt.state.overlay, OverlayState::DeleteFromLibrary { prompt, .. }
         if prompt.contains(&open.name) && prompt.contains(&profile)));
     click_button_by_label(&mut rt, "Cancel");
     rt.frame(0.5);
@@ -12727,6 +12763,13 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     let sid3 = rt.state.active_session().expect("sid3").id;
 
     rt.update(|s, tx| {
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT * FROM students".into();
+        s.run_active_query(true);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| !rt.state.sessions[&sid3].query_history.is_empty());
+
+    rt.update(|s, tx| {
         s.switch_to_session(sid2, tx);
         s.open_new_query_tab(tx);
         if let Some(q) = s.active_session_mut().and_then(|sess| sess.active_tab_mut()).and_then(|t| t.as_query_mut()) {
@@ -12784,11 +12827,30 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
         .id;
     rt.update(|s, tx| {
         s.switch_to_session(sid1, tx);
-        s.clear_query_history();
+        s.request_clear_history(tx);
+        s.confirm_library_deletion();
+        assert!(matches!(s.overlay, OverlayState::DeleteFromLibrary { pending: true, .. }));
+        assert!(!s.sessions[&sid1].query_history.is_empty());
+        assert!(!s.sessions[&sid2].query_history.is_empty());
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        matches!(rt.state.overlay, OverlayState::None) && rt.state.sessions[&sid1].query_history.is_empty()
+            && rt.state.sessions[&sid2].query_history.is_empty()
+    });
+    assert!(!rt.state.sessions[&sid3].query_history.is_empty());
+    rt.update(|s, _| {
+        s.sessions.get_mut(&sid3).expect("other connection").query_history.clear();
+        let worker = s.worker.as_ref().expect("worker");
+        worker.send(WorkerCmd::LoadQueryLibrary { session_id: sid1, connection_id: conn0_id });
+        worker.send(WorkerCmd::LoadQueryLibrary { session_id: sid3, connection_id: conn1_id });
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| !rt.state.sessions[&sid3].query_history.is_empty());
+    assert!(rt.state.sessions[&sid1].query_history.is_empty());
+    rt.update(|s, tx| {
         s.request_delete_saved_query(saved_id, tx);
-        s.confirm_delete_saved_query();
+        s.confirm_library_deletion();
         assert!(s.sessions[&sid1].saved_queries.iter().any(|q| q.id == saved_id));
-        assert!(matches!(s.overlay, OverlayState::DeleteSavedQuery { deleting: true, .. }));
+        assert!(matches!(s.overlay, OverlayState::DeleteFromLibrary { pending: true, .. }));
     });
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.sessions.get(&sid1).is_some_and(|s| s.query_history.is_empty() && s.saved_queries.is_empty())
