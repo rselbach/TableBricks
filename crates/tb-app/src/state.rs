@@ -2169,7 +2169,7 @@ pub struct SessionState {
     pub status: ConnectionState,
     pub reconnect_context: ReconnectContext,
     pub sidebar_tab: SidebarTab,
-    pub sidebar_search: TextEdit,
+    sidebar_searches: [TextEdit; SidebarTab::ALL.len()],
     pub show_system_schemas: bool,
     /// Follow available height until the user toggles or resizes the console.
     pub console_open: Option<bool>,
@@ -2206,7 +2206,7 @@ impl SessionState {
             status: ConnectionState::Connecting,
             reconnect_context: ReconnectContext::default(),
             sidebar_tab: SidebarTab::Items,
-            sidebar_search: TextEdit::new(""),
+            sidebar_searches: std::array::from_fn(|_| TextEdit::new("")),
             show_system_schemas: false,
             console_open: None,
             console_height: CONSOLE_DEFAULT_HEIGHT,
@@ -2596,11 +2596,15 @@ impl SessionState {
         self.tabs.iter_mut().find(|t| t.id == tab_id)
     }
 
+    pub fn sidebar_search(&self) -> &TextEdit {
+        &self.sidebar_searches[self.sidebar_tab.index()]
+    }
+
     pub fn filtered_objects(&self) -> Vec<&DbObject> {
         let Some(connected) = self.status.as_connected() else {
             return Vec::new();
         };
-        let query = self.sidebar_search.text.trim().to_ascii_lowercase();
+        let query = self.sidebar_searches[SidebarTab::Items.index()].text.trim().to_ascii_lowercase();
         connected
             .objects
             .iter()
@@ -2806,7 +2810,7 @@ impl AppState {
     pub fn sidebar_search_mut(&mut self) -> &mut TextEdit {
         match self.screen {
             Screen::Workspace(id) => match self.sessions.get_mut(&id) {
-                Some(sess) => &mut sess.sidebar_search,
+                Some(sess) => &mut sess.sidebar_searches[sess.sidebar_tab.index()],
                 None => &mut self.fallback_edit,
             },
             Screen::Launcher => &mut self.fallback_edit,

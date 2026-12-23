@@ -390,7 +390,8 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
         SidebarTab::History => "Search query history…",
     };
 
-    let search = super::clearable_input(&session.sidebar_search, "sidebar-search", "Clear sidebar search", |s| {
+    let search_edit = session.sidebar_search();
+    let search = super::clearable_input(search_edit, "sidebar-search", "Clear sidebar search", |s| {
         s.sidebar_search_mut().clear();
     })
         .label("Filter sidebar")
@@ -550,7 +551,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
             }
         },
         SidebarTab::Queries => {
-            let needle = session.sidebar_search.text.trim().to_ascii_lowercase();
+            let needle = search_edit.text.trim().to_ascii_lowercase();
             let matches: Vec<&SavedQuery> = session
                 .saved_queries
                 .iter()
@@ -612,7 +613,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                         .font(k.ty.small).color(c.text_muted).w_full().wrap(),
                 );
             }
-            let needle = session.sidebar_search.text.trim().to_ascii_lowercase();
+            let needle = search_edit.text.trim().to_ascii_lowercase();
             let matches: Vec<_> = session
                 .query_history
                 .iter()

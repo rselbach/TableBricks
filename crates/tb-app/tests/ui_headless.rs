@@ -703,17 +703,18 @@ fn grid_sort_keeps_the_original_direction_when_staged_edits_block_sorting() {
     assert_eq!(tab.data_table.sort(), Some(("student_id", rune_kit::SortDir::Ascending)));
 }
 
+fn type_in(rt: &mut Runtime<AppState>, field: &str, value: &str) {
+    let (x, y) = rt.find(field).expect("search field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.key(KeyEvent::from(Key::Text(value.into())));
+    settle_frames(rt);
+}
+
 #[test]
 fn search_clear_buttons_restore_results_and_keep_the_input_focused() {
     let mut rt = sample_runtime(true);
     rt.frame(0.5);
-    let type_in = |rt: &mut Runtime<AppState>, field: &str, value: &str| {
-        let (x, y) = rt.find(field).expect("search field");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.key(KeyEvent::from(Key::Text(value.into())));
-        settle_frames(rt);
-    };
     let clear = |rt: &mut Runtime<AppState>, label: &str, field: &str| {
         click_button_by_label(rt, label);
         settle_frames(rt);
@@ -992,6 +993,52 @@ fn sql_workbench_switches_multi_results_and_populates_inspector() {
     assert!(rt.find("r-0").is_some());
 }
 
+fn pick_sidebar_tab(rt: &mut Runtime<AppState>, label: &str) {
+    let tab = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "tab" && e.label.as_deref() == Some(label))
+        .expect("sidebar tab");
+    let x = tab.rect[0] + tab.rect[2] / 2.0;
+    let y = tab.rect[1] + tab.rect[3] / 2.0;
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(rt);
+}
+
+#[test]
+fn sidebar_searches_stay_with_their_sections() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-connected-dark");
+    let saved = &rt.state.active_session().expect("session").saved_queries;
+    let roster = format!("sidebar/saved/{}", saved[0].id);
+    let budget = format!("sidebar/saved/{}", saved[2].id);
+    type_in(&mut rt, "sidebar-search", "enrollments");
+    assert!(rt.find("sidebar/obj/public.students").is_none());
+    pick_sidebar_tab(&mut rt, "Queries");
+    assert!(rt.find(&roster).is_some());
+    type_in(&mut rt, "sidebar-search", "Dean Pelton");
+    assert!(rt.find(&roster).is_none());
+    assert!(rt.find(&budget).is_some());
+    pick_sidebar_tab(&mut rt, "History");
+    assert!(rt.find("sidebar/history/1").is_some());
+    type_in(&mut rt, "sidebar-search", "Annie Edison");
+    assert!(rt.find("sidebar/history/1").is_none());
+
+    pick_sidebar_tab(&mut rt, "Items");
+    assert!(rt.find("sidebar/obj/public.enrollments").is_some());
+    assert!(rt.find("sidebar/obj/public.students").is_none());
+    click_button_by_label(&mut rt, "Clear sidebar search");
+    settle_frames(&mut rt);
+    assert!(rt.find("sidebar/obj/public.students").is_some());
+    pick_sidebar_tab(&mut rt, "Queries");
+    assert!(rt.find(&roster).is_none());
+    assert!(rt.find(&budget).is_some());
+    pick_sidebar_tab(&mut rt, "History");
+    assert!(rt.find("sidebar/history/1").is_none());
+    assert!(rt.find("sidebar/history/2").is_some());
+}
+
 #[test]
 fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
     let mut rt = sample_runtime(true);
@@ -1036,20 +1083,7 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
         .map(|(id, _)| id)
         .expect("History sidebar tab");
     let _ = hist_node;
-    let hist_tab = rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref().is_some_and(|k| k.ends_with("segment2")))
-        .expect("sidebar History segment");
-    rt.pointer_down(
-        hist_tab.rect[0] + hist_tab.rect[2] / 2.0,
-        hist_tab.rect[1] + hist_tab.rect[3] / 2.0,
-    );
-    rt.pointer_up(
-        hist_tab.rect[0] + hist_tab.rect[2] / 2.0,
-        hist_tab.rect[1] + hist_tab.rect[3] / 2.0,
-    );
-    rt.frame(0.5);
+    pick_sidebar_tab(&mut rt, "History");
 
     let (hx, hy) = rt.find("sidebar/history/1").expect("history entry 1");
     rt.pointer_down(hx, hy);
@@ -1133,7 +1167,7 @@ fn clearing_filtered_history_confirms_the_whole_connection() {
         let session = s.active_session_mut().expect("session");
         session.sidebar_pane.set_width(180.0);
         session.sidebar_tab = SidebarTab::History;
-        session.sidebar_search = rune::TextEdit::new("Annie Edison");
+        *s.sidebar_search_mut() = rune::TextEdit::new("Annie Edison");
     });
     rt.frame(0.5);
     settle_frames(&mut rt);
