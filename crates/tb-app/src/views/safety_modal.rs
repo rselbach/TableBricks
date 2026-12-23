@@ -1,10 +1,10 @@
-use rune::{El, ScrollSpec, col, rich, row, text};
+use rune::{El, col, rich, row, text};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Kit};
 use tb_core::{EnvTag, StatementRisk};
 
 use crate::icons;
-use crate::state::{AppState, OverlayState, SafetyConfirmModalState};
+use crate::state::{AppState, OverlayState, PendingProtectedAction, SafetyConfirmModalState};
 use crate::views::pill_badge;
 
 pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut Vec<El>) {
@@ -21,6 +21,13 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
         c.warning.border
     };
 
+    let target_row = |label: &str, value: &str| {
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(text(label).font(k.ty.ui_compact).color(c.text_muted).w(k.text_size(80.0)))
+            .child(text(value).font(k.ty.ui_medium).color(c.text_base).grow(1.0).min_w(0.0).wrap_anywhere())
+    };
     let banner = col()
         .w_full()
         .padding(12.0)
@@ -51,8 +58,18 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
                     k,
                 )),
         )
+        .child(target_row("Connection", &modal.connection_name))
+        .child(target_row("Database", modal.database.as_deref().unwrap_or("No database selected")))
         .child(text(&modal.reason).font(k.ty.ui_compact).color(banner_fg).w_full().wrap());
 
+    let total = match &modal.pending {
+        PendingProtectedAction::ExecuteSql { statements, .. } => statements.len(),
+        PendingProtectedAction::ExplainAnalyze { .. } => 1,
+    };
+    let writes = modal.statements.len();
+    let statements_label = if total == 1 { "statement" } else { "statements" };
+    let writes_label = if writes == 1 { "write" } else { "writes" };
+    let scope = format!("{total} {statements_label} to run · {writes} {writes_label} shown");
     let syntax_theme = SyntaxTheme::from_kit(k);
     let mut stmt_list = col().w_full().gap(8.0);
     for (idx, stmt) in modal.statements.iter().enumerate() {
@@ -98,35 +115,23 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
                         .font(k.ty.mono)
                         .color(c.text_base)
                         .w_full()
-                        .wrap(),
+                        .wrap_anywhere(),
                 ),
         );
     }
 
-    let stmts_scroll = k
-        .scroll_bar(
-            col()
-                .key("safety-stmts-scroll")
-                .w_full()
-                .max_h(220.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(stmt_list),
-        )
-        .w_full()
-        .max_h(220.0)
-        .min_h(0.0);
-
-    let mut body = col()
+    let body = col()
         .w_full()
         .px(20.0)
         .pb(18.0)
         .gap(12.0)
         .child(banner)
-        .child(stmts_scroll);
+        .child(text(scope).font(k.ty.ui_medium).color(c.text_base).w_full().wrap())
+        .child(stmt_list);
 
+    let mut footer = col().w_full().gap(12.0);
     if needs_prod_ack {
-        body = body.child(
+        footer = footer.child(
             Checkbox::new(modal.destructive_ack)
                 .label("I understand this destructive operation targets Production")
                 .on_toggle(|s: &mut AppState| {
@@ -139,7 +144,9 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
         );
     }
 
-    let footer = row()
+    let actions = row()
+        .w_full()
+        .justify_end()
         .gap(8.0)
         .child(
             Button::new("Cancel")
@@ -175,7 +182,7 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
         .width(540.0)
         .fit()
         .body_scrollable(true)
-        .footer(footer)
+        .footer(footer.child(actions))
         .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
         .child(body)
         .build(k, layer);

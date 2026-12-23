@@ -1362,7 +1362,9 @@ fn inline_cell_editor_expands_for_long_and_multiline_values() {
 #[test]
 fn milestone4_safety_policies_block_and_gate_production_destructive_writes() {
     let mut rt = sample_runtime(true);
-    apply_scene(&mut rt, "workspace-sql-editor-dark");
+    rt.set_viewport((860.0, 560.0), 1.0);
+    apply_scene(&mut rt, "workspace-connected-dark");
+    rt.update(|s, tx| s.open_new_query_tab(tx));
     rt.frame(0.5);
 
     rt.update(|s, _| {
@@ -1385,22 +1387,41 @@ fn milestone4_safety_policies_block_and_gate_production_destructive_writes() {
         .expect("blocked error");
     assert!(err.contains("Read-Only"), "unexpected block msg: {err}");
 
+    let connection = "Greendale_Community_College_Production_Registrar_".repeat(3);
+    let database = "study_room_f_enrollment_and_graduation_records_for_greendale";
     rt.update(|s, _| {
         let sess = s.active_session_mut().expect("session");
         sess.profile.env = EnvTag::Production;
         sess.profile.safety = SafetyPolicy::ConfirmWrites;
+        sess.profile.name = connection.clone();
+        sess.status.as_connected_mut().expect("connected").active_database = Some(database.into());
         let q = sess.active_query_tab_mut().expect("query tab");
         q.batch_error = None;
-        q.editor = rune::TextEdit::new("DELETE FROM public.students;");
+        q.editor = rune::TextEdit::new(format!(
+            "SELECT 'Troy; Barnes'; DELETE FROM public.students; UPDATE public.students SET full_name = '{}';",
+            "Troy Barnes ".repeat(36)
+        ));
         s.run_active_query(true);
     });
     rt.frame(0.5);
     assert!(matches!(
         rt.state.overlay,
-        OverlayState::SafetyConfirm(ref m) if m.is_destructive && !m.destructive_ack
+        OverlayState::SafetyConfirm(ref m) if m.is_destructive && !m.destructive_ack && m.statements.len() == 2
     ));
-    assert!(rt.find("safety-confirm-modal-dialog").is_some());
-    assert!(rt.find("safety-prod-ack").is_some());
+    let [left, _, width, _] = element_rect(&rt, "safety-confirm-modal-dialog");
+    for value in [connection.as_str(), database, "3 statements to run · 2 writes shown"] {
+        let item = rt.elements().into_iter().find(|e| {
+            e.path.contains("safety-confirm-modal-dialog") && e.text.as_deref() == Some(value)
+        }).expect("confirmation details");
+        assert!(item.rect[0] >= left && item.rect[0] + item.rect[2] <= left + width);
+    }
+    let ack = element_rect(&rt, "safety-prod-ack");
+    let last = element_rect(&rt, "safety/stmt/1");
+    rt.wheel_xy(left + width / 2.0, 250.0, 0.0, -1000.0);
+    settle_frames(&mut rt);
+    let scrolled = element_rect(&rt, "safety/stmt/1");
+    assert!(scrolled[1] < last[1] && scrolled[1] + scrolled[3] <= ack[1], "{last:?} -> {scrolled:?}, ack {ack:?}");
+    assert_eq!(element_rect(&rt, "safety-prod-ack"), ack);
 
     let (ax, ay) = rt.find("safety-prod-ack").expect("prod ack checkbox");
     rt.pointer_down(ax, ay);
@@ -1416,6 +1437,63 @@ fn milestone4_safety_policies_block_and_gate_production_destructive_writes() {
     rt.pointer_up(cx, cy);
     rt.frame(0.1);
     assert!(matches!(rt.state.overlay, OverlayState::None));
+}
+
+#[test]
+fn confirmation_reports_the_connected_database_before_a_picker_selection() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut rt = worker_runtime(&cluster);
+    rt.state.connections[0].safety = SafetyPolicy::ConfirmWrites;
+    let id = rt.state.connections[0].id;
+    rt.update(|s, tx| s.start_or_focus_connection(id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(|s| s.status.as_connected()).is_some()
+    });
+    rt.update(|s, tx| {
+        assert!(s.active_session().expect("session").current_database_name().is_none());
+        s.open_new_query_tab(tx);
+        *s.active_query_editor_mut() = rune::TextEdit::new("DELETE FROM students WHERE student_id = 1");
+        assert!(s.run_active_query(true));
+    });
+    settle_frames(&mut rt);
+    assert!(matches!(&rt.state.overlay, OverlayState::SafetyConfirm(m)
+        if m.database.as_deref() == Some("postgres") && m.connection_name == "greendale_local"));
+    assert!(has_text(&rt, "1 statement to run · 1 write shown"));
+    assert_eq!(cluster.latest_session().sql_calls.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn write_confirmation_labels_an_empty_mysql_database_after_reload() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-no-db");
+    rt.update(|s, tx| {
+        let session = s.active_session_mut().expect("session");
+        session.profile.engine = DbEngine::Mysql;
+        session.profile.safety = SafetyPolicy::ConfirmWrites;
+        session.status.as_connected_mut().expect("connected").active_database = Some(String::new());
+        s.open_new_query_tab(tx);
+        *s.active_query_editor_mut() = rune::TextEdit::new("DELETE FROM greendale.students WHERE student_id = 1");
+        assert!(s.run_active_query(true));
+    });
+    settle_frames(&mut rt);
+    assert!(rt.elements().iter().any(|e| {
+        e.path.contains("safety-confirm-modal-dialog") && e.text.as_deref() == Some("No database selected")
+    }));
+}
+
+#[test]
+fn refreshing_a_write_identifies_the_sqlite_target_before_dispatch() {
+    let mut rt = editable_students_query();
+    rt.update(|s, _| {
+        s.active_session_mut().expect("session").profile.safety = SafetyPolicy::ConfirmWrites;
+        s.select_active_query_result_tab(1);
+        s.reload_active_tab();
+    });
+    settle_frames(&mut rt);
+    let OverlayState::SafetyConfirm(modal) = &rt.state.overlay else { panic!("expected refresh confirmation") };
+    assert_eq!(modal.database.as_deref(), Some(":memory:"));
+    assert!(modal.statements[0].sql.starts_with("INSERT"));
+    assert!(has_text(&rt, "1 statement to run · 1 write shown"));
 }
 
 #[test]
@@ -4802,6 +4880,7 @@ fn analyze_uses_the_displayed_plan_after_moving_the_caret_or_replacing_sql() {
         panic!("expected write confirmation for the displayed UPDATE");
     };
     assert_eq!(modal.statements[0].sql, tb_core::build_explain_sql(update, true));
+    assert!(has_text(&rt, "1 statement to run · 1 write shown"));
     rt.update(|s, _| {
         let session = s.active_session_mut().expect("session");
         session.pending_db_switch_req = Some(session.latest_req_id);

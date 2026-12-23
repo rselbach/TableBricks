@@ -6,14 +6,14 @@ use tb_core::{
     AccentColor, CellValue, ColumnMeta, ColumnSummary, ConnectionProfile, DatabaseInfo, DbEngine, DbObject,
     DbObjectKind, EnvTag, ExecutedSql, ExplainPlan, ExportFormat, FkLookupComponent, FkPeekRow, ForeignKeyRef,
     IndexInfo, PasswordMode, QueryHistoryEntry, QueryStatementResult, RequestId, SafetyPolicy, SavedQuery,
-    SavedQueryId, SchemaInfo, SessionId, SortSpec, SslMode, StagedCellValue, StatementRisk, StoreData, TablePage,
-    TableStats, TableStructure, TableTransactionSupport, inspect_statement,
+    SavedQueryId, SchemaInfo, SessionId, SortSpec, SslMode, StagedCellValue, StoreData, TablePage,
+    TableStats, TableStructure, TableTransactionSupport,
 };
 
 use crate::state::{
     AppState, GridSelection, ColumnLoadState, ConnectedData, ConnectionFormState, ConnectionState, ExportModalState, FkPeekState,
-    OverlayState, PendingProtectedAction, PickerKind, PickerState, QueryResultTabState, QueryTabState, RowKey,
-    SafetyConfirmModalState, SaveQueryModalState, Screen, SessionState, SidebarTab, TableViewMode, WorkspaceTab,
+    OverlayState, PickerKind, PickerState, QueryResultTabState, QueryTabState, RowKey,
+    SaveQueryModalState, Screen, SessionState, SidebarTab, TableViewMode, WorkspaceTab,
 };
 use tb_update::UpdateStatus;
 
@@ -785,7 +785,7 @@ fn scene_workspace_safety_confirm(s: &mut AppState) {
     let tid = s.alloc_tab_id();
     let dangerous_sql = "DELETE FROM public.students;\nUPDATE public.students SET gpa = 0.0;";
     let qtab = QueryTabState::new(tid, "Cleanup Script".to_owned(), dangerous_sql.to_owned(), None);
-    let sid = if let Some(sess) = s.active_session_mut() {
+    if let Some(sess) = s.active_session_mut() {
         sess.profile.env = EnvTag::Production;
         sess.profile.color = AccentColor::Red;
         sess.profile.safety = SafetyPolicy::ConfirmWrites;
@@ -795,36 +795,8 @@ fn scene_workspace_safety_confirm(s: &mut AppState) {
             content: crate::state::TabContent::Query(Box::new(qtab)),
         });
         sess.active_tab = Some(tid);
-        sess.id
-    } else {
-        SessionId::new(1)
-    };
-
-    let inspected = vec![
-        inspect_statement("DELETE FROM public.students;"),
-        inspect_statement("UPDATE public.students SET gpa = 0.0;"),
-    ];
-    let is_destructive = inspected.iter().any(|st| st.risk == StatementRisk::Destructive);
-    s.overlay = OverlayState::SafetyConfirm(Box::new(SafetyConfirmModalState {
-        session_id: sid,
-        connect_req_id: RequestId::new(1),
-        tab_id: tid,
-        policy: SafetyPolicy::ConfirmWrites,
-        env: EnvTag::Production,
-        reason: "Production safeguard: destructive SQL modifies or removes rows without a WHERE filter.".to_owned(),
-        statements: inspected,
-        is_destructive,
-        destructive_ack: false,
-        pending: PendingProtectedAction::ExecuteSql {
-            statements: vec![
-                "DELETE FROM public.students".to_owned(),
-                "UPDATE public.students SET gpa = 0.0".to_owned(),
-            ],
-            executed_sql_text: dangerous_sql.to_owned(),
-            row_limit: Some(1000),
-            approved_sql_mode: tb_core::SqlSessionMode::postgres(true),
-        },
-    }));
+    }
+    s.run_active_query(true);
 }
 
 fn scene_workspace_explain_plan(s: &mut AppState) {

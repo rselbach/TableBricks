@@ -492,6 +492,8 @@ pub enum PendingProtectedAction {
 
 #[derive(Clone, Debug)]
 pub struct SafetyConfirmModalState {
+    pub connection_name: String,
+    pub database: Option<String>,
     pub session_id: SessionId,
     pub connect_req_id: RequestId,
     pub tab_id: TabId,
@@ -2140,6 +2142,8 @@ pub struct SessionState {
     pub profile: ConnectionProfile,
     pub profile_out_of_sync: bool,
     pub target_database: Option<String>,
+    // PostgreSQL can connect to a default database before the user picks one to browse.
+    implicit_database: Option<String>,
     pub session_password: Option<String>,
     pub latest_req_id: RequestId,
     pub active_connect_req_id: RequestId,
@@ -2176,6 +2180,7 @@ impl SessionState {
             profile,
             profile_out_of_sync: false,
             target_database,
+            implicit_database: None,
             session_password: None,
             latest_req_id: req_id,
             active_connect_req_id: req_id,
@@ -5077,30 +5082,18 @@ impl AppState {
             SafetyDecision::Block { reason, .. } => {
                 self.set_notice(reason, true);
             }
-            SafetyDecision::RequireConfirmation {
-                policy,
-                env,
-                reason,
-                statements,
-                is_destructive,
-            } => {
-                self.overlay = OverlayState::SafetyConfirm(Box::new(SafetyConfirmModalState {
+            decision @ SafetyDecision::RequireConfirmation { .. } => {
+                self.show_safety_confirmation(
                     session_id,
-                    connect_req_id: ready.connect_req_id,
-                    tab_id: ready.tab_id,
-                    policy,
-                    env,
-                    reason,
-                    statements,
-                    is_destructive,
-                    destructive_ack: false,
-                    pending: PendingProtectedAction::ExecuteSql {
+                    ready.tab_id,
+                    decision,
+                    PendingProtectedAction::ExecuteSql {
                         statements: vec![ready.sql.clone()],
                         executed_sql_text: ready.sql,
                         row_limit: ready.row_limit,
                         approved_sql_mode: ready.sql_mode,
                     },
-                }));
+                );
             }
         }
     }
@@ -6215,7 +6208,6 @@ impl AppState {
             return false;
         };
         struct ReadyQuery {
-            connect_req_id: RequestId,
             tab_id: TabId,
             engine: DbEngine,
             sql_mode: SqlSessionMode,
@@ -6229,7 +6221,6 @@ impl AppState {
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return false;
             };
-            let connect_req_id = session.active_connect_req_id;
             let engine = session.profile.engine;
             let policy = session.profile.safety;
             let env = session.profile.env;
@@ -6267,7 +6258,6 @@ impl AppState {
             };
 
             ReadyQuery {
-                connect_req_id,
                 tab_id,
                 engine,
                 sql_mode,
@@ -6280,7 +6270,6 @@ impl AppState {
         };
 
         let ReadyQuery {
-            connect_req_id,
             tab_id,
             engine,
             sql_mode,
@@ -6318,30 +6307,18 @@ impl AppState {
                 }
                 self.set_notice(reason, true);
             }
-            SafetyDecision::RequireConfirmation {
-                policy,
-                env,
-                reason,
-                statements: inspected,
-                is_destructive,
-            } => {
-                self.overlay = OverlayState::SafetyConfirm(Box::new(SafetyConfirmModalState {
+            decision @ SafetyDecision::RequireConfirmation { .. } => {
+                self.show_safety_confirmation(
                     session_id,
-                    connect_req_id,
                     tab_id,
-                    policy,
-                    env,
-                    reason,
-                    statements: inspected,
-                    is_destructive,
-                    destructive_ack: false,
-                    pending: PendingProtectedAction::ExecuteSql {
+                    decision,
+                    PendingProtectedAction::ExecuteSql {
                         statements,
                         executed_sql_text,
                         row_limit,
                         approved_sql_mode: sql_mode,
                     },
-                }));
+                );
             }
         }
         true
@@ -6352,7 +6329,6 @@ impl AppState {
             return false;
         };
         struct ReadyExplain {
-            connect_req_id: RequestId,
             tab_id: TabId,
             engine: DbEngine,
             sql_mode: SqlSessionMode,
@@ -6361,7 +6337,6 @@ impl AppState {
             statement: String,
         }
         let ReadyExplain {
-            connect_req_id,
             tab_id,
             engine,
             sql_mode,
@@ -6372,7 +6347,6 @@ impl AppState {
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return false;
             };
-            let connect_req_id = session.active_connect_req_id;
             let engine = session.profile.engine;
             let policy = session.profile.safety;
             let env = session.profile.env;
@@ -6432,7 +6406,6 @@ impl AppState {
             }
             let first = stmts.into_iter().next().unwrap_or_default();
             ReadyExplain {
-                connect_req_id,
                 tab_id,
                 engine,
                 sql_mode,
@@ -6462,28 +6435,16 @@ impl AppState {
                     self.set_notice(reason, true);
                     return true;
                 }
-                SafetyDecision::RequireConfirmation {
-                    policy,
-                    env,
-                    reason,
-                    statements: inspected,
-                    is_destructive,
-                } => {
-                    self.overlay = OverlayState::SafetyConfirm(Box::new(SafetyConfirmModalState {
+                decision @ SafetyDecision::RequireConfirmation { .. } => {
+                    self.show_safety_confirmation(
                         session_id,
-                        connect_req_id,
                         tab_id,
-                        policy,
-                        env,
-                        reason,
-                        statements: inspected,
-                        is_destructive,
-                        destructive_ack: false,
-                        pending: PendingProtectedAction::ExplainAnalyze {
+                        decision,
+                        PendingProtectedAction::ExplainAnalyze {
                             statement,
                             approved_sql_mode: sql_mode,
                         },
-                    }));
+                    );
                     return true;
                 }
             }
@@ -6491,6 +6452,41 @@ impl AppState {
 
         self.dispatch_explain_execution(session_id, tab_id, statement, analyze, sql_mode);
         true
+    }
+
+    fn show_safety_confirmation(
+        &mut self,
+        session_id: SessionId,
+        tab_id: TabId,
+        decision: SafetyDecision,
+        pending: PendingProtectedAction,
+    ) {
+        let SafetyDecision::RequireConfirmation { policy, env, reason, statements, is_destructive } = decision else {
+            return;
+        };
+        let Some(session) = self.sessions.get(&session_id) else { return };
+        let database = if session.profile.engine == DbEngine::Sqlite {
+            Some(session.profile.endpoint_summary())
+        } else {
+            session.current_database_name()
+                .filter(|db| !db.trim().is_empty())
+                .or(session.implicit_database.as_deref())
+                .map(str::to_owned)
+        };
+        self.overlay = OverlayState::SafetyConfirm(Box::new(SafetyConfirmModalState {
+            connection_name: session.profile.name.clone(),
+            database,
+            session_id,
+            connect_req_id: session.active_connect_req_id,
+            tab_id,
+            policy,
+            env,
+            reason,
+            statements,
+            is_destructive,
+            destructive_ack: false,
+            pending,
+        }));
     }
 
     pub fn confirm_safety_modal(&mut self) {
@@ -7393,6 +7389,8 @@ impl AppState {
                         .filter(|(s, n)| objects.iter().any(|o| o.schema == *s && o.name == *n));
 
                     session.target_database = active_database.clone();
+                    session.implicit_database = (active_database.is_none() && !server_info.current_database.trim().is_empty())
+                        .then_some(server_info.current_database);
                     session.set_status(ConnectionState::Connected(Box::new(ConnectedData {
                         server_version: server_info.version,
                         mode_seq: 0,
