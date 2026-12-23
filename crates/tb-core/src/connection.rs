@@ -212,7 +212,7 @@ impl SafetyPolicy {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Unrestricted => "Silent Mode",
+            Self::Unrestricted => "Direct writes",
             Self::ConfirmWrites => "Confirm Writes",
             Self::StagedOnly => "Staged Diff Only",
             Self::ReadOnly => "Read-Only",
@@ -221,10 +221,10 @@ impl SafetyPolicy {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Unrestricted => "Send queries directly without confirmation",
-            Self::ConfirmWrites => "Prompt before executing UPDATE, DELETE, or DDL",
-            Self::StagedOnly => "Require staged edits review before committing writes",
-            Self::ReadOnly => "Block all mutating statements in this session",
+            Self::Unrestricted => "SQL writes run without confirmation unless flagged as destructive in Production.",
+            Self::ConfirmWrites => "TableBricks asks for confirmation before running SQL writes.",
+            Self::StagedOnly => "You can write changes only by committing staged grid edits.",
+            Self::ReadOnly => "TableBricks blocks SQL writes and grid edits.",
         }
     }
 

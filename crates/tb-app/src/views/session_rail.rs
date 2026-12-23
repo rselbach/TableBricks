@@ -716,13 +716,7 @@ fn build_hover_card(s: &AppState, hover_sid: SessionId, k: &Kit) -> Option<El> {
         );
     }
 
-    if sess.profile.safety != SafetyPolicy::Unrestricted {
-        content = content.child(
-            text(format!("Guardrail: {}", sess.profile.safety.label()))
-                .font(k.ty.small)
-                .color(c.text_muted),
-        );
-    }
+    content = content.child(text(sess.profile.safety.label()).font(k.ty.small).color(c.text_muted));
 
     let surface = popover::raised(k, content, k.radius.md).inert();
     Some(

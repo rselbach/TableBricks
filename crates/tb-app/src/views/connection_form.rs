@@ -164,7 +164,8 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
         .border(0.5, c.border_muted)
         .child(engine_field)
         .child(name_field)
-        .child(meta_row);
+        .child(meta_row)
+        .child(text(form.safety.description()).font(k.ty.ui_compact).color(c.text_muted).w_full().wrap());
 
     let conn_card = if form.engine == DbEngine::Sqlite {
         let sqlite_input = input(

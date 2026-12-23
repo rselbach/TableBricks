@@ -386,12 +386,18 @@ fn narrow_query_menu_keeps_run_all_separate_from_an_empty_selection() {
 fn narrow_workspace_keeps_database_and_review_controls_reachable() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-staged-edits-dark");
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.profile.env = EnvTag::Production;
+        session.profile.safety = SafetyPolicy::Unrestricted;
+    });
     for width in [860.0, 1280.0, 1920.0] {
         rt.set_viewport((width, 560.0), 1.0);
         settle_frames(&mut rt);
         let sql = element_rect(&rt, "toolbar-new-sql");
         let status = element_rect(&rt, "toolbar/status-pill");
         let safety = element_rect(&rt, "toolbar/safety");
+        assert!(has_text(&rt, "Direct writes"));
         assert!(sql[0] + sql[2] <= status[0] && status[0] + status[2] <= safety[0]);
         let banner = element_rect(&rt, "table-staged-banner");
         let review = element_rect(&rt, "staged-review-btn");
@@ -2017,6 +2023,41 @@ fn form_viewport(rt: &Runtime<AppState>) -> [f32; 4] {
         .find(|e| e.path.contains("connection-form-dialog") && e.key.as_deref() == Some("body"))
         .expect("dialog scroller")
         .rect
+}
+
+#[test]
+fn direct_writes_stay_explicit_when_selecting_production() {
+    let mut rt = sample_runtime(true);
+    rt.set_viewport((860.0, 560.0), 1.0);
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Direct writes"));
+    rt.update(|s, tx| s.open_new_connection_form(tx));
+    rt.frame(0.5);
+    let pick = |rt: &mut Runtime<AppState>, field: &str, choice: &str| {
+        let (x, y) = rt.find(field).expect("selector");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(rt);
+        let [x, y, w, h] = rt.elements().into_iter()
+            .find(|e| !e.exiting && e.role == "option" && e.label.as_deref() == Some(choice))
+            .expect("option").rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle_frames(rt);
+    };
+    pick(&mut rt, "form-env-trigger", "Production");
+    assert!(matches!(&rt.state.overlay, OverlayState::ConnectionForm(f)
+        if f.env == EnvTag::Production && f.safety == SafetyPolicy::Unrestricted));
+    let hint = rt.elements().into_iter()
+        .find(|e| e.text.as_deref() == Some(SafetyPolicy::Unrestricted.description()))
+        .expect("direct writes explanation").rect;
+    let viewport = form_viewport(&rt);
+    assert!(hint[1] >= viewport[1] && hint[1] + hint[3] <= viewport[1] + viewport[3]);
+    pick(&mut rt, "form-safety-trigger", "Confirm Writes");
+    assert!(has_text(&rt, SafetyPolicy::ConfirmWrites.description()));
+    pick(&mut rt, "form-safety-trigger", "Direct writes");
+    assert!(matches!(&rt.state.overlay, OverlayState::ConnectionForm(f)
+        if f.env == EnvTag::Production && f.safety == SafetyPolicy::Unrestricted));
 }
 
 #[test]

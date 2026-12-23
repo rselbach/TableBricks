@@ -595,6 +595,10 @@ fn safety_guardrails_classify_and_enforce_policies() {
         SafetyDecision::RequireConfirmation { is_destructive: true, .. }
     ));
     assert_eq!(
+        evaluate_sql_safety(SafetyPolicy::Unrestricted, EnvTag::Production, &writes),
+        SafetyDecision::Allow
+    );
+    assert_eq!(
         evaluate_sql_safety(SafetyPolicy::Unrestricted, EnvTag::Local, &destructive),
         SafetyDecision::Allow
     );

@@ -190,23 +190,17 @@ fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: boo
                 .key("toolbar-apply-profile"),
         );
     }
-    if session.profile.safety != SafetyPolicy::Unrestricted {
-        let short_safety = match session.profile.safety {
-            SafetyPolicy::Unrestricted => "",
-            SafetyPolicy::ConfirmWrites => "Confirm",
-            SafetyPolicy::StagedOnly => "Staged",
-            SafetyPolicy::ReadOnly => "Read-Only",
-        };
-        trailing = trailing.child(pill_badge(
-            "toolbar/safety",
-            short_safety,
-            c.layer_02,
-            c.text_muted,
-            c.border_muted,
-            k,
-        ));
-    }
+    let policy = session.profile.safety;
+    let short_safety = match policy {
+        SafetyPolicy::ConfirmWrites => "Confirm",
+        SafetyPolicy::StagedOnly => "Staged",
+        _ => policy.label(),
+    };
     trailing = trailing
+        .child(
+            pill_badge("toolbar/safety", short_safety, c.layer_02, c.text_muted, c.border_muted, k)
+                .help(policy.description()),
+        )
         .child(
             IconButton::new(&icons::REFRESH)
                 .variant(IconButtonVariant::GhostMuted)

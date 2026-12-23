@@ -3,7 +3,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, MenuItem, Select,
     SelectAppearance, TextInput, context_menu,
 };
-use tb_core::{ConnectionProfile, DbEngine, EnvTag, SafetyPolicy, SortOrder};
+use tb_core::{ConnectionProfile, DbEngine, EnvTag, SortOrder};
 
 use crate::icons;
 use crate::platform::{self, Action};
@@ -490,18 +490,15 @@ fn build_connection_row(s: &AppState, profile: &ConnectionProfile, k: &Kit) -> E
             env_pal.pill_fg,
             env_pal.pill_border,
             k,
-        ));
-
-    if profile.safety != SafetyPolicy::Unrestricted {
-        top_line = top_line.child(pill_badge(
+        ))
+        .child(pill_badge(
             format!("launcher/conn/{id}/safety"),
             profile.safety.label(),
             c.layer_03,
             c.text_muted,
             c.border_muted,
             k,
-        ));
-    }
+        ).help(profile.safety.description()));
 
     if is_open {
         let open_label = if open_count == 1 {
