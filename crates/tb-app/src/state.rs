@@ -34,7 +34,7 @@ use tb_core::sql::{
 use tb_update::{UpdateFailure, UpdateStatus};
 
 use crate::update::{UpdateBridge, UpdateHostEvent, UpdateUiState, manual_check_notice};
-use crate::worker::{LibraryDeletion, WorkerBridge, WorkerCmd, WorkerEvent};
+use crate::worker::{LibraryDeletion, QUERY_HISTORY_LIMIT, WorkerBridge, WorkerCmd, WorkerEvent};
 
 pub const STATUS_NOTICE_DURATION_SECS: f64 = 4.0;
 pub const STATUS_NOTICE_ERROR_DURATION_SECS: f64 = 6.0;
@@ -7873,12 +7873,6 @@ impl AppState {
                         return;
                     };
                     append_logs(&mut session.console_entries, logs);
-                    if let Some(ref entry) = recorded_history {
-                        session.query_history.insert(0, entry.clone());
-                        if session.query_history.len() > 200 {
-                            session.query_history.truncate(200);
-                        }
-                    }
                     if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut)
                         && tab.active_req_id == Some(req_id)
                     {
@@ -7887,13 +7881,9 @@ impl AppState {
                     session.profile.id
                 };
                 if let Some(entry) = recorded_history {
-                    for (&sid, other) in &mut self.sessions {
-                        if sid != session_id && other.profile.id == origin_conn_id {
-                            other.query_history.insert(0, entry.clone());
-                            if other.query_history.len() > 200 {
-                                other.query_history.truncate(200);
-                            }
-                        }
+                    for session in self.sessions.values_mut().filter(|s| s.profile.id == origin_conn_id) {
+                        session.query_history.insert(0, entry.clone());
+                        session.query_history.truncate(QUERY_HISTORY_LIMIT);
                     }
                 }
             }

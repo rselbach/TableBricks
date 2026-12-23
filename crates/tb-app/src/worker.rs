@@ -15,7 +15,7 @@ use tb_core::{
     evaluate_sql_safety_for_engine_with_session_mode, trim_sql_whitespace_for_engine,
 };
 
-const QUERY_HISTORY_LIMIT: usize = 200;
+pub(crate) const QUERY_HISTORY_LIMIT: usize = 200;
 const REDACTED_HISTORY_QUERY_ERROR: &str = "Query failed";
 
 pub type ConnectSessionFuture = std::pin::Pin<

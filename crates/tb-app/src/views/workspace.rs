@@ -15,7 +15,7 @@ use crate::state::{
     SidebarTab, TabContent, WORKSPACE_MAIN_MIN_WIDTH,
 };
 use crate::theme;
-use crate::worker::LibraryDeletion;
+use crate::worker::{LibraryDeletion, QUERY_HISTORY_LIMIT};
 use crate::views::{empty_cta, inspector, pill_badge, query_editor, session_rail, staged_diff, table_grid, update_card};
 
 pub fn build(
@@ -605,6 +605,12 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
             );
         }
         SidebarTab::History => {
+            if session.query_history.len() == QUERY_HISTORY_LIMIT {
+                sb = sb.header(
+                    text(format!("Latest {QUERY_HISTORY_LIMIT} entries only"))
+                        .font(k.ty.small).color(c.text_muted).w_full().wrap(),
+                );
+            }
             let needle = session.sidebar_search.text.trim().to_ascii_lowercase();
             let matches: Vec<&QueryHistoryEntry> = session
                 .query_history
@@ -626,7 +632,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                             "Query history recording is paused in Settings."
                         }
                     } else {
-                        "No history entries match your search."
+                        "No matches in recent history."
                     },
                     None,
                     k,

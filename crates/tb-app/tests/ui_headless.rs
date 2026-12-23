@@ -1010,6 +1010,39 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
 }
 
 #[test]
+fn history_search_keeps_the_recent_window_visible_while_typing() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-connected-dark");
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.sidebar_tab = SidebarTab::History;
+        session.sidebar_pane.set_width(180.0);
+    });
+    settle_frames(&mut rt);
+    let scope = "Latest 200 entries only";
+    assert!(!has_text(&rt, scope));
+    rt.update(|s, _| {
+        let history = &mut s.active_session_mut().expect("session").query_history;
+        let entry = history[0].clone();
+        history.extend((4..=200).map(|id| tb_core::QueryHistoryEntry { id, ..entry.clone() }));
+    });
+    rt.frame(0.5);
+    let elements = rt.elements();
+    let hint = elements.iter().find(|e| e.text.as_deref() == Some(scope)).expect("history scope");
+    let [x, y, w, h] = element_rect(&rt, "sidebar-header");
+    assert!(hint.rect[0] >= x && hint.rect[0] + hint.rect[2] <= x + w && hint.rect[1] + hint.rect[3] <= y + h);
+    let [x, y, w, h] = elements.iter().find(|e| e.label.as_deref() == Some("Filter sidebar")).expect("search").rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.key(KeyEvent::from(Key::Text("Annie".into())));
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, scope) && rt.find("sidebar/history/2").is_some() && rt.find("sidebar/history/1").is_none());
+    rt.key(KeyEvent::from(Key::Text(" Kim".into())));
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, scope) && has_text(&rt, "No matches in recent history."));
+}
+
+#[test]
 fn clearing_filtered_history_confirms_the_whole_connection() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-connected-dark");
