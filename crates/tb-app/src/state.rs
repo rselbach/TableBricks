@@ -438,6 +438,8 @@ pub struct SaveQueryModalState {
     pub session_id: SessionId,
     pub tab_id: TabId,
     pub editing_id: Option<SavedQueryId>,
+    pub(crate) close: Option<CloseRequest>,
+    pub(crate) sql: String,
     pub name: TextEdit,
     pub folder: TextEdit,
     pub scope_all_connections: bool,
@@ -1462,6 +1464,7 @@ pub struct QueryTabState {
     pub saved_query_id: Option<SavedQueryId>,
     pub editor: TextEdit,
     pub saved_snapshot: String,
+    pub(crate) saving: bool,
     pub row_limit: Option<usize>,
     pub limit_dropdown_open: bool,
     pub record_history_override: Option<bool>,
@@ -1502,6 +1505,7 @@ impl QueryTabState {
             saved_query_id,
             editor,
             saved_snapshot: initial_sql,
+            saving: false,
             row_limit: Some(1000),
             limit_dropdown_open: false,
             record_history_override: None,
@@ -1739,11 +1743,33 @@ pub struct WorkspaceTab {
     pub content: TabContent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CloseTarget {
     Tab(SessionId, TabId),
     Session(SessionId),
     App,
+    Restart,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CloseRequest {
+    target: CloseTarget,
+    // Consent applies only to the text shown in this close sequence.
+    discarded: HashMap<TabId, String>,
+}
+
+impl CloseRequest {
+    fn new(target: CloseTarget) -> Self {
+        Self { target, discarded: HashMap::new() }
+    }
+
+    fn includes(&self, sid: SessionId, tid: TabId) -> bool {
+        match self.target {
+            CloseTarget::Tab(session, tab) => sid == session && tid == tab,
+            CloseTarget::Session(session) => sid == session,
+            CloseTarget::App | CloseTarget::Restart => true,
+        }
+    }
 }
 
 enum CloseBlocker {
@@ -1764,6 +1790,9 @@ impl WorkspaceTab {
         match &self.content {
             TabContent::Table(t) if t.editing_cell.is_some() => return Some(CloseBlocker::InlineEdit(None)),
             TabContent::Query(q) => {
+                if q.saving {
+                    return Some(CloseBlocker::Running("Wait for the query to finish saving before closing."));
+                }
                 if q.running {
                     return Some(CloseBlocker::Running("Cancel the query or wait for it to finish before closing."));
                 }
@@ -2405,6 +2434,8 @@ pub struct AppState {
     pub worker: Option<WorkerBridge>,
     pub update: UpdateUiState,
     pub update_bridge: Option<UpdateBridge>,
+    restart_discards: HashMap<TabId, String>,
+    in_memory: bool,
     next_session_id: u64,
     next_tab_id: u64,
     next_req_id: u64,
@@ -2470,7 +2501,9 @@ impl AppState {
     }
 
     pub fn init_in_memory(data: StoreData) -> Self {
-        Self::from_store_data(PathBuf::from("in-memory-connections.json"), data, false)
+        let mut state = Self::from_store_data(PathBuf::from("in-memory-connections.json"), data, false);
+        state.in_memory = true;
+        state
     }
 
     fn from_store_data(store_path: PathBuf, mut data: StoreData, persist_enabled: bool) -> Self {
@@ -2509,6 +2542,8 @@ impl AppState {
             worker: None,
             update: UpdateUiState::default(),
             update_bridge: None,
+            restart_discards: HashMap::new(),
+            in_memory: false,
             next_session_id: 1,
             next_tab_id: 1,
             next_req_id: 1,
@@ -4314,22 +4349,17 @@ impl AppState {
         self.sync_window_title(tx);
     }
 
-    fn can_close(&mut self, target: CloseTarget, tx: &mut Tx) -> bool {
+    fn can_close(&mut self, request: &CloseRequest, tx: &mut Tx) -> bool {
         loop {
             let blocker = self.sessions.iter().find_map(|(&sid, session)| {
                 session.tabs.iter().find_map(|tab| {
-                    let included = match target {
-                        CloseTarget::Tab(session_id, tab_id) => sid == session_id && tab.id == tab_id,
-                        CloseTarget::Session(session_id) => sid == session_id,
-                        CloseTarget::App => true,
-                    };
-                    if !included {
+                    if !request.includes(sid, tab.id) {
                         return None;
                     }
                     tab.close_blocker().map(|reason| (sid, tab.id, reason))
                 })
             });
-            let Some((sid, tid, reason)) = blocker else { return true };
+            let Some((sid, tid, reason)) = blocker else { break };
             let message = match reason {
                 CloseBlocker::Running(message) => message.to_owned(),
                 CloseBlocker::Staged => "Review staged edits before closing.".to_owned(),
@@ -4360,13 +4390,49 @@ impl AppState {
             self.set_notice(message, true);
             return false;
         }
+
+        let dirty = self.sessions.iter().find_map(|(&sid, session)| {
+            session.tabs.iter().find_map(|tab| {
+                let q = tab.as_query()?;
+                (request.includes(sid, tab.id) && q.is_dirty()
+                    && request.discarded.get(&tab.id) != Some(&q.editor.text))
+                    .then_some((sid, tab.id))
+            })
+        });
+        let Some((sid, tid)) = dirty else { return true };
+        if !matches!(self.overlay, OverlayState::None | OverlayState::Settings | OverlayState::About) {
+            self.set_notice("Finish or cancel the open dialog before closing.", true);
+            return false;
+        }
+        self.switch_to_session(sid, tx);
+        self.activate_tab(tid, tx);
+        self.show_save_query(Some(request.clone()), tx);
+        false
+    }
+
+    fn resume_close(&mut self, request: CloseRequest, tx: &mut Tx) {
+        if !self.can_close(&request, tx) {
+            return;
+        }
+        match request.target {
+            CloseTarget::Tab(sid, tid) => self.remove_tab(sid, tid, tx),
+            CloseTarget::Session(sid) => self.remove_session(sid, tx),
+            CloseTarget::App => tx.quit(),
+            CloseTarget::Restart => {
+                if let Some(bridge) = &self.update_bridge {
+                    self.restart_discards = request.discarded;
+                    bridge.restart_to_update();
+                }
+            }
+        }
     }
 
     pub fn close_tab(&mut self, tab_id: TabId, tx: &mut Tx) {
         let Screen::Workspace(session_id) = self.screen else { return };
-        if !self.can_close(CloseTarget::Tab(session_id, tab_id), tx) {
-            return;
-        }
+        self.resume_close(CloseRequest::new(CloseTarget::Tab(session_id, tab_id)), tx);
+    }
+
+    fn remove_tab(&mut self, session_id: SessionId, tab_id: TabId, tx: &mut Tx) {
         let Some(session) = self.sessions.get_mut(&session_id) else { return };
         let Some(pos) = session.tabs.iter().position(|t| t.id == tab_id) else { return };
         session.tabs.remove(pos);
@@ -6524,127 +6590,94 @@ impl AppState {
     }
 
     pub fn open_save_query_modal(&mut self, tx: &mut Tx) -> bool {
-        let Screen::Workspace(session_id) = self.screen else {
-            return false;
-        };
-        let info = {
-            let Some(session) = self.sessions.get(&session_id) else {
-                return false;
-            };
-            let connection_id = session.profile.id;
-            let Some(tab) = session.active_query_tab() else {
-                return false;
-            };
-            let existing = tab
-                .saved_query_id
-                .and_then(|qid| session.saved_queries.iter().find(|s| s.id == qid))
-                .cloned();
-            (
-                tab.tab_id,
-                tab.title.clone(),
-                tab.editor.text.clone(),
-                tab.saved_query_id,
-                connection_id,
-                existing,
-            )
-        };
-        let (tab_id, title, sql, saved_id, session_connection_id, existing) = info;
+        self.show_save_query(None, tx)
+    }
 
-        if let (Some(id), Some(existing_q)) = (saved_id, existing) {
-            if let Some(worker) = &self.worker {
-                worker.send(WorkerCmd::SaveQuery {
-                    session_id,
-                    tab_id: Some(tab_id),
-                    session_connection_id,
-                    connection_id: existing_q.connection_id,
-                    id: Some(id),
-                    folder: existing_q.folder,
-                    name: existing_q.name.clone(),
-                    sql,
-                });
-            }
-            self.set_notice(format!("Saved \"{}\"", existing_q.name), false);
+    fn show_save_query(&mut self, close: Option<CloseRequest>, tx: &mut Tx) -> bool {
+        let Some(session) = self.active_session() else { return false };
+        let Some(tab) = session.active_query_tab() else { return false };
+        if tab.saving || matches!(self.overlay, OverlayState::SaveQuery(_)) {
             return true;
         }
-
+        let existing = tab.saved_query_id.and_then(|id| session.saved_queries.iter().find(|q| q.id == id));
+        let quick_save = existing.is_some() && close.is_none();
+        let needs_name = existing.is_none();
         self.overlay = OverlayState::SaveQuery(Box::new(SaveQueryModalState {
-            session_id,
-            tab_id,
-            editing_id: saved_id,
-            name: TextEdit::new(&title),
-            folder: TextEdit::new(""),
-            scope_all_connections: false,
+            session_id: session.id,
+            tab_id: tab.tab_id,
+            editing_id: existing.map(|q| q.id),
+            name: TextEdit::new(existing.map_or(&tab.title, |q| &q.name)),
+            folder: TextEdit::new(existing.and_then(|q| q.folder.as_deref()).unwrap_or_default()),
+            scope_all_connections: existing.is_some_and(|q| q.connection_id.is_none()),
+            sql: tab.editor.text.clone(),
+            close,
             error: None,
         }));
-        tx.focus_when_shown("save-query-name", true);
+        if quick_save {
+            self.submit_save_query_modal(tx);
+        } else {
+            tx.focus_when_shown(if needs_name { "save-query-name" } else { "save-query-submit-btn" }, true);
+        }
         true
     }
 
+    pub(crate) fn cancel_save_query(&mut self, tx: &mut Tx) {
+        let OverlayState::SaveQuery(modal) = &self.overlay else { return };
+        if modal.close.as_ref().is_some_and(|r| matches!(r.target, CloseTarget::App)) {
+            tx.cancel_quit();
+        }
+        tx.focus_when_shown_in(format!("sql-editor-{}", modal.tab_id.get()), "input", true);
+        self.overlay = OverlayState::None;
+    }
+
+    pub(crate) fn discard_query_on_close(&mut self, tx: &mut Tx) {
+        let OverlayState::SaveQuery(modal) = &mut self.overlay else { return };
+        let Some(mut request) = modal.close.take() else { return };
+        request.discarded.insert(modal.tab_id, std::mem::take(&mut modal.sql));
+        self.overlay = OverlayState::None;
+        self.resume_close(request, tx);
+    }
+
     pub fn submit_save_query_modal(&mut self, tx: &mut Tx) {
-        let OverlayState::SaveQuery(ref mut modal) = self.overlay else {
-            return;
-        };
+        let OverlayState::SaveQuery(modal) = &mut self.overlay else { return };
         let name = modal.name.text.trim().to_owned();
         if name.is_empty() {
             modal.error = Some("Query name cannot be empty".to_owned());
             return;
         }
-        let folder = non_empty_opt(&modal.folder.text);
         let session_id = modal.session_id;
         let tab_id = modal.tab_id;
-        let editing_id = modal.editing_id;
-        let scope_all = modal.scope_all_connections;
-
-        let Some(session) = self.sessions.get_mut(&session_id) else {
-            self.overlay = OverlayState::None;
-            return;
-        };
+        let Some(session) = self.sessions.get_mut(&session_id) else { return };
         let session_connection_id = session.profile.id;
-        let target_connection_id = if scope_all { None } else { Some(session_connection_id) };
-        let sql = session
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(WorkspaceTab::as_query)
-            .map(|q| q.editor.text.clone())
-            .unwrap_or_default();
-
-        let local_id = editing_id.unwrap_or_default();
-        if self.worker.is_none() {
-            let saved = SavedQuery {
-                id: local_id,
-                connection_id: target_connection_id,
-                folder,
-                name: name.clone(),
-                sql: sql.clone(),
-                updated_at: chrono::Utc::now(),
-            };
-            if let Some(q) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) {
-                q.saved_query_id = Some(local_id);
-                q.title = name.clone();
-                q.saved_snapshot = sql;
-            }
-            for sess in self.sessions.values_mut() {
-                sess.saved_queries.retain(|q| q.id != local_id);
-                if target_connection_id.is_none() || sess.profile.id == session_connection_id {
-                    sess.saved_queries.insert(0, saved.clone());
-                }
-            }
-        } else if let Some(worker) = &self.worker {
-            worker.send(WorkerCmd::SaveQuery {
-                session_id,
-                tab_id: Some(tab_id),
-                session_connection_id,
-                connection_id: target_connection_id,
-                id: editing_id,
-                folder,
-                name: name.clone(),
-                sql,
-            });
+        let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) else { return };
+        if tab.saving {
+            return;
         }
-        self.overlay = OverlayState::None;
-        self.sync_window_title(tx);
-        self.set_notice(format!("Saved query \"{name}\""), false);
+        let connection_id = (!modal.scope_all_connections).then_some(session_connection_id);
+        let folder = non_empty_opt(&modal.folder.text);
+        let sql = modal.sql.clone();
+        let id = modal.editing_id;
+        modal.error = None;
+        if let Some(worker) = &self.worker {
+            tab.saving = worker.try_send(WorkerCmd::SaveQuery {
+                session_id, tab_id: Some(tab_id), session_connection_id, connection_id, id, folder, name, sql,
+            });
+            if !tab.saving {
+                modal.error = Some("Could not save the query. The storage worker is unavailable.".to_owned());
+            } else if modal.close.is_none() {
+                self.overlay = OverlayState::None;
+            }
+        } else if self.in_memory {
+            let saved = SavedQuery { id: id.unwrap_or_default(), connection_id, folder, name, sql, updated_at: chrono::Utc::now() };
+            let mut saved_queries = session.saved_queries.clone();
+            saved_queries.retain(|q| q.id != saved.id);
+            saved_queries.insert(0, saved.clone());
+            self.handle_worker_event(WorkerEvent::SavedQueryMutated {
+                session_id, tab_id: Some(tab_id), saved: Some(saved), saved_queries, error: None,
+            }, tx);
+        } else {
+            modal.error = Some("Could not save the query. The storage worker is unavailable.".to_owned());
+        }
     }
 
     pub fn open_saved_query(&mut self, query_id: SavedQueryId, tx: &mut Tx) {
@@ -6972,7 +7005,11 @@ impl AppState {
     }
 
     pub fn close_session(&mut self, session_id: SessionId, tx: &mut Tx) {
-        if !self.sessions.contains_key(&session_id) || !self.can_close(CloseTarget::Session(session_id), tx) {
+        self.resume_close(CloseRequest::new(CloseTarget::Session(session_id)), tx);
+    }
+
+    fn remove_session(&mut self, session_id: SessionId, tx: &mut Tx) {
+        if !self.sessions.contains_key(&session_id) {
             return;
         }
         let next_active = self.sessions.get_index_of(&session_id).and_then(|idx| {
@@ -7766,8 +7803,24 @@ impl AppState {
                 saved_queries,
                 error,
             } => {
+                let matching_dialog = matches!(&self.overlay, OverlayState::SaveQuery(m)
+                    if m.session_id == session_id && Some(m.tab_id) == tab_id);
+                if let Some(tid) = tab_id
+                    && let Some(tab) = self.sessions.get_mut(&session_id)
+                        .and_then(|session| session.tab_mut(tid)).and_then(WorkspaceTab::as_query_mut)
+                {
+                    tab.saving = false;
+                }
+                if let Some(err) = error {
+                    if matching_dialog && let OverlayState::SaveQuery(m) = &mut self.overlay {
+                        m.error = Some(err);
+                    } else {
+                        self.set_notice(err, true);
+                    }
+                    return;
+                }
                 let mut origin_conn_id = None;
-                let mut sync_title = false;
+                let mut saved_name = None;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     origin_conn_id = Some(session.profile.id);
                     session.saved_queries = saved_queries.clone();
@@ -7777,7 +7830,7 @@ impl AppState {
                         tab.saved_query_id = Some(saved_q.id);
                         tab.title = saved_q.name;
                         tab.saved_snapshot = saved_q.sql;
-                        sync_title = self.screen == Screen::Workspace(session_id);
+                        saved_name = Some(tab.title.clone());
                     }
                 }
                 if let Some(conn_id) = origin_conn_id {
@@ -7801,11 +7854,14 @@ impl AppState {
                         }
                     }
                 }
-                if sync_title {
+                if let Some(name) = saved_name {
                     self.sync_window_title(tx);
-                }
-                if let Some(err) = error {
-                    self.set_notice(err, true);
+                    self.set_notice(format!("Saved query \"{name}\""), false);
+                    if matching_dialog && let OverlayState::SaveQuery(m) = std::mem::take(&mut self.overlay)
+                        && let Some(request) = m.close
+                    {
+                        self.resume_close(request, tx);
+                    }
                 }
             }
 
@@ -8632,11 +8688,7 @@ impl AppState {
     }
 
     pub fn restart_to_update(&mut self, tx: &mut Tx) {
-        if self.can_close(CloseTarget::App, tx)
-            && let Some(ref bridge) = self.update_bridge
-        {
-            bridge.restart_to_update();
-        }
+        self.resume_close(CloseRequest::new(CloseTarget::Restart), tx);
     }
 
     pub fn open_update_download(&mut self, tx: &mut Tx) {
@@ -8684,7 +8736,7 @@ impl AppState {
     }
 
     pub fn handle_close_request(&mut self, tx: &mut Tx) -> rune::CloseResponse {
-        if self.can_close(CloseTarget::App, tx) {
+        if self.can_close(&CloseRequest::new(CloseTarget::App), tx) {
             rune::CloseResponse::Close
         } else {
             rune::CloseResponse::Defer
@@ -8692,7 +8744,11 @@ impl AppState {
     }
 
     pub fn handle_quit_request(&mut self, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
-        if self.can_close(CloseTarget::App, tx) {
+        let mut request = CloseRequest::new(CloseTarget::App);
+        if reason == QuitReason::Update {
+            request.discarded = std::mem::take(&mut self.restart_discards);
+        }
+        if self.can_close(&request, tx) {
             return QuitResponse::Quit;
         }
         // The updater requests termination only after the bundle swap. Its relauncher can time out.
@@ -8860,6 +8916,48 @@ fn connection_matches_search(c: &ConnectionProfile, query_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_save_keeps_the_draft_and_cancelling_a_retry_prevents_late_close() {
+        fn draft(s: &mut AppState) -> &mut QueryTabState {
+            let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) else {
+                panic!("draft should remain open");
+            };
+            q
+        }
+
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let sid = s.alloc_session_id();
+        s.sessions.insert(sid, SessionState::new(sid, s.connections[0].clone(), RequestId::new(1)));
+        s.screen = Screen::Workspace(sid);
+        let mut tx = Tx::default();
+        s.open_new_query_tab(&mut tx);
+        let sql = "SELECT * FROM study_groups";
+        let q = draft(&mut s);
+        q.editor.text = sql.into();
+        let tid = q.tab_id;
+        s.close_active_tab(&mut tx);
+        draft(&mut s).saving = true;
+        s.handle_worker_event(WorkerEvent::SavedQueryMutated {
+            session_id: sid, tab_id: Some(tid), saved: None, saved_queries: vec![], error: Some("Disk full".into()),
+        }, &mut tx);
+        let OverlayState::SaveQuery(m) = &s.overlay else { panic!("expected retry dialog") };
+        assert_eq!(m.error.as_deref(), Some("Disk full"));
+        let q = draft(&mut s);
+        assert!(q.is_dirty() && !q.saving);
+        assert_eq!(q.editor.text, sql);
+        q.saving = true;
+        s.cancel_save_query(&mut tx);
+        let saved = SavedQuery {
+            id: SavedQueryId::default(), connection_id: None, name: "Study groups".into(), folder: None,
+            sql: sql.into(), updated_at: chrono::Utc::now(),
+        };
+        s.handle_worker_event(WorkerEvent::SavedQueryMutated {
+            session_id: sid, tab_id: Some(tid), saved_queries: vec![saved.clone()], saved: Some(saved), error: None,
+        }, &mut tx);
+        let q = draft(&mut s);
+        assert!(!q.is_dirty() && !q.saving);
+    }
 
     #[test]
     fn session_mode_updated_ignores_stale_sequence_and_query_completed_preserves_mode() {

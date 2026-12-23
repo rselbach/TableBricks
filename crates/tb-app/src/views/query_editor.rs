@@ -1346,75 +1346,94 @@ fn build_error_card(title: &str, message: &str, sql: Option<&str>, is_warning: b
         .child(card)
 }
 
-pub fn build_save_query_modal(modal: &SaveQueryModalState, k: &Kit, layer: &mut Vec<El>) {
+pub fn build_save_query_modal(s: &AppState, modal: &SaveQueryModalState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
-    let name_input = TextInput::new(&modal.name)
-        .label("Query name")
-        .placeholder("Active Greendale Roster")
-        .width(None)
-        .on_edit(AppState::save_query_name_mut)
-        .on_submit(|s: &mut AppState, tx| s.submit_save_query_modal(tx))
-        .build(k)
-        .key("save-query-name");
+    let closing = modal.close.is_some();
+    let session = s.sessions.get(&modal.session_id);
+    let query = session.and_then(|session| session.tabs.iter().find(|t| t.id == modal.tab_id))
+        .and_then(|tab| tab.as_query());
+    let saving = query.is_some_and(|q| q.saving);
+    let mut body = col().w_full().px(20.0).pb(18.0).gap(12.0);
+    if closing && let (Some(session), Some(query)) = (session, query) {
+        body = body.child(
+            text(format!("{} · {}", query.title, session.profile.name))
+                .font(k.ty.ui).color(c.text_muted).wrap().w_full(),
+        );
+    }
 
-    let folder_input = TextInput::new(&modal.folder)
-        .label("Folder")
-        .placeholder("Reporting (optional)")
-        .width(None)
-        .on_edit(AppState::save_query_folder_mut)
-        .on_submit(|s: &mut AppState, tx| s.submit_save_query_modal(tx))
-        .build(k)
-        .key("save-query-folder");
+    if modal.editing_id.is_none() && !saving {
+        let name_input = TextInput::new(&modal.name)
+            .label("Query name")
+            .placeholder("Active Greendale Roster")
+            .width(None)
+            .on_edit(AppState::save_query_name_mut)
+            .on_submit(|s: &mut AppState, tx| s.submit_save_query_modal(tx))
+            .build(k)
+            .key("save-query-name");
 
-    let scope_check = Checkbox::new(modal.scope_all_connections)
-        .label("Share across all connections")
-        .on_toggle(|s: &mut AppState| {
-            if let OverlayState::SaveQuery(ref mut m) = s.overlay {
-                m.scope_all_connections = !m.scope_all_connections;
-            }
-        })
-        .build(k);
+        let folder_input = TextInput::new(&modal.folder)
+            .label("Folder")
+            .placeholder("Reporting (optional)")
+            .width(None)
+            .on_edit(AppState::save_query_folder_mut)
+            .on_submit(|s: &mut AppState, tx| s.submit_save_query_modal(tx))
+            .build(k)
+            .key("save-query-folder");
 
-    let mut body = col()
-        .w_full()
-        .px(20.0)
-        .pb(18.0)
-        .gap(12.0)
-        .child(Field::new().label("Name").control(name_input).build(k))
-        .child(Field::new().label("Folder").control(folder_input).build(k))
-        .child(scope_check);
+        let scope_check = Checkbox::new(modal.scope_all_connections)
+            .label("Share across all connections")
+            .on_toggle(|s: &mut AppState| {
+                if let OverlayState::SaveQuery(ref mut m) = s.overlay {
+                    m.scope_all_connections = !m.scope_all_connections;
+                }
+            })
+            .build(k);
 
+        body = body
+            .child(Field::new().label("Name").control(name_input).build(k))
+            .child(Field::new().label("Folder").control(folder_input).build(k))
+            .child(scope_check);
+    }
     if let Some(err) = &modal.error {
         body = body.child(text(err).font(k.ty.ui_compact).color(c.danger.fg).wrap().w_full());
     }
 
-    body = body.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(spacer())
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState| s.overlay = OverlayState::None)
-                    .build(k),
-            )
-            .child(
-                Button::new("Save Query")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_save_query_modal(tx))
-                    .build(k)
-                    .key("save-query-submit-btn"),
-            ),
-    );
-
-    Dialog::new("save-query-modal", "Save SQL Query")
+    let mut actions = row().w_full().gap(8.0);
+    if closing && !saving {
+        actions = actions.child(
+            Button::new("Discard")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(AppState::discard_query_on_close)
+                .build(k)
+                .key("save-query-discard-btn"),
+        );
+    }
+    let label = if saving { "Saving…" } else if closing { "Save" } else { "Save Query" };
+    actions = actions.child(spacer())
+        .child(
+            Button::new(if saving { "Keep Open" } else { "Cancel" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(AppState::cancel_save_query)
+                .build(k)
+                .key("save-query-cancel-btn"),
+        )
+        .child(
+            Button::new(label)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .disabled(saving)
+                .on_press(AppState::submit_save_query_modal)
+                .build(k)
+                .key("save-query-submit-btn"),
+        );
+    let title = if closing { "Save changes before closing?" } else { "Save SQL Query" };
+    Dialog::new("save-query-modal", title)
         .open(true)
         .width(440.0)
         .fit()
-        .on_close(|s: &mut AppState| s.overlay = OverlayState::None)
-        .child(body)
+        .on_close_tx(AppState::cancel_save_query)
+        .child(body.child(actions))
         .build(k, layer);
 }

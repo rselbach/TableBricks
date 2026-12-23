@@ -85,7 +85,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             connection_form::build_password_prompt(prompt, &k, &mut layer);
         }
         OverlayState::SaveQuery(modal) => {
-            query_editor::build_save_query_modal(modal, &k, &mut layer);
+            query_editor::build_save_query_modal(s, modal, &k, &mut layer);
         }
         OverlayState::SafetyConfirm(modal) => {
             safety_modal::build_safety_modal(modal, &k, &mut layer);

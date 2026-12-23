@@ -623,6 +623,8 @@ fn scene_workspace_save_query_modal(s: &mut AppState) {
         session_id: sid,
         tab_id: tid,
         editing_id: None,
+        close: None,
+        sql: sql.to_owned(),
         name: rune::TextEdit::new("Dean's Honor List"),
         folder: rune::TextEdit::new("Reporting"),
         scope_all_connections: false,

@@ -12768,6 +12768,9 @@ fn right_click_refresh_works_on_records_empty_space_and_open_sidebar_table() {
     });
     settle_frames(&mut rt);
 
+    // The SQL setup script is an unsaved draft.
+    click_button_by_label(&mut rt, "Discard");
+    settle_frames(&mut rt);
     let stage_rect = element_rect(&rt, "stage-ready");
     right_click(&mut rt, stage_rect[0] + 40.0, stage_rect[1] + 40.0);
     assert!(rt.state.active_session().expect("session").workspace_menu.is_some());
@@ -12849,6 +12852,137 @@ fn export_reveal_toast_and_multi_mime_clipboard() {
         .into_iter()
         .find(|e| e.label.as_deref() == Some("Reveal"));
     assert!(reveal_btn.is_some(), "export success toast should include Reveal action");
+}
+
+#[test]
+fn sql_close_from_keyboard_and_tab_button_can_cancel_save_or_discard() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, tx| s.open_new_query_tab(tx));
+    settle_frames(&mut rt);
+    let sql = "SELECT full_name FROM students";
+    rt.key(KeyEvent::from(Key::Text(sql.into())));
+    rt.key(KeyEvent { key: Key::Command('w'), mods: Mods { cmd: true, ..Mods::default() } });
+    settle_frames(&mut rt);
+    assert!(rt.find("save-query-discard-btn").is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.active_query_tab().expect("draft").editor.text, sql);
+
+    let close = rt.elements().into_iter().filter(|e| {
+        e.path.contains("session-tabs-") && e.key.as_deref() == Some("close")
+    }).max_by(|a, b| a.rect[0].total_cmp(&b.rect[0])).expect("last tab close button").rect;
+    let (x, y) = (close[0] + close[2] / 2.0, close[1] + close[3] / 2.0);
+    rt.pointer_move(x, y);
+    settle_frames(&mut rt);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    assert!(rt.find("save-query-name").is_some());
+    rt.update(|s, _| *s.save_query_name_mut() = rune::TextEdit::new("Greendale roster"));
+    click_button_by_label(&mut rt, "Save");
+    settle_frames(&mut rt);
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.tabs.len(), 2);
+    let saved = session.saved_queries.iter().find(|q| q.name == "Greendale roster").expect("saved");
+    assert_eq!(saved.sql, sql);
+    let id = saved.id;
+    rt.update(|s, tx| {
+        s.open_saved_query(id, tx);
+        s.active_query_editor_mut().text.push_str(" ORDER BY full_name");
+        s.close_active_tab(tx);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("save-query-name").is_none());
+    click_button_by_label(&mut rt, "Discard");
+    settle_frames(&mut rt);
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.tabs.len(), 2);
+    assert_eq!(session.saved_queries.iter().find(|q| q.id == id).expect("original").sql, sql);
+}
+
+#[test]
+fn cancelling_a_multi_query_close_preserves_all_drafts() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, tx| {
+        for sql in ["SELECT * FROM students", "SELECT * FROM study_groups"] {
+            s.open_new_query_tab(tx);
+            s.active_query_editor_mut().text = sql.into();
+        }
+        s.close_active_session(tx);
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Discard");
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Cancel");
+    settle_frames(&mut rt);
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.tabs.iter().filter_map(|t| t.as_query()).filter(|q| q.is_dirty()).count(), 2);
+    rt.update(|s, tx| s.close_active_session(tx));
+    settle_frames(&mut rt);
+    for _ in 0..2 {
+        click_button_by_label(&mut rt, "Discard");
+        settle_frames(&mut rt);
+    }
+    assert!(rt.state.sessions.is_empty());
+}
+
+#[test]
+fn sql_draft_defers_window_close_restart_and_quit() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-update-ready");
+    rt.update(|s, tx| {
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT * FROM students".into();
+        assert_eq!(s.handle_close_request(tx), rune::CloseResponse::Defer);
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Cancel");
+    settle_frames(&mut rt);
+    rt.update(|s, tx| s.restart_to_update(tx));
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Cancel");
+    settle_frames(&mut rt);
+    rt.update(|s, tx| assert_eq!(s.handle_quit_request(rune::QuitReason::User, tx), rune::QuitResponse::Defer));
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Discard");
+    rt.frame(0.1);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+}
+
+#[test]
+fn save_before_close_rechecks_the_buffer_after_the_worker_replies() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    let cluster = MockCluster::new(Duration::ZERO);
+    rt.state.worker = Some(WorkerBridge::spawn_with_connector(cluster.connector()).expect("worker"));
+    rt.update(|s, tx| {
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT 1".into();
+        s.close_active_tab(tx);
+        s.submit_save_query_modal(tx);
+        assert_eq!(s.active_session().expect("session").tabs.len(), 3);
+        s.active_query_editor_mut().text = "SELECT 2".into();
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab).is_some_and(|q| q.saved_query_id.is_some())
+    });
+    let tab = rt.state.active_session().expect("session").active_query_tab().expect("newer draft");
+    let id = tab.saved_query_id.expect("saved query");
+    assert_eq!(tab.saved_snapshot, "SELECT 1");
+    assert_eq!(tab.editor.text, "SELECT 2");
+    assert!(tab.is_dirty());
+    assert!(matches!(rt.state.overlay, OverlayState::SaveQuery(_)));
+    rt.update(|s, tx| s.submit_save_query_modal(tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().expect("session").tabs.len() == 2
+    });
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.saved_queries.iter().find(|q| q.id == id).expect("updated").sql, "SELECT 2");
 }
 
 #[test]

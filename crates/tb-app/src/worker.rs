@@ -685,6 +685,10 @@ impl WorkerBridge {
         drop(self.cmd_tx.send(cmd));
     }
 
+    pub(crate) fn try_send(&self, cmd: WorkerCmd) -> bool {
+        self.cmd_tx.send(cmd).is_ok()
+    }
+
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
         let mut events = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
