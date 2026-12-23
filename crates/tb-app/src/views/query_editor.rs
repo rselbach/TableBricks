@@ -84,7 +84,7 @@ fn build_action_bar(
     let c = &k.c;
     // Budget for the longest history and execution labels, including a selection.
     let width = width / k.text_scale().max(1.0);
-    let show_limit = width >= 400.0;
+    let show_limit = width >= crate::state::WORKSPACE_MAIN_MIN_WIDTH;
     let show_history = width >= 550.0;
     let overflow = width < 700.0 || tab.actions_menu.is_open();
     let timer_font = k.ty.small.mono().features("'tnum'");

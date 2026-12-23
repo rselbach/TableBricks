@@ -579,6 +579,8 @@ impl MenuBarState {
     }
 }
 
+// Keep the query limit alongside Run and More when panes are open.
+pub(crate) const WORKSPACE_MAIN_MIN_WIDTH: f32 = 400.0;
 pub const CONSOLE_DEFAULT_HEIGHT: f32 = 184.0;
 pub const CONSOLE_MIN_HEIGHT: f32 = 96.0;
 pub const CONSOLE_MIN_STAGE_HEIGHT: f32 = 320.0;
@@ -2096,7 +2098,8 @@ pub struct SessionState {
     pub sidebar_tab: SidebarTab,
     pub sidebar_search: TextEdit,
     pub show_system_schemas: bool,
-    pub console_open: bool,
+    /// Follow available height until the user toggles or resizes the console.
+    pub console_open: Option<bool>,
     pub console_height: f32,
     console_drag_saved_height: Option<f32>,
     pub console_entries: Vec<ConsoleLogEntry>,
@@ -2105,6 +2108,7 @@ pub struct SessionState {
     pub workspace_menu: Option<PointerPress>,
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
+    inspector_forced: bool,
     pub tabs: Vec<WorkspaceTab>,
     pub active_tab: Option<TabId>,
     pub tab_drag: TabDragState,
@@ -2130,7 +2134,7 @@ impl SessionState {
             sidebar_tab: SidebarTab::Items,
             sidebar_search: TextEdit::new(""),
             show_system_schemas: false,
-            console_open: true,
+            console_open: None,
             console_height: CONSOLE_DEFAULT_HEIGHT,
             console_drag_saved_height: None,
             console_entries: Vec::new(),
@@ -2139,6 +2143,7 @@ impl SessionState {
             workspace_menu: None,
             sidebar_pane: PaneState::new(260.0).range(180.0, 440.0),
             inspector_pane: PaneState::new(292.0).range(220.0, 480.0),
+            inspector_forced: false,
             tabs: Vec::new(),
             active_tab: None,
             tab_drag: TabDragState::new(),
@@ -2415,6 +2420,36 @@ impl SessionState {
         Ok(())
     }
 
+    fn copy_pane_layout(&mut self, other: &Self) {
+        self.sidebar_pane.set_width(other.sidebar_pane.width());
+        self.sidebar_pane.set_open(other.sidebar_pane.is_open());
+        self.inspector_pane.set_width(other.inspector_pane.width());
+        self.inspector_pane.set_open(other.inspector_pane.is_open());
+        self.inspector_forced = other.inspector_pane.is_open() && other.inspector_forced;
+    }
+
+    fn inspector_fits(&self, split_width: f32) -> bool {
+        split_width - self.sidebar_pane.shown_width() - self.inspector_pane.width() >= WORKSPACE_MAIN_MIN_WIDTH
+    }
+
+    pub(crate) fn inspector_visible(&self, split_width: f32) -> bool {
+        self.inspector_pane.is_open()
+            && (self.inspector_forced || self.inspector_pane.is_resizing() || self.inspector_fits(split_width))
+    }
+
+    pub(crate) fn inspector_resized(&mut self, split_width: f32) {
+        self.inspector_forced = self.inspector_pane.is_open() && !self.inspector_fits(split_width);
+    }
+
+    pub(crate) fn toggle_inspector(&mut self, split_width: f32) {
+        self.inspector_pane.set_open(!self.inspector_visible(split_width));
+        self.inspector_resized(split_width);
+    }
+
+    pub(crate) fn console_visible(&self, workspace_height: f32) -> bool {
+        self.console_open.unwrap_or(workspace_height >= 640.0)
+    }
+
     pub fn console_max_height(container_h: f32) -> f32 {
         (container_h - CONSOLE_MIN_STAGE_HEIGHT).max(CONSOLE_MIN_HEIGHT)
     }
@@ -2446,10 +2481,14 @@ impl SessionState {
         if height.is_finite() {
             let max_h = Self::console_max_height(container_h);
             self.console_height = height.round().clamp(CONSOLE_MIN_HEIGHT, max_h);
+            if self.console_drag_saved_height.is_none() {
+                self.console_open = Some(true);
+            }
         }
     }
 
     pub fn reset_console_height(&mut self) {
+        self.console_open = Some(true);
         self.console_height = CONSOLE_DEFAULT_HEIGHT;
         self.console_drag_saved_height = None;
     }
@@ -2548,6 +2587,7 @@ pub struct AppState {
     pub pending_profile_delete: Option<PendingProfileDelete>,
     pub pending_credential_deletes: HashSet<ConnectionId>,
     pub sessions: IndexMap<SessionId, SessionState>,
+    pub(crate) workspace_size: [f32; 2],
     pub session_rail_width: f32,
     pub session_rail_drag_saved_width: Option<f32>,
     pub rail_hovered_session: Option<SessionId>,
@@ -2657,6 +2697,7 @@ impl AppState {
             pending_profile_delete: None,
             pending_credential_deletes: HashSet::new(),
             sessions: IndexMap::new(),
+            workspace_size: [1280.0, 800.0],
             session_rail_width: SESSION_RAIL_DEFAULT_WIDTH,
             session_rail_drag_saved_width: None,
             rail_hovered_session: None,
@@ -2936,6 +2977,11 @@ impl AppState {
                 .map_or(&mut self.fallback_diff, |r| &mut r.diff_state),
             None => &mut self.fallback_diff,
         }
+    }
+
+    pub(crate) fn split_width(&self) -> f32 {
+        let width = self.workspace_size[0];
+        if self.sessions.len() > 1 { width - self.clamped_session_rail_width(width) } else { width }
     }
 
     pub fn sidebar_pane_mut(&mut self, id: SessionId) -> &mut PaneState {
@@ -3240,12 +3286,15 @@ impl AppState {
         self.connections = data.connections;
     }
 
-    fn insert_session(&mut self, session: SessionState) {
-        let index = self.sessions.get_index_of(&session.id).unwrap_or_else(|| {
+    fn insert_session(&mut self, mut session: SessionState) {
+        let index = if let Some((index, _, old)) = self.sessions.get_full(&session.id) {
+            session.copy_pane_layout(old);
+            index
+        } else {
             self.sessions.values()
                 .rposition(|other| other.profile.id == session.profile.id)
                 .map_or(self.sessions.len(), |last| last + 1)
-        });
+        };
         self.sessions.shift_insert(index, session.id, session);
     }
 
@@ -3289,21 +3338,8 @@ impl AppState {
         let Some(src_sid) = from_sid.filter(|&id| id != to_sid) else {
             return;
         };
-        let Some((sb_w, sb_open, ins_w, ins_open)) = self.sessions.get(&src_sid).map(|s| {
-            (
-                s.sidebar_pane.width(),
-                s.sidebar_pane.is_open(),
-                s.inspector_pane.width(),
-                s.inspector_pane.is_open(),
-            )
-        }) else {
-            return;
-        };
-        if let Some(dst) = self.sessions.get_mut(&to_sid) {
-            dst.sidebar_pane.set_width(sb_w);
-            dst.sidebar_pane.set_open(sb_open);
-            dst.inspector_pane.set_width(ins_w);
-            dst.inspector_pane.set_open(ins_open);
+        if let [Some(src), Some(dst)] = self.sessions.get_disjoint_mut([&src_sid, &to_sid]) {
+            dst.copy_pane_layout(src);
         }
     }
 
@@ -4013,24 +4049,10 @@ impl AppState {
                 .or_else(|| self.find_session_for_connection(connection_id))
                 .unwrap_or_else(|| self.alloc_session_id())
         };
-        let existing_panes = self.sessions.get(&session_id).map(|old| {
-            (
-                old.sidebar_pane.width(),
-                old.sidebar_pane.is_open(),
-                old.inspector_pane.width(),
-                old.inspector_pane.is_open(),
-            )
-        });
         let req_id = self.alloc_req_id();
         let mut session = SessionState::new(session_id, profile.clone(), req_id);
         session.target_database = database_override.clone().or_else(|| profile.database.clone());
         session.session_password = explicit_password.clone();
-        if let Some((sb_w, sb_open, ins_w, ins_open)) = existing_panes {
-            session.sidebar_pane.set_width(sb_w);
-            session.sidebar_pane.set_open(sb_open);
-            session.inspector_pane.set_width(ins_w);
-            session.inspector_pane.set_open(ins_open);
-        }
         self.insert_session(session);
         self.sync_pane_layout(prev_sid, session_id);
         self.rail_context_menu = None;
@@ -7009,25 +7031,12 @@ impl AppState {
         explicit_password: Option<String>,
         tx: &mut Tx,
     ) {
-        let Some((
-            conn_id,
-            dirty_tab_id,
-            old_profile_db,
-            old_cur_db,
-            sb_w,
-            sb_open,
-            ins_w,
-            ins_open,
-        )) = self.sessions.get(&session_id).map(|session| {
+        let Some((conn_id, dirty_tab_id, old_profile_db, old_cur_db)) = self.sessions.get(&session_id).map(|session| {
             (
                 session.profile.id,
                 session.first_dirty_table_tab_id(),
                 session.profile.database.clone(),
                 session.current_database_name().map(str::to_owned),
-                session.sidebar_pane.width(),
-                session.sidebar_pane.is_open(),
-                session.inspector_pane.width(),
-                session.inspector_pane.is_open(),
             )
         }) else {
             return;
@@ -7070,10 +7079,6 @@ impl AppState {
         let mut session = SessionState::new(session_id, profile.clone(), req_id);
         session.target_database = target_db.clone();
         session.session_password = explicit_password.clone();
-        session.sidebar_pane.set_width(sb_w);
-        session.sidebar_pane.set_open(sb_open);
-        session.inspector_pane.set_width(ins_w);
-        session.inspector_pane.set_open(ins_open);
         self.insert_session(session);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;

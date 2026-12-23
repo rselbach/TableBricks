@@ -12,7 +12,7 @@ use crate::icons;
 use crate::platform::{self, Action};
 use crate::state::{
     AppState, CONSOLE_MIN_HEIGHT, ColumnLoadState, ConnectedData, ConnectionState, PickerKind, SessionState,
-    SidebarTab, TabContent,
+    SidebarTab, TabContent, WORKSPACE_MAIN_MIN_WIDTH,
 };
 use crate::theme;
 use crate::views::{empty_cta, inspector, pill_badge, query_editor, session_rail, staged_diff, table_grid, update_card};
@@ -31,16 +31,17 @@ pub fn build(
 
     let sid = session.id;
     let show_rail = s.sessions.len() > 1;
-    let window_w = cx.window_layout("workspace-root").map_or(1280.0, |r| r[2]);
+    let window_w = s.workspace_size[0];
     let mut sidebar_state = session.sidebar_pane;
     let mut inspector_state = session.inspector_pane;
-    let mut rail_w = if show_rail {
-        s.clamped_session_rail_width(window_w)
-    } else {
-        0.0
-    };
-    // Reserve room for the grid actions without changing the user's preferred pane widths.
-    let pane_budget = window_w - 300.0;
+    let split_width = s.split_width();
+    let mut rail_w = window_w - split_width;
+    let inspector_open = session.inspector_visible(split_width);
+    if !inspector_open {
+        inspector_state.set_open(false);
+    }
+    // An explicit request for Details may use the compact query toolbar.
+    let pane_budget = window_w - if inspector_open { 300.0 } else { WORKSPACE_MAIN_MIN_WIDTH };
     inspector_state.set_width(
         inspector_state
             .width()
@@ -53,7 +54,8 @@ pub fn build(
     );
     rail_w = rail_w.min((pane_budget - sidebar_state.shown_width() - inspector_state.shown_width()).max(0.0));
     let split_inset = (cx.titlebar_inset() - rail_w).max(0.0);
-    let toolbar = build_toolbar(session, k);
+    let console_open = session.console_visible(s.workspace_size[1]);
+    let toolbar = build_toolbar(session, console_open, inspector_open, k);
     let sidebar = build_sidebar(s, session, sidebar_state.width(), k, layer);
     let inspector_pane = inspector::build(session, k);
     let review = match session.active_tab().map(|tab| &tab.content) {
@@ -69,7 +71,7 @@ pub fn build(
         .h_full()
         .min_h(0.0)
         .child(build_stage(s, session, k, cx, layer));
-    if session.console_open && review.is_none() {
+    if console_open && review.is_none() {
         let height = cx.layout_size("workspace-main-inner").map_or(752.0, |size| size[1]);
         main = main.child(build_console_drawer(session, height, k));
     }
@@ -85,6 +87,11 @@ pub fn build(
             move |s: &mut AppState| s.inspector_pane_mut(sid),
             inspector_pane,
         )
+        .on_inspector_width_change(move |s: &mut AppState, _| {
+            if let Some(session) = s.sessions.get_mut(&sid) {
+                session.inspector_resized(split_width);
+            }
+        })
         .toolbar(toolbar)
         .titlebar_inset(split_inset)
         .flat_main(true)
@@ -127,7 +134,7 @@ pub fn build(
         .child(accent_strip)
 }
 
-fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
+fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: bool, k: &Kit) -> Toolbar {
     let c = &k.c;
     let has_connected = session.status.as_connected().is_some();
     let supports_multi_db = session.profile.engine.supports_multi_database();
@@ -213,7 +220,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
         )
         .child(
             IconButton::new(&icons::TERMINAL)
-                .variant(if session.console_open {
+                .variant(if console_open {
                     IconButtonVariant::Ghost
                 } else {
                     IconButtonVariant::GhostMuted
@@ -229,7 +236,7 @@ fn build_toolbar(session: &SessionState, k: &Kit) -> Toolbar {
         )
         .child(
             IconButton::new(&icons::INSPECTOR)
-                .variant(if session.inspector_pane.is_open() {
+                .variant(if inspector_open {
                     IconButtonVariant::Ghost
                 } else {
                     IconButtonVariant::GhostMuted
@@ -1160,7 +1167,7 @@ fn build_console_drawer(session: &SessionState, container_h: f32, k: &Kit) -> El
                 .label("Hide console log")
                 .on_press(|s: &mut AppState| {
                     if let Some(sess) = s.active_session_mut() {
-                        sess.console_open = false;
+                        sess.console_open = Some(false);
                     }
                 })
                 .build(k),

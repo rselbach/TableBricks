@@ -55,6 +55,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let base = base.child(
         el().key("tb-screen-slot")
+            .on_layout_tx(|s: &mut AppState, [_, _, w, h], tx| {
+                if s.workspace_size == [w, h] {
+                    tx.live_only();
+                } else {
+                    s.workspace_size = [w, h];
+                    tx.instant();
+                }
+            })
             .w_full()
             .grow(1.0)
             .shrink()

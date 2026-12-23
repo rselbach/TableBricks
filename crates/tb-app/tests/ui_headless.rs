@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rune::{ColorScheme, Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
 use rune_kit::diff::DiffMode;
-use tb_app::platform::{Action, dispatch_action};
+use tb_app::platform::{Action, MenuContext, dispatch_action};
 use tb_app::scenes::{reset_to_sample_state, sample_store_data};
 use tb_app::state::{
     AppState, GridRows, CONSOLE_DEFAULT_HEIGHT, CONSOLE_MIN_HEIGHT, CONSOLE_MIN_STAGE_HEIGHT, ConnectionState,
@@ -96,7 +96,7 @@ fn workspace_database_picker_and_pane_toggles_work() {
         },
     });
     rt.frame(0.0);
-    assert!(!rt.state.active_session().expect("session").console_open);
+    assert_eq!(rt.state.active_session().expect("session").console_open, Some(false));
     assert!(rt.find("workspace-console").is_none());
 
     rt.key(KeyEvent {
@@ -152,6 +152,83 @@ fn workspace_database_picker_and_pane_toggles_work() {
 }
 
 #[test]
+fn responsive_workspace_restores_pane_widths_and_respects_explicit_toggles() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-sql-editor-dark");
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.sidebar_pane.set_width(280.0);
+        session.inspector_pane.set_width(328.0);
+    });
+    settle_frames(&mut rt);
+    let wide = element_rect(&rt, "workspace-main-inner");
+    let tab = rt.state.active_session().expect("session").active_tab.expect("tab").get();
+    let results = format!("query-results-pane-{tab}");
+    for (width, height) in [(860.0, 800.0), (1280.0, 560.0), (1152.0, 720.0), (1280.0, 800.0), (860.0, 560.0)] {
+        rt.set_viewport((width, height), 1.0);
+        settle_frames(&mut rt);
+        let menu = MenuContext::from_state(&rt.state);
+        let full = width > 860.0;
+        assert_eq!(menu.inspector_open, full);
+        assert_eq!(menu.console_open, height > 560.0);
+        assert_eq!(rt.find("workspace-console").is_some(), menu.console_open);
+        let main = element_rect(&rt, "workspace-main-inner");
+        assert!((main[2] - (width - 280.0 - if full { 328.0 } else { 0.0 })).abs() <= 2.0, "{main:?}");
+        if (width, height) == (1280.0, 800.0) {
+            assert_eq!(main, wide);
+        }
+    }
+    let expanded = element_rect(&rt, &results)[3];
+    click_button_by_label(&mut rt, "Toggle console log");
+    click_button_by_label(&mut rt, "Toggle inspector");
+    for _ in 0..24 {
+        rt.frame(1.0 / 60.0);
+    }
+    let menu = MenuContext::from_state(&rt.state);
+    assert!(menu.console_open && menu.inspector_open);
+    assert!(rt.find("workspace-console").is_some());
+    assert!(element_rect(&rt, &results)[3] < expanded);
+    let main = element_rect(&rt, "workspace-main-inner");
+    assert!((298.0..400.0).contains(&main[2]), "{main:?}");
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.inspector_pane.width(), 328.0);
+    assert_eq!(session.sidebar_pane.width(), 280.0);
+    for key in ['2', '3'] {
+        rt.key(KeyEvent { key: Key::Command(key), mods: Mods { cmd: true, ..Default::default() } });
+    }
+    for _ in 0..24 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    settle_frames(&mut rt);
+    let menu = MenuContext::from_state(&rt.state);
+    assert!(!menu.console_open && !menu.inspector_open);
+    assert!(rt.find("workspace-console").is_none());
+    assert!(element_rect(&rt, "workspace-main-inner")[2] > wide[2]);
+}
+
+#[test]
+fn responsive_workspace_keeps_resized_details_open_across_sessions() {
+    let mut rt = sample_runtime(true);
+    rt.set_viewport((1152.0, 720.0), 1.0);
+    apply_scene(&mut rt, "workspace-multi-session-dark");
+    settle_frames(&mut rt);
+    let (x, y) = rt.find("inspector-grip").expect("Details resize handle");
+    let initial = rt.state.active_session().expect("session").inspector_pane.width();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 64.0, y);
+    rt.pointer_up(x - 64.0, y);
+    settle_frames(&mut rt);
+    for id in [1, 2, 1] {
+        rt.update(|s, tx| s.switch_to_session(tb_core::SessionId::new(id), tx));
+        settle_frames(&mut rt);
+        assert!(MenuContext::from_state(&rt.state).inspector_open);
+        assert_eq!(rt.state.active_session().expect("session").inspector_pane.width(), initial + 64.0);
+        assert!(element_rect(&rt, "workspace-main-inner")[2] < 400.0);
+    }
+}
+
+#[test]
 fn query_actions_fit_and_execute_the_visible_scope_with_both_panes_open() {
     for scene in ["workspace-connected-dark", "workspace-multi-session-dark"] {
         let mut rt = sample_runtime(true);
@@ -168,6 +245,11 @@ fn query_actions_fit_and_execute_the_visible_scope_with_both_panes_open() {
         });
         for size in [(1280.0, 800.0), (1152.0, 720.0), (860.0, 560.0)] {
             rt.set_viewport(size, 1.0);
+            settle_frames(&mut rt);
+            if !MenuContext::from_state(&rt.state).inspector_open {
+                click_button_by_label(&mut rt, "Toggle inspector");
+                settle_frames(&mut rt);
+            }
             for selection in [false, true] {
                 rt.update(|s, _| {
                     let editor = s.active_query_editor_mut();
@@ -221,6 +303,8 @@ fn narrow_query_menu_keeps_run_all_separate_from_an_empty_selection() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-sql-editor-dark");
     rt.set_viewport((860.0, 560.0), 1.0);
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Toggle inspector");
     rt.update(|s, _| {
         let session = s.active_session_mut().expect("session");
         session.profile.safety = SafetyPolicy::ConfirmWrites;
@@ -5691,6 +5775,8 @@ fn console_log_pane_resizes_clamps_cancels_and_resets_on_double_click() {
     assert_eq!(rt.state.active_session().expect("session").console_height, saved_h);
     assert_eq!(element_rect(&rt, "workspace-console")[3], saved_h);
 
+    rt.set_viewport((1280.0, 560.0), 1.0);
+    settle_frames(&mut rt);
     let (hx, hy) = rt.find("console-resize-handle").expect("console resize handle");
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
@@ -5702,9 +5788,10 @@ fn console_log_pane_resizes_clamps_cancels_and_resets_on_double_click() {
         rt.state.active_session().expect("session").console_height,
         CONSOLE_DEFAULT_HEIGHT
     );
+    assert!(MenuContext::from_state(&rt.state).console_open);
     assert_eq!(
         element_rect(&rt, "workspace-console")[3],
-        CONSOLE_DEFAULT_HEIGHT
+        rt.state.active_session().expect("session").clamped_console_height(element_rect(&rt, "workspace-main-inner")[3])
     );
 }
 
@@ -11746,7 +11833,8 @@ fn multi_session_rail_resize_click_hover_close_dirty_guard_and_shortcuts() {
 
     rt.set_viewport((860.0, 560.0), 1.0);
     settle_frames(&mut rt);
-    assert!(element_rect(&rt, "workspace-main-inner")[2] >= 298.0);
+    let main = element_rect(&rt, "workspace-main-inner");
+    assert!(main[2] >= 398.0, "{main:?}");
     rt.set_viewport((1280.0, 800.0), 1.0);
     settle_frames(&mut rt);
 

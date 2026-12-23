@@ -95,8 +95,8 @@ impl MenuContext {
         let in_workspace = active.is_some();
         let can_edit_connection = in_workspace || s.launcher_selected.is_some();
         let sidebar_open = active.is_some_and(|sess| sess.sidebar_pane.is_open());
-        let console_open = active.is_some_and(|sess| sess.console_open);
-        let inspector_open = active.is_some_and(|sess| sess.inspector_pane.is_open());
+        let console_open = active.is_some_and(|sess| sess.console_visible(s.workspace_size[1]));
+        let inspector_open = active.is_some_and(|sess| sess.inspector_visible(s.split_width()));
         let can_check_updates = !matches!(
             s.update.snapshot.status,
             UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
@@ -517,16 +517,18 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             }
         }
         Action::ToggleConsole => {
+            let height = s.workspace_size[1];
             if let Some(session) = s.active_session_mut() {
-                session.console_open = !session.console_open;
+                session.console_open = Some(!session.console_visible(height));
                 true
             } else {
                 false
             }
         }
         Action::ToggleInspector => {
+            let width = s.split_width();
             if let Some(session) = s.active_session_mut() {
-                session.inspector_pane.toggle();
+                session.toggle_inspector(width);
                 true
             } else {
                 false
@@ -1672,7 +1674,7 @@ mod tests {
         let sid = s.alloc_session_id();
         let mut session = SessionState::new(sid, s.connections[0].clone(), RequestId::new(1));
         session.status = ConnectionState::Disconnected { reason: None };
-        session.console_open = true;
+        session.console_open = Some(true);
         session.inspector_pane.set_open(false);
         s.sessions.insert(sid, session);
         s.screen = Screen::Workspace(sid);
