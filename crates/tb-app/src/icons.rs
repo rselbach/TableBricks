@@ -139,6 +139,12 @@ pub static FILTER: Icon = Icon {
     body: r#"<path d="M2.5 4H13.5M4.8 8H11.2M6.8 12H9.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
 
+pub static CLEAR_SORT: Icon = Icon {
+    name: "tb-clear-sort",
+    view: 16.0,
+    body: r#"<path d="M2 3H14M2 7.5H7M2 12H5M10 9L14 13M14 9L10 13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
 pub static COPY: Icon = Icon {
     name: "tb-copy",
     view: 16.0,

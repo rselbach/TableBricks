@@ -577,6 +577,71 @@ fn workspace_view_modes_switch_between_data_structure_and_indexes() {
 }
 
 #[test]
+fn grid_sort_stays_in_the_header_and_leaves_room_for_the_filter() {
+    let mut rt = sample_runtime(true);
+    rt.set_viewport((860.0, 560.0), 1.0);
+    apply_scene(&mut rt, "workspace-multi-session-dark");
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Toggle inspector");
+    for _ in 0..36 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (x, y) = rt.find("table-filter-input").expect("filter");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.key(KeyEvent::from(Key::Text("enrolled = true".into())));
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+    let sorted = element_rect(&rt, "table-filter-input");
+    assert!(sorted[2] >= 150.0, "{sorted:?}");
+    let elements = rt.elements();
+    let header = find_el_by_path_suffix(&elements, "/header/student_id").expect("student ID header");
+    assert!(find_el_by_path_suffix(&elements, "/header/student_id/inner/sort").is_some());
+    let (x, y) = (header.rect[0] + 12.0, header.rect[1] + header.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    let clear = "Clear sort by student_id (descending)";
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label() == Some(clear) && node.description().is_none()
+    }));
+    click_button_by_label(&mut rt, clear);
+    settle_frames(&mut rt);
+    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+    assert!(tab.sort.is_none() && tab.data_table.sort().is_none());
+    assert_eq!(tab.applied_filter.as_deref(), Some("enrolled = true"));
+    assert_eq!(element_rect(&rt, "table-filter-input"), sorted);
+
+    rt.update(|s, tx| {
+        s.sort_active_tab("student_id".into(), true);
+        let tab = s.active_session_mut().and_then(SessionState::active_table_tab_mut).expect("table");
+        tab.data_table.hide_column("student_id");
+        tx.focus_when_shown("table-clear-sort", true);
+    });
+    settle_frames(&mut rt);
+    assert!(find_el_by_key(&rt.elements(), "table-clear-sort").focused);
+    rt.key(KeyEvent::from(Key::Text(" ".into())));
+    settle_frames(&mut rt);
+    assert!(rt.state.active_session().and_then(SessionState::active_table_tab).expect("table").sort.is_none());
+}
+
+#[test]
+fn grid_sort_keeps_the_original_direction_when_staged_edits_block_sorting() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-staged-edits-dark");
+    settle_frames(&mut rt);
+    let elements = rt.elements();
+    let header = find_el_by_path_suffix(&elements, "/header/student_id").expect("student ID header");
+    let (x, y) = (header.rect[0] + 12.0, header.rect[1] + header.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+    assert!(tab.diff_drawer_open);
+    assert_eq!(tab.data_table.sort(), Some(("student_id", rune_kit::SortDir::Ascending)));
+}
+
+#[test]
 fn workspace_filter_bar_applies_and_clears_where_clause() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");

@@ -4807,21 +4807,22 @@ impl AppState {
             let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
                 return;
             };
-            if tab.staged.has_changes() || tab.committing {
+            let blocked = tab.staged.has_changes() || tab.committing;
+            if blocked {
                 tab.diff_drawer_open = true;
-                true
             } else {
-                let dir = if ascending {
-                    SortDir::Ascending
-                } else {
-                    SortDir::Descending
-                };
-                tab.data_table.set_sort(column.clone(), dir);
                 tab.sort = Some(SortSpec { column, ascending });
                 tab.offset = 0;
                 tab.clear_selection();
-                false
             }
+            // Rune toggles the header before invoking on_sort, even if staged edits block the request.
+            if let Some(sort) = &tab.sort {
+                let dir = if sort.ascending { SortDir::Ascending } else { SortDir::Descending };
+                tab.data_table.set_sort(sort.column.clone(), dir);
+            } else {
+                tab.data_table.clear_sort();
+            }
+            blocked
         };
         if blocked {
             self.set_notice("Commit or discard staged changes before sorting rows", true);

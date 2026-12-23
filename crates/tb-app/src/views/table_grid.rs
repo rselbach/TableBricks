@@ -328,36 +328,6 @@ fn build_data_view(
         );
     }
 
-    if let Some(sort) = &tab.sort {
-        let dir = if sort.ascending { "ASC" } else { "DESC" };
-        filter_bar = filter_bar.child(
-            row()
-                .key("filter-sort-chip")
-                .shrink()
-                .max_w(120.0)
-                .role("button")
-                .label(format!("Clear sort {} {dir}", sort.column))
-                .focusable(true)
-                .h(24.0)
-                .px(8.0)
-                .gap(4.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(0.5, c.border_base)
-                .hover(c.hover)
-                .on_press(|s: &mut AppState| s.clear_active_tab_sort())
-                .child(
-                    text(format!("{} {dir}", sort.column))
-                        .shrink()
-                        .truncate()
-                        .font(k.ty.small)
-                        .color(c.text_muted),
-                )
-                .child(icon(k.glyph.close, 11.0).color(c.icon_muted)),
-        );
-    }
-
     let mut stage = col()
         .key("data-view-root")
         .w_full()
@@ -516,6 +486,21 @@ fn build_data_grid(
     );
     for column in grid_columns(&page.columns, false) {
         table = table.column(column);
+    }
+
+    // Rune marks the sorted column. Keep Clear Sort reachable even when that column is hidden.
+    if let Some(sort) = &tab.sort {
+        let direction = if sort.ascending { "ascending" } else { "descending" };
+        table = table.header_el(
+            "#",
+            IconButton::new(&icons::CLEAR_SORT)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(format!("Clear sort by {} ({direction})", sort.column))
+                .on_press(AppState::clear_active_tab_sort)
+                .build(k)
+                .key("table-clear-sort"),
+        );
     }
 
     let visible_columns = table.visible_columns(s);
