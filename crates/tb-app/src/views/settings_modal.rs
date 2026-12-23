@@ -306,7 +306,7 @@ pub fn build_settings_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
 fn perform_update_action(s: &mut AppState, tx: &mut Tx) {
     match &s.update.snapshot.status {
-        UpdateStatus::Ready { .. } => s.restart_to_update(),
+        UpdateStatus::Ready { .. } => s.restart_to_update(tx),
         UpdateStatus::Available { .. } => s.open_update_download(tx),
         UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. } => {}
         UpdateStatus::Disabled | UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Failed(_) => {

@@ -513,31 +513,8 @@ fn build_data_grid(
                 .map_or_else(|| format!("r-{i}"), |t| t.row_id_string(i));
             Cow::Owned(row_id)
         },
-    )
-    .column(
-        TableColumn::new("#", "#")
-            .width(56.0)
-            .min(44.0)
-            .max(88.0)
-            .align(Align::End)
-            .resizable(false),
     );
-
-    for col_meta in &page.columns {
-        let extra = if col_meta.foreign_key.as_ref().is_some_and(ForeignKeyRef::is_resolvable) {
-            20.0
-        } else {
-            0.0
-        };
-        let mut column = TableColumn::new(&col_meta.name, &col_meta.name)
-            .width(initial_col_width(col_meta) + extra)
-            .min(68.0)
-            .max(640.0)
-            .sortable()
-            .resizable(true);
-        if is_numeric_udt(&col_meta.udt_name) {
-            column = column.align(Align::End);
-        }
+    for column in grid_columns(&page.columns, false) {
         table = table.column(column);
     }
 
@@ -940,6 +917,49 @@ fn build_data_grid(
     }
 }
 
+pub(super) fn grid_columns(columns: &[ColumnMeta], query: bool) -> impl Iterator<Item = TableColumn> {
+    let gutter = TableColumn::new("#", "#")
+        .width(if query { 52.0 } else { 56.0 })
+        .min(44.0)
+        .max(if query { 84.0 } else { 88.0 })
+        .align(Align::End)
+        .resizable(false);
+    std::iter::once(gutter).chain(columns.iter().enumerate().map(move |(idx, meta)| {
+        // SQL results can have duplicate aliases. Use positional keys for those columns.
+        let id = if query { format!("c-{idx}") } else { meta.name.clone() };
+        let extra = if meta.foreign_key.as_ref().is_some_and(ForeignKeyRef::is_resolvable) { 20.0 } else { 0.0 };
+        let mut column = TableColumn::new(id, &meta.name)
+            .width(initial_col_width(meta) + extra)
+            .min(68.0)
+            .max(640.0)
+            .resizable(true);
+        if !query {
+            column = column.sortable();
+        }
+        if is_numeric_udt(&meta.udt_name) {
+            column = column.align(Align::End);
+        }
+        column
+    }))
+}
+
+pub(crate) fn reveal_edit_column(
+    key: &str,
+    state: &mut rune_kit::TableState,
+    columns: &[ColumnMeta],
+    query: bool,
+    col: usize,
+    tx: &mut Tx,
+) {
+    let declared: Vec<_> = grid_columns(columns, query).collect();
+    let Some(target) = declared.get(col + 1) else { return };
+    state.show_column(target.id());
+    let visible = state.visible_columns(&declared);
+    if let Some(index) = visible.iter().position(|c| c.id() == target.id()) {
+        reveal_grid_column(key, grid_column_bounds(state, &visible, index), tx);
+    }
+}
+
 pub(super) fn grid_key(
     s: &mut AppState,
     ev: &KeyEvent,
@@ -1031,6 +1051,9 @@ fn reveal_grid_column(table_key: &str, bounds: Option<(f32, f32)>, tx: &mut Tx) 
             if x != pos.offset[0] {
                 tx.scroll_to_x(viewport, x);
             }
+        } else {
+            // A background tab's viewport mounts on the next frame.
+            tx.scroll_to_x(viewport, left);
         }
     });
 }
@@ -2059,7 +2082,7 @@ pub(crate) fn is_numeric_udt(udt: &str) -> bool {
     )
 }
 
-pub(crate) fn initial_col_width(col: &ColumnMeta) -> f32 {
+fn initial_col_width(col: &ColumnMeta) -> f32 {
     let base: f32 = match col.udt_name.as_str() {
         "uuid" => 248.0,
         "timestamptz" | "timestamp" => 214.0,

@@ -497,7 +497,6 @@ pub enum OverlayState {
     DeleteConfirm(ConnectionId),
     Settings,
     About,
-    QuitConfirm,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -633,6 +632,12 @@ impl GridSelection {
 }
 
 impl RowKey {
+    fn focus_editor(self, key: String, tx: &mut Tx) {
+        tx.scroll_into_view_in(key.clone(), self.id_string());
+        tx.scroll_into_view_in(key, "inline-editor-anchor");
+        tx.focus_when_shown("inline-cell-editor", true);
+    }
+
     fn id_string(self) -> String {
         match self {
             Self::Draft(id) => id.to_string(),
@@ -723,12 +728,12 @@ impl ActiveCellEdit {
         next.map(|col| (self.row_key, col))
     }
 
-    fn into_value(mut self) -> StagedCellValue {
-        let text = std::mem::take(&mut self.edit.text);
+    fn value(&self) -> StagedCellValue {
+        let text = &self.edit.text;
         match self.origin {
             EditOrigin::Null if text.is_empty() => StagedCellValue::Null,
             EditOrigin::Default if text.is_empty() || text == "DEFAULT" => StagedCellValue::DefaultExpr,
-            _ => StagedCellValue::Literal(text),
+            _ => StagedCellValue::Literal(text.clone()),
         }
     }
 }
@@ -1734,7 +1739,67 @@ pub struct WorkspaceTab {
     pub content: TabContent,
 }
 
+#[derive(Clone, Copy)]
+enum CloseTarget {
+    Tab(SessionId, TabId),
+    Session(SessionId),
+    App,
+}
+
+enum CloseBlocker {
+    InlineEdit(Option<usize>),
+    Staged,
+    Running(&'static str),
+}
+
 impl WorkspaceTab {
+    fn has_staged_work(&self) -> bool {
+        match &self.content {
+            TabContent::Table(t) => t.staged.has_changes() || t.committing,
+            TabContent::Query(q) => q.has_staged_changes() || q.is_committing(),
+        }
+    }
+
+    fn close_blocker(&self) -> Option<CloseBlocker> {
+        match &self.content {
+            TabContent::Table(t) if t.editing_cell.is_some() => return Some(CloseBlocker::InlineEdit(None)),
+            TabContent::Query(q) => {
+                if q.running {
+                    return Some(CloseBlocker::Running("Cancel the query or wait for it to finish before closing."));
+                }
+                if q.explain_loading {
+                    return Some(CloseBlocker::Running("Wait for the query plan to finish before closing."));
+                }
+                if let Some(index) = q.results.iter().position(|r| r.editing_cell.is_some()) {
+                    return Some(CloseBlocker::InlineEdit(Some(index)));
+                }
+            }
+            _ => {}
+        }
+        self.has_staged_work().then_some(CloseBlocker::Staged)
+    }
+
+    fn recover_inline_editor(&mut self, result: Option<usize>, tx: &mut Tx) {
+        let (key, state, columns, edit) = match &mut self.content {
+            TabContent::Table(tab) => {
+                tab.view_mode = TableViewMode::Data;
+                let Some(page) = &tab.page else { return };
+                (format!("tb-data-{}", tab.tab_id.get()), &mut tab.data_table, &page.columns, &tab.editing_cell)
+            }
+            TabContent::Query(q) => {
+                let Some(index) = result else { return };
+                q.show_explain = false;
+                q.active_result = index;
+                let Some(res) = q.active_result_state_mut() else { return };
+                (res.table_key.clone(), &mut res.table, &res.statement.columns, &res.editing_cell)
+            }
+        };
+        if let Some(edit) = edit {
+            crate::views::table_grid::reveal_edit_column(&key, state, columns, result.is_some(), edit.col_idx, tx);
+            edit.row_key.focus_editor(key, tx);
+        }
+    }
+
     fn editing_cell_mut(&mut self) -> Option<&mut Option<ActiveCellEdit>> {
         match &mut self.content {
             TabContent::Table(tab) => Some(&mut tab.editing_cell),
@@ -2051,10 +2116,7 @@ impl SessionState {
     pub fn first_dirty_table_tab_id(&self) -> Option<TabId> {
         self.tabs
             .iter()
-            .find(|tab| match &tab.content {
-                TabContent::Table(t) => t.staged.has_changes() || t.committing,
-                TabContent::Query(q) => q.has_staged_changes() || q.is_committing(),
-            })
+            .find(|tab| tab.has_staged_work())
             .map(|tab| tab.id)
     }
 
@@ -2101,6 +2163,37 @@ impl SessionState {
             return Err("Undo deletion on this row before editing cells".to_owned());
         }
         Ok(Some(grid))
+    }
+
+    // Route through the normal grid validation without navigating to a background editor.
+    fn stage_for_close(&mut self, tid: TabId, result: Option<usize>) -> Result<(), String> {
+        let previous = self.active_tab.replace(tid);
+        let previous_result = result.and_then(|index| {
+            let q = self.active_query_tab_mut()?;
+            let saved = (q.active_result, q.show_explain);
+            q.active_result = index;
+            q.show_explain = false;
+            Some(saved)
+        });
+        let outcome = self.stage_inline_edit();
+        if let Some(saved) = previous_result
+            && let Some(q) = self.active_query_tab_mut()
+        {
+            (q.active_result, q.show_explain) = saved;
+        }
+        self.active_tab = previous;
+        outcome
+    }
+
+    fn stage_inline_edit(&mut self) -> Result<(), String> {
+        let Some(edit) = self.active_tab_mut()
+            .and_then(WorkspaceTab::editing_cell_mut)
+            .and_then(|edit| edit.as_ref())
+        else {
+            return Ok(());
+        };
+        let (row, col, value) = (edit.row_key, edit.col_idx, edit.value());
+        self.apply_grid_edit(row, GridEdit::Set(col, value))
     }
 
     fn apply_grid_edit(&mut self, row: RowKey, edit: GridEdit) -> Result<(), String> {
@@ -4221,37 +4314,61 @@ impl AppState {
         self.sync_window_title(tx);
     }
 
-    pub fn close_tab(&mut self, tab_id: TabId, tx: &mut Tx) {
-        let Screen::Workspace(session_id) = self.screen else {
-            return;
-        };
-        let (is_dirty, pos) = {
-            let Some(session) = self.sessions.get_mut(&session_id) else {
-                return;
-            };
-            let is_dirty = session.tabs.iter().find(|t| t.id == tab_id).is_some_and(|wtab| {
-                match &wtab.content {
-                    TabContent::Table(t) => t.staged.has_changes() || t.committing,
-                    TabContent::Query(q) => q.has_staged_changes() || q.is_committing(),
-                }
+    fn can_close(&mut self, target: CloseTarget, tx: &mut Tx) -> bool {
+        loop {
+            let blocker = self.sessions.iter().find_map(|(&sid, session)| {
+                session.tabs.iter().find_map(|tab| {
+                    let included = match target {
+                        CloseTarget::Tab(session_id, tab_id) => sid == session_id && tab.id == tab_id,
+                        CloseTarget::Session(session_id) => sid == session_id,
+                        CloseTarget::App => true,
+                    };
+                    if !included {
+                        return None;
+                    }
+                    tab.close_blocker().map(|reason| (sid, tab.id, reason))
+                })
             });
-            if is_dirty {
-                (true, 0)
-            } else {
-                let Some(pos) = session.tabs.iter().position(|t| t.id == tab_id) else {
-                    return;
-                };
-                (false, pos)
+            let Some((sid, tid, reason)) = blocker else { return true };
+            let message = match reason {
+                CloseBlocker::Running(message) => message.to_owned(),
+                CloseBlocker::Staged => "Review staged edits before closing.".to_owned(),
+                CloseBlocker::InlineEdit(result) => {
+                    let Some(session) = self.sessions.get_mut(&sid) else { return false };
+                    match session.stage_for_close(tid, result) {
+                        Ok(()) => continue,
+                        Err(message) => message,
+                    }
+                }
+            };
+            if !matches!(self.overlay, OverlayState::None | OverlayState::Settings | OverlayState::About) {
+                self.set_notice("Finish or cancel the open dialog before closing.", true);
+                return false;
             }
-        };
-        if is_dirty {
-            self.focus_dirty_table_tab(session_id, tab_id, tx);
-            self.set_notice("Commit or discard staged changes before closing tab", true);
+            self.overlay = OverlayState::None;
+            self.switch_to_session(sid, tx);
+            self.activate_tab(tid, tx);
+            match reason {
+                CloseBlocker::Staged => self.focus_dirty_table_tab(sid, tid, tx),
+                CloseBlocker::InlineEdit(result) => {
+                    if let Some(tab) = self.active_session_mut().and_then(SessionState::active_tab_mut) {
+                        tab.recover_inline_editor(result, tx);
+                    }
+                }
+                CloseBlocker::Running(_) => {}
+            }
+            self.set_notice(message, true);
+            return false;
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_id: TabId, tx: &mut Tx) {
+        let Screen::Workspace(session_id) = self.screen else { return };
+        if !self.can_close(CloseTarget::Tab(session_id, tab_id), tx) {
             return;
         }
-        let Some(session) = self.sessions.get_mut(&session_id) else {
-            return;
-        };
+        let Some(session) = self.sessions.get_mut(&session_id) else { return };
+        let Some(pos) = session.tabs.iter().position(|t| t.id == tab_id) else { return };
         session.tabs.remove(pos);
         if session.active_tab == Some(tab_id) {
             let next_id = if pos < session.tabs.len() {
@@ -5096,7 +5213,6 @@ impl AppState {
         let Some(wtab_mut) = self.sessions.get_mut(&sid).and_then(SessionState::active_tab_mut) else {
             return false;
         };
-        let row_id = row_key.id_string();
         let table_key = match &mut wtab_mut.content {
             TabContent::Table(tab_mut) => {
                 tab_mut.editing_cell = Some(active_edit);
@@ -5114,9 +5230,7 @@ impl AppState {
                 res_mut.table_key.clone()
             }
         };
-        tx.scroll_into_view_in(table_key.clone(), row_id);
-        tx.scroll_into_view_in(table_key, "inline-editor-anchor");
-        tx.focus_when_shown("inline-cell-editor", true);
+        row_key.focus_editor(table_key, tx);
         true
     }
 
@@ -5131,15 +5245,11 @@ impl AppState {
     }
 
     pub fn commit_inline_cell_edit(&mut self) {
-        let Some(edit) = self
-            .active_session_mut()
-            .and_then(SessionState::active_tab_mut)
-            .and_then(WorkspaceTab::editing_cell_mut)
-            .and_then(Option::take)
-        else {
-            return;
-        };
-        self.apply_grid_edit(edit.row_key, GridEdit::Set(edit.col_idx, edit.into_value()));
+        if let Some(session) = self.active_session_mut()
+            && let Err(reason) = session.stage_inline_edit()
+        {
+            self.set_notice(reason, true);
+        }
     }
 
     pub fn commit_and_advance_inline_cell_edit(&mut self, backward: bool, tx: &mut Tx) -> bool {
@@ -6862,20 +6972,7 @@ impl AppState {
     }
 
     pub fn close_session(&mut self, session_id: SessionId, tx: &mut Tx) {
-        let Some(dirty_tab_id) = self
-            .sessions
-            .get(&session_id)
-            .map(SessionState::first_dirty_table_tab_id)
-        else {
-            return;
-        };
-        if let Some(dirty_tab_id) = dirty_tab_id {
-            self.switch_to_session(session_id, tx);
-            self.focus_dirty_table_tab(session_id, dirty_tab_id, tx);
-            self.set_notice(
-                "Commit or discard staged edits before closing this connection tab.",
-                true,
-            );
+        if !self.sessions.contains_key(&session_id) || !self.can_close(CloseTarget::Session(session_id), tx) {
             return;
         }
         let next_active = self.sessions.get_index_of(&session_id).and_then(|idx| {
@@ -6984,7 +7081,13 @@ impl AppState {
 
     fn handle_update_event(&mut self, event: UpdateHostEvent, tx: &mut Tx) {
         match event {
-            UpdateHostEvent::Changed(snapshot) => {
+            UpdateHostEvent::Changed(mut snapshot) => {
+                // Preference changes can resend the updater's last, pre-quit snapshot.
+                if matches!(snapshot.status, UpdateStatus::Installing { .. })
+                    && matches!(self.update.snapshot.status, UpdateStatus::Failed(UpdateFailure::Relaunch { .. }))
+                {
+                    snapshot.status = self.update.snapshot.status.clone();
+                }
                 if update_version_key(&self.update.snapshot.status)
                     != update_version_key(&snapshot.status)
                 {
@@ -7005,7 +7108,7 @@ impl AppState {
                 }
             }
             UpdateHostEvent::Quit => {
-                tx.quit();
+                tx.request_quit_with_reason(QuitReason::Update);
             }
         }
     }
@@ -8528,8 +8631,10 @@ impl AppState {
         }
     }
 
-    pub fn restart_to_update(&mut self) {
-        if let Some(ref bridge) = self.update_bridge {
+    pub fn restart_to_update(&mut self, tx: &mut Tx) {
+        if self.can_close(CloseTarget::App, tx)
+            && let Some(ref bridge) = self.update_bridge
+        {
             bridge.restart_to_update();
         }
     }
@@ -8578,24 +8683,25 @@ impl AppState {
             .any(SessionState::has_staged_edits_or_committing)
     }
 
-    pub fn handle_quit_request(&mut self, reason: QuitReason, _tx: &mut Tx) -> QuitResponse {
-        if reason == QuitReason::SessionEnd || !self.has_uncommitted_staged_edits() {
+    pub fn handle_close_request(&mut self, tx: &mut Tx) -> rune::CloseResponse {
+        if self.can_close(CloseTarget::App, tx) {
+            rune::CloseResponse::Close
+        } else {
+            rune::CloseResponse::Defer
+        }
+    }
+
+    pub fn handle_quit_request(&mut self, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
+        if self.can_close(CloseTarget::App, tx) {
             return QuitResponse::Quit;
         }
-        self.overlay = OverlayState::QuitConfirm;
-        QuitResponse::Defer
-    }
-
-    pub fn confirm_quit(&mut self, tx: &mut Tx) {
-        self.overlay = OverlayState::None;
-        tx.quit();
-    }
-
-    pub fn cancel_quit(&mut self, tx: &mut Tx) {
-        if matches!(self.overlay, OverlayState::QuitConfirm) {
-            self.overlay = OverlayState::None;
+        // The updater requests termination only after the bundle swap. Its relauncher can time out.
+        if reason == QuitReason::Update
+            && let UpdateStatus::Installing { version } = &self.update.snapshot.status
+        {
+            self.update.snapshot.status = UpdateStatus::Failed(UpdateFailure::Relaunch { version: version.clone() });
         }
-        tx.cancel_quit();
+        QuitResponse::Defer
     }
 
     pub fn sync_window_title(&self, tx: &mut Tx) {

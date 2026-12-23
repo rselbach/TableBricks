@@ -554,7 +554,9 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             }
         }
         Action::CloseWindow => {
-            tx.close_window();
+            if s.handle_close_request(tx) == rune::CloseResponse::Close {
+                tx.close_window();
+            }
             true
         }
         Action::Quit => {

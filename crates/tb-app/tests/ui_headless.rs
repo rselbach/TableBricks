@@ -1207,7 +1207,12 @@ fn workspace_update_ready_persists_across_tabs_collapse_dot_and_staged_warning()
     rt.frame(0.1);
 
     assert!(rt.state.has_uncommitted_staged_edits());
-    assert!(has_text(&rt, "Uncommitted staged edits stay local until committed."));
+    assert!(has_text(&rt, "Review staged changes before restarting."));
+    let (x, y) = rt.find("update-card-restart-btn").expect("restart");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    assert!(rt.find("staged-diff-drawer").is_some());
 }
 
 #[test]
@@ -8979,7 +8984,7 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
             rt.state
                 .status_notice
                 .as_ref()
-                .is_some_and(|n| n.message.contains("closing tab"))
+                .is_some_and(|n| n.message.contains("staged edits"))
         );
     }
 
@@ -12847,109 +12852,147 @@ fn export_reveal_toast_and_multi_mime_clipboard() {
 }
 
 #[test]
-fn quit_request_defers_for_staged_edits_and_allows_cancel_or_confirm() {
+fn close_shortcut_stages_the_active_edit_before_deciding_whether_to_close() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, tx| assert!(s.begin_cell_edit(RowKey::Existing(0), 2, tx)));
+    settle_frames(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("Troy and Abed".to_owned())));
+    rt.key(KeyEvent { key: Key::Command('w'), mods: Mods { cmd: true, ..Mods::default() } });
+    settle_frames(&mut rt);
+    let tab = rt.state.active_session().expect("session").active_table_tab().expect("table");
+    assert!(tab.editing_cell.is_none());
+    assert_eq!(tab.effective_cell(RowKey::Existing(0), 2), CellValue::Text("Troy and Abed".to_owned()));
+    assert!(rt.find("staged-diff-drawer").is_some());
+}
+
+#[test]
+fn closing_an_unchanged_background_editor_keeps_the_current_screen_and_tab() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, tx| {
+        let tid = s.active_session().expect("session").active_tab.expect("table");
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 2, tx));
+        s.open_new_query_tab(tx);
+        let current = s.active_session().expect("session").active_tab;
+        s.close_tab(tid, tx);
+        let session = s.active_session().expect("session");
+        assert_eq!(session.active_tab, current);
+        assert!(!session.tabs.iter().any(|tab| tab.id == tid));
+    });
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, tx| {
+        let sid = s.active_session().expect("session").id;
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 2, tx));
+        s.screen = Screen::Launcher;
+        s.overlay = OverlayState::Settings;
+        s.close_session(sid, tx);
+        assert!(!s.sessions.contains_key(&sid));
+        assert_eq!(s.screen, Screen::Launcher);
+        assert!(matches!(s.overlay, OverlayState::Settings));
+    });
+}
+
+#[test]
+fn session_close_preserves_an_inactive_edit_if_staging_fails() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 0, tx));
+        s.inline_cell_edit_mut().text = "101".to_owned();
+        let session = s.active_session_mut().expect("session");
+        session.profile.safety = SafetyPolicy::ReadOnly;
+        session.active_table_tab_mut().expect("table").view_mode = TableViewMode::Structure;
+        let other = session.tabs[1].id;
+        s.activate_tab(other, tx);
+    });
+    settle_frames(&mut rt);
+    rt.update(|s, tx| s.close_active_session(tx));
+    settle_frames(&mut rt);
+    let tab = rt.state.active_session().expect("session").active_table_tab().expect("table");
+    assert_eq!(tab.editing_cell.as_ref().expect("editor").edit.text, "101");
+    assert!(find_el_by_key(&rt.elements(), "inline-cell-editor").focused);
+    assert!(!tab.staged.has_changes());
+    rt.update(|_, tx| tx.scroll_to_x("tb-data-1/viewport-scroll-area/viewport", 3000.0));
+    settle_frames(&mut rt);
+    assert!(rt.find("inline-cell-editor").is_none());
+    rt.update(|s, tx| s.close_active_session(tx));
+    settle_frames(&mut rt);
+    assert!(find_el_by_key(&rt.elements(), "inline-cell-editor").focused);
+}
+
+#[test]
+fn closing_a_running_query_keeps_cancel_available_until_completion() {
+    let mut rt = sample_runtime(false);
+    apply_scene(&mut rt, "workspace-sql-editor-light");
+    let session = rt.state.active_session().expect("session");
+    let sid = session.id;
+    let tid = session.active_tab.expect("query");
+    let other = session.tabs[0].id;
+    rt.update(|s, tx| {
+        s.activate_tab(other, tx);
+        s.close_tab(tid, tx);
+    });
+    settle_frames(&mut rt);
+    let (x, y) = rt.find("query-cancel-btn").expect("running tab remains reachable");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    rt.update(|s, tx| s.close_session(sid, tx));
+    let tab = rt.state.active_session().expect("session").active_query_tab().expect("query");
+    assert!(tab.cancelling);
+    rt.update(|s, tx| {
+        let tab = s.active_session_mut().expect("session").active_query_tab_mut().expect("query");
+        tab.running = false;
+        tab.cancelling = false;
+        tab.active_req_id = None;
+        s.close_session(sid, tx);
+    });
+    assert!(!rt.state.sessions.contains_key(&sid));
+}
+
+#[test]
+fn quit_and_window_close_route_staged_edits_to_review() {
     let spec = rune::AppSpec::new(
         "TableBricks",
         (1280.0, 800.0),
-        || {
-            let mut s = AppState::init_in_memory(sample_store_data());
-            let (_, apply) = tb_app::scenes::SCENES
-                .iter()
-                .find(|(name, _)| *name == "workspace-data-grid-dark")
-                .expect("workspace-data-grid-dark scene");
-            apply(&mut s);
-            s
-        },
+        || AppState::init_in_memory(sample_store_data()),
         views::view,
     );
     let mut rt = rune::App::new(spec)
+        .on_close_request(AppState::handle_close_request)
         .on_quit_request_with_reason(AppState::handle_quit_request)
         .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
-    rt.frame(0.1);
-
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
+    assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
+    settle_frames(&mut rt);
+    assert!(rt.find("staged-diff-drawer").is_some());
+    rt.update(|s, tx| {
+        s.close_staged_diff_drawer();
+        assert!(dispatch_action(s, Action::CloseWindow, tx));
+    });
+    settle_frames(&mut rt);
+    assert!(rt.take_shell_request().is_none());
+    assert!(rt.find("staged-diff-drawer").is_some());
+    for reason in [rune::QuitReason::User, rune::QuitReason::Update, rune::QuitReason::SessionEnd] {
+        rt.update(|s, _| {
+            s.close_staged_diff_drawer();
+            if reason == rune::QuitReason::Update {
+                s.update.snapshot.status = UpdateStatus::Installing { version: "0.3.0".into() };
+            }
+        });
+        assert_eq!(rt.request_quit(reason), rune::QuitResponse::Defer);
+        settle_frames(&mut rt);
+        assert!(!rt.quitted());
+        assert!(rt.find("staged-diff-drawer").is_some());
+        if reason == rune::QuitReason::Update {
+            assert!(has_text(&rt, "Quit and reopen TableBricks to finish updating."));
+        }
+    }
+    rt.update(|s, _| s.discard_staged_changes());
     assert!(!rt.state.has_uncommitted_staged_edits());
-    assert_eq!(
-        rt.request_quit(rune::QuitReason::User),
-        rune::QuitResponse::Quit
-    );
-    assert!(rt.quitted());
-
-    let spec2 = rune::AppSpec::new(
-        "TableBricks",
-        (1280.0, 800.0),
-        || {
-            let mut s = AppState::init_in_memory(sample_store_data());
-            let (_, apply) = tb_app::scenes::SCENES
-                .iter()
-                .find(|(name, _)| *name == "workspace-data-grid-dark")
-                .expect("workspace-data-grid-dark scene");
-            apply(&mut s);
-            s
-        },
-        views::view,
-    );
-    let mut rt = rune::App::new(spec2)
-        .on_quit_request_with_reason(AppState::handle_quit_request)
-        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
-    rt.frame(0.1);
-    rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
-    rt.frame(0.1);
-    assert!(
-        rt.state.has_uncommitted_staged_edits(),
-        "expected staged edits, notice={:?}",
-        rt.state.status_notice.as_ref().map(|n| &n.message)
-    );
-
-    assert_eq!(
-        rt.request_quit(rune::QuitReason::User),
-        rune::QuitResponse::Defer
-    );
-    rt.frame(0.1);
-    assert!(!rt.quitted());
-    assert!(rt.find("quit-confirm-dialog").is_some());
-
-    let (cx, cy) = rt.find("quit-cancel-btn").expect("Cancel button");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(0.1);
-    assert!(!rt.quitted());
-    assert!(rt.find("quit-confirm-dialog").is_none());
-
-    assert_eq!(
-        rt.request_quit(rune::QuitReason::User),
-        rune::QuitResponse::Defer
-    );
-    rt.frame(0.1);
-    let (qx, qy) = rt.find("quit-confirm-btn").expect("Discard & Quit button");
-    rt.pointer_down(qx, qy);
-    rt.pointer_up(qx, qy);
-    rt.frame(0.1);
-    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
-
-    let spec3 = rune::AppSpec::new(
-        "TableBricks",
-        (1280.0, 800.0),
-        || {
-            let mut s = AppState::init_in_memory(sample_store_data());
-            let (_, apply) = tb_app::scenes::SCENES
-                .iter()
-                .find(|(name, _)| *name == "workspace-data-grid-dark")
-                .expect("workspace-data-grid-dark scene");
-            apply(&mut s);
-            s
-        },
-        views::view,
-    );
-    let mut rt = rune::App::new(spec3)
-        .on_quit_request_with_reason(AppState::handle_quit_request)
-        .headless_runtime((1280.0, 800.0), Env::new(true, 1.0));
-    rt.frame(0.1);
-    rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
-    rt.frame(0.1);
-    assert_eq!(
-        rt.request_quit(rune::QuitReason::SessionEnd),
-        rune::QuitResponse::Quit
-    );
+    assert_eq!(rt.request_quit(rune::QuitReason::User), rune::QuitResponse::Quit);
     assert!(rt.quitted());
 }
 

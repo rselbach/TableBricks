@@ -40,7 +40,7 @@ pub fn build(s: &AppState, k: &Kit) -> Option<El> {
 
             if s.has_uncommitted_staged_edits() {
                 card = card.child(
-                    text("Uncommitted staged edits stay local until committed.")
+                    text("Review staged changes before restarting.")
                         .font(k.ty.small)
                         .color(c.warning.fg)
                         .wrap(),
@@ -56,7 +56,7 @@ pub fn build(s: &AppState, k: &Kit) -> Option<El> {
                 "Restart & Update",
                 pal,
                 k,
-                |s, _| s.restart_to_update(),
+                AppState::restart_to_update,
             ));
             Some(card)
         }

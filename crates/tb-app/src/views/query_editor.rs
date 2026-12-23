@@ -7,7 +7,7 @@ use rune::{
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, CodeEditor, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit,
-    MenuItem, Placement, RollingText, ScrollBarStyle, Select, SelectAppearance, Spinner, Table, TableColumn, TextInput,
+    MenuItem, Placement, RollingText, ScrollBarStyle, Select, SelectAppearance, Spinner, Table, TextInput,
     context_menu,
 };
 use tb_core::{
@@ -24,7 +24,7 @@ use crate::state::{
 use crate::views::explain_view;
 use crate::views::pill_badge;
 use crate::views::table_grid::{
-    self, INLINE_EDITOR_WINDOW_MARGIN, InlineEditorBounds, cell_pill_el, initial_col_width, is_numeric_udt,
+    self, INLINE_EDITOR_WINDOW_MARGIN, InlineEditorBounds, cell_pill_el, is_numeric_udt,
     mount_fk_peek_popover, mount_inline_cell_editor,
 };
 use crate::views::table_scroll::attach_table_hscroll_shim;
@@ -738,32 +738,8 @@ fn build_result_grid(
                 .map_or_else(|| format!("r-{i}"), |r| r.row_id_string(i));
             Cow::Owned(row_id)
         },
-    )
-    .column(
-        TableColumn::new("#", "#")
-            .width(52.0)
-            .min(44.0)
-            .max(84.0)
-            .align(Align::End)
-            .resizable(false),
     );
-
-    // Key columns by positional ID `c-{idx}` rather than column name because arbitrary SQL
-    // outputs commonly contain duplicate aliases such as `?column?` or joined `id` fields.
-    for (idx, col_meta) in res.statement.columns.iter().enumerate() {
-        let extra = if col_meta.foreign_key.as_ref().is_some_and(ForeignKeyRef::is_resolvable) {
-            20.0
-        } else {
-            0.0
-        };
-        let mut column = TableColumn::new(format!("c-{idx}"), &col_meta.name)
-            .width(initial_col_width(col_meta) + extra)
-            .min(68.0)
-            .max(640.0)
-            .resizable(true);
-        if is_numeric_udt(&col_meta.udt_name) {
-            column = column.align(Align::End);
-        }
+    for column in table_grid::grid_columns(&res.statement.columns, true) {
         table = table.column(column);
     }
 

@@ -16,7 +16,7 @@ pub mod update_card;
 pub mod workspace;
 
 use rune::{ColorScheme, Cx, El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, Menu, Toast, ToastRegion};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, Toast, ToastRegion};
 
 use crate::platform;
 use crate::state::{AppState, OverlayState, Screen};
@@ -102,9 +102,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         OverlayState::About => {
             menu_bar::build_about_modal(s, &k, &mut layer);
         }
-        OverlayState::QuitConfirm => {
-            build_quit_confirm_modal(&k, &mut layer);
-        }
     }
 
     if let Some(notice) = &s.status_notice {
@@ -180,45 +177,4 @@ pub fn empty_cta(label: &str, k: &Kit, primary: bool, on_press: fn(&mut AppState
         .control_size(ControlSize::Regular)
         .on_press(on_press)
         .build(k)
-}
-
-fn build_quit_confirm_modal(k: &Kit, layer: &mut Vec<El>) {
-    let body = col()
-        .w_full()
-        .px(20.0)
-        .pb(18.0)
-        .child(
-            text("You have uncommitted staged changes. Quitting now will discard them.")
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        );
-    let footer = row()
-        .gap(8.0)
-        .child(
-            Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(AppState::cancel_quit)
-                .build(k)
-                .key("quit-cancel-btn"),
-        )
-        .child(
-            Button::new("Discard & Quit")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Regular)
-                .on_press(AppState::confirm_quit)
-                .build(k)
-                .key("quit-confirm-btn"),
-        );
-
-    Dialog::new("quit-confirm", "Uncommitted Changes")
-        .open(true)
-        .width(420.0)
-        .fit()
-        .footer(footer)
-        .on_close_tx(AppState::cancel_quit)
-        .child(body)
-        .build(k, layer);
 }
