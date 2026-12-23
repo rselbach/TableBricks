@@ -2220,6 +2220,55 @@ fn connection_form_keeps_actions_visible_while_scrolling_fields_and_feedback() {
 }
 
 #[test]
+fn connection_edits_clear_success_and_ignore_a_late_test_reply() {
+    use tb_app::state::TestStatus;
+
+    let mut rt = sample_runtime(true);
+    let edit = |rt: &mut Runtime<AppState>, key: &str| {
+        let (x, y) = rt.find(key).expect("connection field");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.key(KeyEvent::from(Key::Text("greendale".into())));
+        settle_frames(rt);
+    };
+    apply_scene(&mut rt, "connection-form");
+    rt.update(|s, _| {
+        let OverlayState::ConnectionForm(f) = &mut s.overlay else { panic!() };
+        f.test_status = TestStatus::Ok("Connected: Greendale".into());
+    });
+    settle_frames(&mut rt);
+    edit(&mut rt, "form-name");
+    assert!(matches!(&rt.state.overlay, OverlayState::ConnectionForm(f) if f.name.text != "greendale_study_room"));
+    assert!(has_text(&rt, "Connected: Greendale"));
+    edit(&mut rt, "form-host");
+    assert!(matches!(&rt.state.overlay, OverlayState::ConnectionForm(f)
+        if f.host.text.contains("greendale") && f.test_status == TestStatus::Idle));
+    assert!(!has_text(&rt, "Connected: Greendale"));
+
+    // Hold worker replies until the original target has been edited.
+    rt.poll = None;
+    apply_scene(&mut rt, "connection-form-sqlite");
+    rt.update(|s, _| {
+        let OverlayState::ConnectionForm(f) = &mut s.overlay else { panic!() };
+        f.file_path = rune::TextEdit::new(":memory:");
+        s.worker = WorkerBridge::spawn_with_connector(MockCluster::new(Duration::ZERO).connector());
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Test");
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, "Testing connection…"));
+    edit(&mut rt, "form-sqlite-path");
+    assert!(!has_text(&rt, "Testing connection…"));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        let mut received = false;
+        rt.update(|s, tx| received = s.apply_worker_events(tx));
+        received
+    });
+    assert!(matches!(&rt.state.overlay, OverlayState::ConnectionForm(f)
+        if f.file_path.text.contains("greendale") && f.test_status == TestStatus::Idle));
+}
+
+#[test]
 fn connection_form_reveals_and_focuses_invalid_fields() {
     for (scene, key, message) in [
         ("connection-form", "form-key", "Add the matching client key."),

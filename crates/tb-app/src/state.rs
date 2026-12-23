@@ -304,6 +304,13 @@ impl ConnectionFormState {
         }
     }
 
+    fn test_password_override(&self) -> Option<String> {
+        // An explicit empty password prevents the worker from rereading a cleared secret.
+        (self.engine != DbEngine::Sqlite && self.password_mode == PasswordMode::Keychain
+            && (self.password_touched || !self.password.text.is_empty()))
+            .then(|| self.password.text.clone())
+    }
+
     fn validated_profile(&mut self, existing: Option<&ConnectionProfile>, tx: &mut Tx) -> Option<ConnectionProfile> {
         self.field_error = None;
         let error = match self.to_profile(existing) {
@@ -3860,13 +3867,11 @@ impl AppState {
         form.validation_error = None;
         form.test_status = TestStatus::Testing(req_id);
         self.active_test_req_id = Some(req_id);
-        let pw_override = (!form.password.text.is_empty()).then(|| form.password.text.clone());
-
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::TestConnection {
                 req_id,
                 profile,
-                password_override: pw_override,
+                password_override: form.test_password_override(),
             });
         }
     }
@@ -8996,6 +9001,25 @@ fn connection_matches_search(c: &ConnectionProfile, query_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_test_respects_disabled_and_cleared_passwords() {
+        let mut form = ConnectionFormState::new_blank();
+        assert_eq!(form.test_password_override(), None);
+        form.password = TextEdit::new("greendale");
+        assert_eq!(form.test_password_override().as_deref(), Some("greendale"));
+        for mode in [PasswordMode::None, PasswordMode::AskEveryTime] {
+            form.password_mode = mode;
+            assert_eq!(form.test_password_override(), None);
+        }
+        form.password_mode = PasswordMode::Keychain;
+        form.set_engine(DbEngine::Sqlite);
+        assert_eq!(form.test_password_override(), None);
+        form.set_engine(DbEngine::Postgres);
+        form.password_touched = true;
+        form.password = TextEdit::new("");
+        assert_eq!(form.test_password_override().as_deref(), Some(""));
+    }
 
     #[test]
     fn plan_detected_in_output_cannot_inherit_an_earlier_explain_context() {
