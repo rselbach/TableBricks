@@ -1681,6 +1681,121 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     assert!(rt.state.status_notice.is_none(), "replacement notice must auto-dismiss");
 }
 
+fn form_viewport(rt: &Runtime<AppState>) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.path.contains("connection-form-dialog") && e.key.as_deref() == Some("body"))
+        .expect("dialog scroller")
+        .rect
+}
+
+#[test]
+fn connection_form_keeps_actions_visible_while_scrolling_fields_and_feedback() {
+    let inside = |[x, y, w, h]: [f32; 4], [left, top, width, height]: [f32; 4]| {
+        assert!(w > 0.0 && h > 0.0 && x >= left && y >= top && x + w <= left + width && y + h <= top + height,
+            "{x},{y} {w}×{h} outside {left},{top} {width}×{height}");
+    };
+    for (width, height) in [(860.0, 560.0), (1152.0, 720.0), (1280.0, 800.0)] {
+        let mut rt = sample_runtime(true);
+        rt.set_viewport((width, height), 1.0);
+        apply_scene(&mut rt, "connection-form");
+        settle_frames(&mut rt);
+        assert_eq!(element_rect(&rt, "form-feedback")[3], 0.0);
+        rt.update(|s, _| {
+            let OverlayState::ConnectionForm(f) = &mut s.overlay else { panic!() };
+            f.ssl_mode = tb_core::SslMode::VerifyFull;
+            f.name = rune::TextEdit::new("");
+            f.test_status = tb_app::state::TestStatus::Err("Greendale Community College connection failed.\n".repeat(10));
+        });
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+            let actions = element_rect(&rt, "form-footer");
+            let feedback = element_rect(&rt, "form-feedback");
+            inside(actions, [0.0, 0.0, width, height]);
+            assert!(feedback[1] + feedback[3] <= actions[1], "{feedback:?} overlaps {actions:?}");
+        }
+        let dialog = element_rect(&rt, "connection-form-dialog");
+        let footer = element_rect(&rt, "form-footer");
+        let feedback = element_rect(&rt, "form-feedback");
+        inside(dialog, [0.0, 0.0, width, height]);
+        inside(feedback, dialog);
+        inside(footer, dialog);
+        assert!(feedback[1] + feedback[3] <= footer[1]);
+        for label in ["Test", "Cancel", "Save", "Save & Connect"] {
+            let button = rt.elements().into_iter().find(|e| {
+                e.path.contains("form-footer") && e.role == "button" && e.label.as_deref() == Some(label)
+            }).expect("action in footer");
+            inside(button.rect, footer);
+        }
+        let error_y = |rt: &Runtime<AppState>| rt.elements().into_iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Greendale Community College connection failed.")))
+            .expect("test error").rect[1];
+        let name = element_rect(&rt, "form-name");
+        rt.pointer_down(name[0] + 10.0, name[1] + 10.0);
+        rt.pointer_up(name[0] + 10.0, name[1] + 10.0);
+        rt.key(KeyEvent::from(Key::Text("greendale_study_room".to_owned())));
+        settle_frames(&mut rt);
+        let initial_y = error_y(&rt);
+        rt.wheel_xy(width / 2.0, feedback[1] + 20.0, 0.0, -900.0);
+        settle_frames(&mut rt);
+        assert!(error_y(&rt) < initial_y);
+        rt.wheel_xy(width / 2.0, 250.0, 0.0, -900.0);
+        settle_frames(&mut rt);
+        assert!((element_rect(&rt, "form-footer")[1] - footer[1]).abs() < 0.5);
+        let key = element_rect(&rt, "form-key");
+        inside(key, form_viewport(&rt));
+        let (x, y) = (key[0] + 10.0, key[1] + 10.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(&mut rt);
+        assert!(rt.elements().iter().any(|e| e.focused && e.path.contains("form-key")));
+        click_button_by_label(&mut rt, "Save & Connect");
+        settle_frames(&mut rt);
+        assert!(rt.state.connections.iter().any(|c| c.name == "greendale_study_room"));
+        assert!(matches!(rt.state.screen, Screen::Workspace(_)));
+    }
+}
+
+#[test]
+fn connection_form_reveals_and_focuses_invalid_fields() {
+    for (scene, key, message) in [
+        ("connection-form", "form-key", "Add the matching client key."),
+        ("connection-form-mysql", "form-port", "Use 1–65535."),
+        ("connection-form-sqlite", "form-sqlite-path", "Choose a database file or enter :memory:."),
+    ] {
+        let mut rt = sample_runtime(true);
+        rt.set_viewport((860.0, 560.0), 1.0);
+        apply_scene(&mut rt, scene);
+        rt.update(|s, _| {
+            let OverlayState::ConnectionForm(f) = &mut s.overlay else { panic!() };
+            match f.engine {
+                DbEngine::Postgres => f.cert = rune::TextEdit::new("/greendale/jeff.pem"),
+                DbEngine::Mysql => {
+                    f.port = rune::TextEdit::new("70000");
+                    s.worker = WorkerBridge::spawn_with_connector(MockCluster::new(Duration::ZERO).connector());
+                }
+                DbEngine::Sqlite => f.file_path = rune::TextEdit::new(""),
+            }
+        });
+        settle_frames(&mut rt);
+        let action = if key == "form-port" { "Test" } else { "Save" };
+        click_button_by_label(&mut rt, action);
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        let elements = rt.elements();
+        let error = elements.iter().find(|e| e.text.as_deref() == Some(message)).expect("inline error");
+        let input = element_rect(&rt, key);
+        assert!(elements.iter().any(|e| e.focused && e.path.contains(key)), "{key}");
+        let body = form_viewport(&rt);
+        assert!(input[1] >= body[1] && error.rect[1] >= input[1] + input[3]);
+        assert!(error.rect[1] + error.rect[3] <= body[1] + body[3], "{key} {:?}", error.rect);
+        rt.key(KeyEvent::from(Key::Text("a".to_owned())));
+        settle_frames(&mut rt);
+        assert!(!has_text(&rt, message));
+    }
+}
+
 #[test]
 fn connection_form_switches_engines_updates_defaults_and_swaps_sqlite_ui() {
     let mut rt = sample_runtime(true);

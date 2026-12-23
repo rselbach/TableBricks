@@ -1,4 +1,4 @@
-use rune::{El, Key, Tx, col, el, row, spacer, text};
+use rune::{El, Key, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, Select, SelectAppearance, Spinner,
     State, TextInput,
@@ -39,6 +39,26 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
         .control(engine_seg.build(k).key("form-engine"))
         .build(k);
 
+    let error_for = |key: &str| form.field_error.filter(|(field, _)| *field == key).map(|(_, msg)| msg);
+    let input = |key: &'static str, input: TextInput| {
+        input.width(None)
+            .invalid(error_for(key).is_some())
+            .on_change(move |s: &mut AppState, _| {
+                if let OverlayState::ConnectionForm(f) = &mut s.overlay {
+                    if f.field_error.is_some_and(|(field, _)| {
+                        field == key || matches!((field, key), ("form-cert", "form-key") | ("form-key", "form-cert"))
+                    }) {
+                        f.field_error = None;
+                    }
+                    f.test_status = TestStatus::Idle;
+                }
+            })
+            .build(k)
+            .key(key)
+    };
+    let field = |key: &'static str, label: &str, control| {
+        Field::new().label(label).error_opt(error_for(key)).control(input(key, control)).build(k)
+    };
     let name_field = Field::new()
         .label("Name")
         .control(
@@ -47,11 +67,6 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 .placeholder("greendale_dev")
                 .width(None)
                 .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.name))
-                .on_change(|s: &mut AppState, _| {
-                    if let OverlayState::ConnectionForm(f) = &mut s.overlay {
-                        f.validation_error = None;
-                    }
-                })
                 .build(k)
                 .key("form-name"),
         )
@@ -152,18 +167,13 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
         .child(meta_row);
 
     let conn_card = if form.engine == DbEngine::Sqlite {
-        let sqlite_input = TextInput::new(&form.file_path)
-            .label("Database File")
-            .placeholder("/path/to/database.db or :memory:")
-            .width(None)
-            .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.file_path))
-            .on_change(|s: &mut AppState, _| {
-                if let OverlayState::ConnectionForm(f) = &mut s.overlay {
-                    f.validation_error = None;
-                }
-            })
-            .build(k)
-            .key("form-sqlite-path");
+        let sqlite_input = input(
+            "form-sqlite-path",
+            TextInput::new(&form.file_path)
+                .label("Database File")
+                .placeholder("/path/to/database.db or :memory:")
+                .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.file_path)),
+        );
         let browse_btn = Button::new("Browse…")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
@@ -182,6 +192,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
             .child(
                 Field::new()
                     .label("Database File")
+                    .error_opt(error_for("form-sqlite-path"))
                     .suffix("Choose an existing .db / .sqlite / .sqlite3 file, or enter :memory:.")
                     .control(
                         row()
@@ -202,32 +213,24 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
             .gap(10.0)
             .child(
                 col().grow(3.0).min_w(0.0).child(
-                    Field::new()
-                        .label("Host / Socket")
-                        .control(
-                            TextInput::new(&form.host)
-                                .label("Host or Unix socket")
-                                .placeholder("127.0.0.1")
-                                .width(None)
-                                .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.host))
-                                .build(k),
-                        )
-                        .build(k),
+                    field(
+                        "form-host", "Host / Socket",
+                        TextInput::new(&form.host)
+                            .label("Host or Unix socket")
+                            .placeholder("127.0.0.1")
+                            .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.host)),
+                    ),
                 ),
             )
             .child(
                 col().w(96.0).child(
-                    Field::new()
-                        .label("Port")
-                        .control(
-                            TextInput::new(&form.port)
-                                .label("Port")
-                                .placeholder(port_placeholder)
-                                .width(None)
-                                .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.port))
-                                .build(k),
-                        )
-                        .build(k),
+                    field(
+                        "form-port", "Port",
+                        TextInput::new(&form.port)
+                            .label("Port")
+                            .placeholder(port_placeholder)
+                            .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.port)),
+                    ),
                 ),
             );
 
@@ -236,35 +239,27 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
             .gap(10.0)
             .child(
                 col().grow(1.0).min_w(0.0).child(
-                    Field::new()
-                        .label("User")
-                        .control(
-                            TextInput::new(&form.user)
-                                .label("User")
-                                .placeholder(user_placeholder)
-                                .width(None)
-                                .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.user))
-                                .build(k),
-                        )
-                        .build(k),
+                    field(
+                        "form-user", "User",
+                        TextInput::new(&form.user)
+                            .label("User")
+                            .placeholder(user_placeholder)
+                            .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.user)),
+                    ),
                 ),
             )
             .child(
                 col().grow(1.0).min_w(0.0).child(
-                    Field::new()
-                        .label("Database")
-                        .control(
-                            TextInput::new(&form.database)
-                                .label("Database")
-                                .placeholder(format!(
-                                    "Optional (pick with {})",
-                                    platform::shortcut_label(Action::OpenDatabasePicker)
-                                ))
-                                .width(None)
-                                .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.database))
-                                .build(k),
-                        )
-                        .build(k),
+                    field(
+                        "form-database", "Database",
+                        TextInput::new(&form.database)
+                            .label("Database")
+                            .placeholder(format!(
+                                "Optional (pick with {})",
+                                platform::shortcut_label(Action::OpenDatabasePicker)
+                            ))
+                            .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.database)),
+                    ),
                 ),
             );
 
@@ -288,6 +283,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 if let OverlayState::ConnectionForm(f) = &mut s.overlay {
                     if let Some(mode) = PasswordMode::from_label(val) {
                         f.password_mode = mode;
+                        f.test_status = TestStatus::Idle;
                     }
                     f.open_select = OpenFormSelect::None;
                 }
@@ -313,6 +309,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                                 .on_change(|s: &mut AppState, _| {
                                     if let OverlayState::ConnectionForm(f) = &mut s.overlay {
                                         f.password_touched = true;
+                                        f.test_status = TestStatus::Idle;
                                     }
                                 })
                                 .build(k),
@@ -342,6 +339,10 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 if let OverlayState::ConnectionForm(f) = &mut s.overlay {
                     if let Some(mode) = SslMode::from_pg_param(val) {
                         f.ssl_mode = mode;
+                        if matches!(f.field_error, Some(("form-ca-cert", _))) {
+                            f.field_error = None;
+                        }
+                        f.test_status = TestStatus::Idle;
                     }
                     f.open_select = OpenFormSelect::None;
                 }
@@ -361,54 +362,44 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
             .child(password_row)
             .child(Field::new().label("SSL Mode").control(ssl_select).build(k));
 
-        if matches!(form.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull | SslMode::Require) {
+        if matches!(form.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull | SslMode::Require)
+            || !form.cert.text.is_empty() || !form.key.text.is_empty()
+        {
             card = card.child(
                 row()
                     .w_full()
                     .gap(8.0)
                     .child(
                         col().grow(1.0).min_w(0.0).child(
-                            Field::new()
-                                .label("CA Cert")
-                                .control(
-                                    TextInput::new(&form.ca_cert)
-                                        .label("CA certificate path")
-                                        .placeholder("Optional PEM path")
-                                        .width(None)
-                                        .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.ca_cert))
-                                        .build(k),
-                                )
-                                .build(k),
+                            field(
+                                "form-ca-cert", "CA Cert",
+                                TextInput::new(&form.ca_cert)
+                                    .label("CA certificate path")
+                                    .placeholder("Optional PEM path")
+                                    .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.ca_cert)),
+                            ),
                         ),
                     )
                     .child(
                         col().grow(1.0).min_w(0.0).child(
-                            Field::new()
-                                .label("Client Cert")
-                                .control(
-                                    TextInput::new(&form.cert)
-                                        .label("Client certificate path")
-                                        .placeholder("Optional PEM path")
-                                        .width(None)
-                                        .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.cert))
-                                        .build(k),
-                                )
-                                .build(k),
+                            field(
+                                "form-cert", "Client Cert",
+                                TextInput::new(&form.cert)
+                                    .label("Client certificate path")
+                                    .placeholder("Optional PEM path")
+                                    .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.cert)),
+                            ),
                         ),
                     )
                     .child(
                         col().grow(1.0).min_w(0.0).child(
-                            Field::new()
-                                .label("Client Key")
-                                .control(
-                                    TextInput::new(&form.key)
-                                        .label("Client private key path")
-                                        .placeholder("Optional PEM path")
-                                        .width(None)
-                                        .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.key))
-                                        .build(k),
-                                )
-                                .build(k),
+                            field(
+                                "form-key", "Client Key",
+                                TextInput::new(&form.key)
+                                    .label("Client private key path")
+                                    .placeholder("Optional PEM path")
+                                    .on_edit(|s: &mut AppState| s.form_field_mut(|f| &mut f.key)),
+                            ),
                         ),
                     ),
             );
@@ -498,7 +489,7 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .disabled(!can_test)
-                .on_press(|s: &mut AppState| s.test_connection_form())
+                .on_press(AppState::test_connection_form)
                 .build(k),
         )
         .child(spacer())
@@ -518,13 +509,22 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
                 .build(k),
         )
         .child(
-            Button::new("Connect")
+            Button::new("Save & Connect")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
                 .disabled(saving)
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.save_connection_form(true, tx))
                 .build(k),
         );
+
+    // Keep both rows mounted so feedback expands above the actions during layout transitions.
+    let feedback = k.scroll_bar(
+        col().key("form-feedback").w_full().max_h(84.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(feedback),
+    );
+    let show_feedback = form.validation_error.is_some() || form.test_status != TestStatus::Idle || saving;
+    let band = col().w_full().gap(if show_feedback { 10.0 } else { 0.0 }).child(feedback).child(footer);
 
     let body = col()
         .key("form-body")
@@ -544,15 +544,14 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
             false
         })
         .child(top_card)
-        .child(conn_card)
-        .child(feedback);
+        .child(conn_card);
 
     Dialog::new("connection-form", title)
         .open(true)
         .width(560.0)
         .fit()
         .body_scrollable(true)
-        .footer(footer)
+        .footer(band)
         .on_close(|s: &mut AppState| s.dismiss_connection_form())
         .child(body)
         .build(k, layer);

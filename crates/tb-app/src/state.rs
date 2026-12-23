@@ -18,7 +18,7 @@ use tb_core::{
     ExecutedSql, ExplainPlan, ExportFormat, FkLookupComponent, FkPeekRow, ForeignKeyRef, PageRequest, PasswordMode,
     QueryBatchResult, QueryEditTarget, QueryHistoryEntry, QueryStatementResult, RawCellValue, RequestId,
     SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo, SessionId, SettingsStore, SortOrder, SortSpec,
-    SslMode, StagedCellValue, StagedChanges, StatementInspection, StorageError, StoreData, TabId, TablePage,
+    SslMode, ValidationError, StagedCellValue, StagedChanges, StatementInspection, StorageError, StoreData, TabId, TablePage,
     TableStructure, TableTransactionSupport, atomic_write_bytes, build_explain_sql_for_engine,
     build_fk_where_clause_for_engine, default_export_filename, evaluate_sql_safety_for_engine_with_session_mode,
     evaluate_staged_commit_safety, export_rows_for_engine, validate_row_editable, validate_row_editable_with_sources,
@@ -185,6 +185,7 @@ pub struct ConnectionFormState {
     pub open_select: OpenFormSelect,
     pub test_status: TestStatus,
     pub validation_error: Option<String>,
+    pub(crate) field_error: Option<(&'static str, &'static str)>,
     pub loading_credential: bool,
     pub password_touched: bool,
     pub saving_req_id: Option<RequestId>,
@@ -214,6 +215,7 @@ impl ConnectionFormState {
             open_select: OpenFormSelect::None,
             test_status: TestStatus::Idle,
             validation_error: None,
+            field_error: None,
             loading_credential: false,
             password_touched: false,
             saving_req_id: None,
@@ -237,6 +239,7 @@ impl ConnectionFormState {
         }
         self.open_select = OpenFormSelect::None;
         self.validation_error = None;
+        self.field_error = None;
         self.test_status = TestStatus::Idle;
     }
 
@@ -294,13 +297,40 @@ impl ConnectionFormState {
             open_select: OpenFormSelect::None,
             test_status: TestStatus::Idle,
             validation_error: None,
+            field_error: None,
             loading_credential,
             password_touched: false,
             saving_req_id: None,
         }
     }
 
-    pub fn to_profile(&self, existing: Option<&ConnectionProfile>) -> Result<ConnectionProfile, String> {
+    fn validated_profile(&mut self, existing: Option<&ConnectionProfile>, tx: &mut Tx) -> Option<ConnectionProfile> {
+        self.field_error = None;
+        let error = match self.to_profile(existing) {
+            Ok(profile) => return Some(profile),
+            Err(error) => error,
+        };
+        let (field, message) = match error {
+            ValidationError::EmptyField(_) if self.engine == DbEngine::Sqlite =>
+                ("form-sqlite-path", "Choose a database file or enter :memory:."),
+            ValidationError::EmptyField("host" | "name") => ("form-host", "Enter a host or socket path."),
+            ValidationError::EmptyField(_) => ("form-user", "Enter a user name."),
+            ValidationError::InvalidPort => ("form-port", "Use 1–65535."),
+            ValidationError::IncompleteClientCert if self.cert.text.trim().is_empty() =>
+                ("form-cert", "Add the matching client certificate."),
+            ValidationError::IncompleteClientCert => ("form-key", "Add the matching client key."),
+            ValidationError::MissingFile("CA certificate", _) => ("form-ca-cert", "CA certificate not found."),
+            ValidationError::MissingFile("client certificate", _) => ("form-cert", "Client certificate not found."),
+            ValidationError::MissingFile(_, _) => ("form-key", "Client key not found."),
+        };
+        self.test_status = TestStatus::Idle;
+        self.field_error = Some((field, message));
+        tx.focus_when_shown_in(field, "input", true);
+        tx.scroll_center(field);
+        None
+    }
+
+    fn to_profile(&self, existing: Option<&ConnectionProfile>) -> Result<ConnectionProfile, ValidationError> {
         let created_at = existing.map(|p| p.created_at).unwrap_or_else(chrono::Utc::now);
         let last_connected_at = existing.and_then(|p| p.last_connected_at);
 
@@ -351,7 +381,7 @@ impl ConnectionFormState {
                     .text
                     .trim()
                     .parse::<u16>()
-                    .map_err(|_| "Port must be a number between 1 and 65535".to_owned())?
+                    .map_err(|_| ValidationError::InvalidPort)?
             };
             ConnectionProfile {
                 id: self.editing_id.unwrap_or_default(),
@@ -381,7 +411,7 @@ impl ConnectionFormState {
         if profile.name.is_empty() && !profile.host.is_empty() {
             profile.name = profile.host.clone();
         }
-        profile.validate().map_err(|e| e.to_string())?;
+        profile.validate()?;
         Ok(profile)
     }
 }
@@ -3339,6 +3369,7 @@ impl AppState {
                         form.name = TextEdit::new(stem);
                     }
                     form.validation_error = None;
+                    form.field_error = None;
                     form.test_status = TestStatus::Idle;
                 }
             }
@@ -3416,13 +3447,7 @@ impl AppState {
             let existing = form
                 .editing_id
                 .and_then(|id| self.connections.iter().find(|c| c.id == id));
-            let profile = match form.to_profile(existing) {
-                Ok(p) => p,
-                Err(msg) => {
-                    form.validation_error = Some(msg);
-                    return;
-                }
-            };
+            let Some(profile) = form.validated_profile(existing, tx) else { return };
             (
                 profile,
                 existing.cloned(),
@@ -3731,7 +3756,7 @@ impl AppState {
         self.persist_merged_recent_if_needed(merged_recent);
     }
 
-    pub fn test_connection_form(&mut self) {
+    pub fn test_connection_form(&mut self, tx: &mut Tx) {
         let req_id = self.alloc_req_id();
         let OverlayState::ConnectionForm(ref mut form) = self.overlay else {
             return;
@@ -3739,13 +3764,7 @@ impl AppState {
         let existing = form
             .editing_id
             .and_then(|id| self.connections.iter().find(|c| c.id == id));
-        let profile = match form.to_profile(existing) {
-            Ok(p) => p,
-            Err(msg) => {
-                form.validation_error = Some(msg);
-                return;
-            }
-        };
+        let Some(profile) = form.validated_profile(existing, tx) else { return };
         form.validation_error = None;
         form.test_status = TestStatus::Testing(req_id);
         self.active_test_req_id = Some(req_id);
