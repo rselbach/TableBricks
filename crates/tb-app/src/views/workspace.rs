@@ -3,7 +3,7 @@ use rune::{Cursor, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, rich, row
 use rune_kit::shell::SidebarToggle;
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, SegmentedControl, Select,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, MenuItem, SegmentedControl, Select,
     SelectAppearance, Sidebar, Spinner, SplitView, TextInput, Toolbar, context_menu,
 };
 use tb_core::{DbObject, DbObjectKind, QueryHistoryEntry, SafetyPolicy, SavedQuery};
@@ -1257,10 +1257,40 @@ fn collapse_sql_preview(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub fn build_delete_saved_query(prompt: &str, deleting: bool, k: &Kit, layer: &mut Vec<El>) {
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .disabled(deleting)
+                .on_press(AppState::cancel_delete_saved_query)
+                .build(k)
+                .key("delete-saved-query-cancel"),
+        )
+        .child(
+            Button::new(if deleting { "Deleting…" } else { "Delete" })
+                .variant(ButtonVariant::Danger)
+                .disabled(deleting)
+                .on_press(AppState::confirm_delete_saved_query)
+                .build(k),
+        );
+    Dialog::new("delete-saved-query", "Delete Saved Query")
+        .open(true)
+        .width(420.0)
+        .fit()
+        .footer(footer)
+        .on_close(AppState::cancel_delete_saved_query)
+        .child(
+            col().w_full().px(20.0).pb(18.0)
+                .child(text(prompt).font(k.ty.ui).color(k.c.text_muted).wrap().w_full()),
+        )
+        .build(k, layer);
+}
+
 fn build_saved_query_item(q: &SavedQuery, selected: bool, k: &Kit) -> El {
     let c = &k.c;
     let query_id = q.id;
-    let del_id = q.id;
     let preview = collapse_sql_preview(&q.sql);
 
     let mut header_row = row()
@@ -1295,7 +1325,7 @@ fn build_saved_query_item(q: &SavedQuery, selected: bool, k: &Kit) -> El {
         .control_size(ControlSize::Mini)
         .label(format!("Delete {}", q.name))
         .help("Delete saved query")
-        .on_press(move |s: &mut AppState| s.delete_saved_query(del_id))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.request_delete_saved_query(query_id, tx))
         .build(k)
         .key(format!("sidebar/saved/{query_id}/delete"));
 

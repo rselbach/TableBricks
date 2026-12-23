@@ -124,8 +124,6 @@ pub enum WorkerCmd {
         sql: String,
     },
     DeleteSavedQuery {
-        session_id: SessionId,
-        connection_id: ConnectionId,
         id: SavedQueryId,
     },
     ClearQueryHistory {
@@ -296,6 +294,10 @@ pub enum WorkerEvent {
         saved: Option<SavedQuery>,
         saved_queries: Vec<SavedQuery>,
         error: Option<String>,
+    },
+    SavedQueryDeleted {
+        id: SavedQueryId,
+        result: Result<(), String>,
     },
     HistoryCleared {
         session_id: SessionId,
@@ -1236,6 +1238,7 @@ async fn worker_loop(
         query_store,
         credentials,
     });
+    let mut library_task = None;
     while let Some(cmd) = cmd_rx.recv().await {
         let worker = Arc::clone(&worker);
         let credentials = &worker.credentials;
@@ -1308,9 +1311,19 @@ async fn worker_loop(
             _ => (None, None),
         };
 
-        tokio::spawn(async move {
+        // Publish library snapshots in order so a late load or save cannot undo a deletion.
+        let library = matches!(cmd, WorkerCmd::LoadQueryLibrary { .. } | WorkerCmd::SaveQuery { .. }
+            | WorkerCmd::DeleteSavedQuery { .. });
+        let previous = if library { library_task.take() } else { None };
+        let task = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                drop(previous.await);
+            }
             handle_cmd(&worker, cmd, cancel_handle, cancel_target_session, cred_rx).await;
         });
+        if library {
+            library_task = Some(task);
+        }
     }
 }
 
@@ -2158,36 +2171,15 @@ async fn handle_cmd(
             );
         }
 
-        WorkerCmd::DeleteSavedQuery {
-            session_id,
-            connection_id,
-            id,
-        } => {
-            let (saved_queries, error) = if let Some(store) = query_store.clone() {
-                tokio::task::spawn_blocking(move || {
-                    let del_res = store.delete_saved_query(id);
-                    let list = store.list_saved_queries(Some(connection_id), None).unwrap_or_default();
-                    match del_res {
-                        Ok(()) => (list, None),
-                        Err(e) => (list, Some(e.to_string())),
-                    }
-                })
-                .await
-                .unwrap_or_else(|e| (Vec::new(), Some(e.to_string())))
+        WorkerCmd::DeleteSavedQuery { id } => {
+            let result = if let Some(store) = query_store.clone() {
+                tokio::task::spawn_blocking(move || store.delete_saved_query(id).map_err(|e| e.to_string()))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
             } else {
-                (Vec::new(), Some("Local query store is unavailable".to_owned()))
+                Err("Local query store is unavailable".to_owned())
             };
-            emit(
-                event_tx,
-                waker,
-                WorkerEvent::SavedQueryMutated {
-                    session_id,
-                    tab_id: None,
-                    saved: None,
-                    saved_queries,
-                    error,
-                },
-            );
+            emit(event_tx, waker, WorkerEvent::SavedQueryDeleted { id, result });
         }
 
         WorkerCmd::ClearQueryHistory {

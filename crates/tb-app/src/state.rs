@@ -497,6 +497,7 @@ pub enum OverlayState {
     SafetyConfirm(Box<SafetyConfirmModalState>),
     Export(Box<ExportModalState>),
     DeleteConfirm(ConnectionId),
+    DeleteSavedQuery { id: SavedQueryId, prompt: String, deleting: bool },
     Settings,
     About,
 }
@@ -6730,29 +6731,65 @@ impl AppState {
         tx.focus_when_shown_in(format!("sql-editor-{}", tab_id.get()), "input", true);
     }
 
-    pub fn delete_saved_query(&mut self, id: SavedQueryId) {
-        let Screen::Workspace(session_id) = self.screen else {
+    pub fn request_delete_saved_query(&mut self, id: SavedQueryId, tx: &mut Tx) {
+        let Some(session) = self.active_session() else { return };
+        let Some(query) = session.saved_queries.iter().find(|q| q.id == id) else { return };
+        if self.sessions.values().flat_map(|s| &s.tabs).filter_map(WorkspaceTab::as_query)
+            .any(|q| q.saved_query_id == Some(id) && q.saving)
+        {
+            self.set_notice("Wait for this query to finish saving before deleting it.", true);
             return;
+        }
+        let name = match &query.folder {
+            Some(folder) => format!("{folder} / {}", query.name),
+            None => query.name.clone(),
         };
-        let Some(connection_id) = self.sessions.get(&session_id).map(|s| s.profile.id) else {
+        let scope = if query.connection_id.is_none() { "all connections" } else { &session.profile.name };
+        let prompt = format!("Delete “{name}” from {scope}? Open tabs will keep their SQL as unsaved drafts.");
+        self.overlay = OverlayState::DeleteSavedQuery { id, prompt, deleting: false };
+        tx.focus_when_shown("delete-saved-query-cancel", true);
+    }
+
+    pub(crate) fn cancel_delete_saved_query(&mut self) {
+        if matches!(self.overlay, OverlayState::DeleteSavedQuery { deleting: false, .. }) {
+            self.overlay = OverlayState::None;
+        }
+    }
+
+    pub fn confirm_delete_saved_query(&mut self) {
+        let OverlayState::DeleteSavedQuery { id, deleting, .. } = &mut self.overlay else { return };
+        if *deleting {
             return;
-        };
-        for sess in self.sessions.values_mut() {
-            sess.saved_queries.retain(|q| q.id != id);
-            for tab in &mut sess.tabs {
-                if let Some(q) = tab.as_query_mut()
-                    && q.saved_query_id == Some(id)
-                {
-                    q.saved_query_id = None;
+        }
+        let id = *id;
+        if let Some(worker) = &self.worker {
+            *deleting = worker.try_send(WorkerCmd::DeleteSavedQuery { id });
+            if *deleting {
+                return;
+            }
+        } else if self.in_memory {
+            self.finish_delete_saved_query(id, Ok(()));
+            return;
+        }
+        self.finish_delete_saved_query(id, Err("Local query store is unavailable".to_owned()));
+    }
+
+    fn finish_delete_saved_query(&mut self, id: SavedQueryId, result: Result<(), String>) {
+        if matches!(self.overlay, OverlayState::DeleteSavedQuery { id: target, .. } if target == id) {
+            self.overlay = OverlayState::None;
+        }
+        if let Err(error) = result {
+            self.set_notice(format!("Could not delete saved query: {error}"), true);
+            return;
+        }
+        for session in self.sessions.values_mut() {
+            session.saved_queries.retain(|q| q.id != id);
+            for tab in session.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
+                if tab.saved_query_id == Some(id) {
+                    tab.saved_query_id = None;
+                    tab.saved_snapshot.clear();
                 }
             }
-        }
-        if let Some(worker) = &self.worker {
-            worker.send(WorkerCmd::DeleteSavedQuery {
-                session_id,
-                connection_id,
-                id,
-            });
         }
     }
 
@@ -7865,6 +7902,8 @@ impl AppState {
                 }
             }
 
+            WorkerEvent::SavedQueryDeleted { id, result } => self.finish_delete_saved_query(id, result),
+
             WorkerEvent::HistoryCleared {
                 session_id,
                 history,
@@ -8916,6 +8955,29 @@ fn connection_matches_search(c: &ConnectionProfile, query_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_saved_query_delete_preserves_the_library_and_open_editor() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-sql-saved-queries")
+            else { panic!("missing saved queries scene") };
+        scene(&mut s);
+        let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) else { panic!("query") };
+        let Some(id) = q.saved_query_id else { panic!("saved query") };
+        let snapshot = q.saved_snapshot.clone();
+        q.editor.text = "SELECT * FROM study_groups".into();
+        let mut tx = Tx::default();
+        s.request_delete_saved_query(id, &mut tx);
+        s.handle_worker_event(WorkerEvent::SavedQueryDeleted { id, result: Err("Disk full".into()) }, &mut tx);
+        assert!(matches!(s.overlay, OverlayState::None));
+        assert!(s.status_notice.is_some_and(|n| n.is_error && n.message.contains("Disk full")));
+        let Some(session) = s.sessions.values().next() else { panic!("session") };
+        assert!(session.saved_queries.iter().any(|saved| saved.id == id));
+        let Some(q) = session.active_query_tab() else { panic!("query") };
+        assert_eq!(q.saved_query_id, Some(id));
+        assert_eq!(q.saved_snapshot, snapshot);
+        assert_eq!(q.editor.text, "SELECT * FROM study_groups");
+    }
 
     #[test]
     fn failed_save_keeps_the_draft_and_cancelling_a_retry_prevents_late_close() {

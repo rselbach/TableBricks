@@ -579,6 +579,52 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
 }
 
 #[test]
+fn saved_query_deletion_requires_confirmation_and_keeps_open_sql() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-sql-saved-queries");
+    settle_frames(&mut rt);
+    let session = rt.state.active_session().expect("session");
+    let global = session.saved_queries[1].clone();
+    let open = session.saved_queries[2].clone();
+    let profile = session.profile.name.clone();
+    let request = |rt: &mut Runtime<AppState>, id| {
+        let (x, y) = rt.find(&format!("sidebar/saved/{id}/delete")).expect("trash button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.5);
+        settle_frames(rt);
+        assert!(has_text(rt, "Delete Saved Query"));
+        assert_eq!(rt.state.active_session().expect("session").saved_queries.len(), 3);
+    };
+    request(&mut rt, global.id);
+    assert!(matches!(&rt.state.overlay, OverlayState::DeleteSavedQuery { prompt, .. }
+        if prompt.contains(&global.name) && prompt.contains("all connections")));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.5);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+
+    request(&mut rt, open.id);
+    assert!(matches!(&rt.state.overlay, OverlayState::DeleteSavedQuery { prompt, .. }
+        if prompt.contains(&open.name) && prompt.contains(&profile)));
+    click_button_by_label(&mut rt, "Cancel");
+    rt.frame(0.5);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+
+    request(&mut rt, open.id);
+    click_button_by_label(&mut rt, "Delete");
+    rt.frame(0.5);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    let session = rt.state.active_session().expect("session");
+    assert_eq!(session.saved_queries.len(), 2);
+    assert!(!session.saved_queries.iter().any(|q| q.id == open.id));
+    let draft = session.active_query_tab().expect("open draft");
+    assert_eq!(draft.editor.text, open.sql);
+    assert!(draft.saved_query_id.is_none() && draft.is_dirty());
+    rt.update(|s, tx| { s.close_active_tab(tx); });
+    assert!(matches!(&rt.state.overlay, OverlayState::SaveQuery(m) if m.editing_id.is_none()));
+}
+
+#[test]
 fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");
@@ -11607,7 +11653,10 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
     rt.update(|s, tx| {
         s.switch_to_session(sid1, tx);
         s.clear_query_history();
-        s.delete_saved_query(saved_id);
+        s.request_delete_saved_query(saved_id, tx);
+        s.confirm_delete_saved_query();
+        assert!(s.sessions[&sid1].saved_queries.iter().any(|q| q.id == saved_id));
+        assert!(matches!(s.overlay, OverlayState::DeleteSavedQuery { deleting: true, .. }));
     });
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state.sessions.get(&sid1).is_some_and(|s| s.query_history.is_empty() && s.saved_queries.is_empty())
@@ -11617,6 +11666,10 @@ fn multi_session_profile_delete_profile_apply_and_query_library_fanout() {
                 .get(&sid2)
                 .is_some_and(|s| s.query_history.is_empty() && s.saved_queries.is_empty())
     });
+
+    let draft = rt.state.sessions[&sid2].active_query_tab().expect("open draft");
+    assert!(draft.saved_query_id.is_none() && draft.is_dirty());
+    assert_eq!(draft.editor.text, "SELECT * FROM public.study_groups;");
 
     rt.update(|s, tx| {
         s.open_edit_connection_form(conn0_id, tx);

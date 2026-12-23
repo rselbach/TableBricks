@@ -93,6 +93,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         OverlayState::Export(modal) => {
             export_modal::build_export_modal(modal, &k, &mut layer);
         }
+        OverlayState::DeleteSavedQuery { prompt, deleting, .. } => {
+            workspace::build_delete_saved_query(prompt, *deleting, &k, &mut layer);
+        }
         OverlayState::DeleteConfirm(id) => {
             connection_form::build_delete_confirm(s, *id, &k, &mut layer);
         }
