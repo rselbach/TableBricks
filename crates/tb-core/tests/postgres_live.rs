@@ -973,10 +973,12 @@ fn pump_tls_session(
     drop(upstream.shutdown(Shutdown::Both));
 }
 
-async fn wait_for_active_query(observer: &PostgresSession, tag: &str) {
+async fn wait_for_pg_sleep(observer: &PostgresSession, tag: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
+    // Preparing the statement can also show the tagged SQL as active before pg_sleep runs.
     let query = format!(
-        "SELECT COUNT(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%{tag}%'"
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
+         AND state = 'active' AND wait_event = 'PgSleep' AND query LIKE '%{tag}%'"
     );
     while Instant::now() < deadline {
         if let Ok((batch, _)) = observer.execute_sql(std::slice::from_ref(&query), None).await
@@ -991,7 +993,7 @@ async fn wait_for_active_query(observer: &PostgresSession, tag: &str) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("timed out waiting for tagged query `{tag}` to become active in pg_stat_activity");
+    panic!("timed out waiting for tagged query `{tag}` to enter pg_sleep");
 }
 
 #[test]
@@ -1114,7 +1116,7 @@ fn live_postgres_prefer_cancel_falls_back_when_tls_disabled_mid_session() {
         let sql_a = vec![format!("SELECT pg_sleep(5) /* {tag_a} */")];
         let runner_a = Arc::clone(&shared);
         let handle_a = tokio::spawn(async move { runner_a.execute_sql(&sql_a, None).await });
-        wait_for_active_query(&observer, &tag_a).await;
+        wait_for_pg_sleep(&observer, &tag_a).await;
 
         proxy.state.mode.store(PROXY_TLS_REJECT_N, Ordering::Release);
         let cancel_start_a = Instant::now();
@@ -1132,7 +1134,7 @@ fn live_postgres_prefer_cancel_falls_back_when_tls_disabled_mid_session() {
         let sql_b = vec![format!("SELECT pg_sleep(5) /* {tag_b} */")];
         let runner_b = Arc::clone(&shared);
         let handle_b = tokio::spawn(async move { runner_b.execute_sql(&sql_b, None).await });
-        wait_for_active_query(&observer, &tag_b).await;
+        wait_for_pg_sleep(&observer, &tag_b).await;
 
         proxy
             .state
