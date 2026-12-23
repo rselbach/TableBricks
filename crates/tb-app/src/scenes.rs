@@ -919,6 +919,7 @@ fn scene_workspace_explain_plan(s: &mut AppState) {
     qtab.explain_plan = ExplainPlan::parse_json(sql.to_owned(), true, raw_plan).ok();
 
     if let Some(sess) = s.active_session_mut() {
+        qtab.explain_context = sess.explain_context();
         sess.inspector_pane.set_open(false);
         sess.tabs.push(WorkspaceTab {
             id: tid,

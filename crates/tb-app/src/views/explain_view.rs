@@ -5,10 +5,10 @@ use tb_core::explain::{ExplainNode, ExplainPlan};
 
 use crate::icons;
 use crate::platform::{self, Action};
-use crate::state::QueryTabState;
+use crate::state::{FRESH_EXPLAIN, QueryTabState, SessionState};
 use crate::views::pill_badge;
 
-pub fn build_explain_pane(tab: &QueryTabState, supports_analyze: bool, k: &Kit) -> El {
+pub fn build_explain_pane(tab: &QueryTabState, session: &SessionState, k: &Kit) -> El {
     let c = &k.c;
 
     if tab.explain_loading {
@@ -63,7 +63,7 @@ pub fn build_explain_pane(tab: &QueryTabState, supports_analyze: bool, k: &Kit) 
             );
     };
 
-    let summary_bar = build_summary_bar(tab, plan, supports_analyze, k);
+    let summary_bar = build_summary_bar(tab, plan, k);
 
     let body = if tab.explain_raw_json {
         let highlights = syntax::Highlighter::builtin().highlight(Some("json"), &plan.raw_json);
@@ -111,16 +111,45 @@ pub fn build_explain_pane(tab: &QueryTabState, supports_analyze: bool, k: &Kit) 
         .min_h(0.0)
     };
 
-    col()
+    let mut pane = col()
         .key("explain-pane-root")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(summary_bar)
-        .child(body)
+        .child(summary_bar);
+    if session.profile.engine.supports_explain_analyze() {
+        let mut source = row().w_full().px(12.0).py(6.0).gap(10.0).center_y().fill(c.layer_01);
+        if let Some(sql) = tab.analyze_sql(session) {
+            let target = format!("{} / {}", session.profile.name, session.current_database_name().unwrap_or_default());
+            let statement = k.scroll_bar(
+                col().key("explain-statement").w_full().max_h(56.0).scroll(ScrollSpec { stick_bottom: false })
+                    .child(text(sql).font(k.ty.small.mono()).color(c.text_base).w_full().wrap()),
+            ).w_full().max_h(56.0);
+            source = source
+                .child(col().grow(1.0).min_w(0.0).gap(3.0)
+                    .child(text(&target).font(k.ty.small_medium).color(c.text_muted).truncate().help(target))
+                    .child(statement))
+                .child(
+                    Button::new("Analyze this statement")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .icon(&icons::PLAY)
+                        .disabled(tab.running)
+                        .on_press(|s: &mut crate::state::AppState| {
+                            s.run_active_query_explain(true);
+                        })
+                        .build(k)
+                        .key("explain-analyze-btn"),
+                );
+        } else {
+            source = source.child(text(FRESH_EXPLAIN).font(k.ty.ui_compact).color(c.text_muted).wrap().shrink());
+        }
+        pane = pane.child(source);
+    }
+    pane.child(body)
 }
 
-fn build_summary_bar(tab: &QueryTabState, plan: &ExplainPlan, supports_analyze: bool, k: &Kit) -> El {
+fn build_summary_bar(tab: &QueryTabState, plan: &ExplainPlan, k: &Kit) -> El {
     let c = &k.c;
     let mono = k.ty.small.mono().features("'tnum'");
     let raw_for_copy = plan.raw_json.clone();
@@ -184,7 +213,7 @@ fn build_summary_bar(tab: &QueryTabState, plan: &ExplainPlan, supports_analyze: 
         .build(k)
         .key("explain-mode-switch");
 
-    let mut bar = row()
+    let bar = row()
         .key("explain-summary-bar")
         .w_full()
         .h(36.0)
@@ -196,20 +225,6 @@ fn build_summary_bar(tab: &QueryTabState, plan: &ExplainPlan, supports_analyze: 
         .child(left)
         .child(spacer())
         .child(mode_switch);
-
-    if supports_analyze {
-        bar = bar.child(
-            Button::new("Run ANALYZE")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .icon(&icons::PLAY)
-                .on_press(|s: &mut crate::state::AppState| {
-                    s.run_active_query_explain(true);
-                })
-                .build(k)
-                .key("explain-analyze-btn"),
-        );
-    }
 
     bar.child(
         Button::new("Copy JSON")

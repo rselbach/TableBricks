@@ -1459,6 +1459,15 @@ struct HistoryIndicatorCache {
     buffer_excluded: Option<bool>,
 }
 
+pub(crate) const FRESH_EXPLAIN: &str = "Select the statement and run Explain again before analyzing it.";
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ExplainContext {
+    connect_req_id: RequestId,
+    database: String,
+    sql_mode: SqlSessionMode,
+}
+
 pub struct QueryTabState {
     pub tab_id: TabId,
     pub title: String,
@@ -1481,6 +1490,7 @@ pub struct QueryTabState {
     pub batch_cancelled: bool,
     pub total_duration_ms: Option<u64>,
     pub explain_plan: Option<ExplainPlan>,
+    pub(crate) explain_context: Option<ExplainContext>,
     pub explain_loading: bool,
     pub explain_req_id: Option<RequestId>,
     pub explain_error: Option<String>,
@@ -1522,6 +1532,7 @@ impl QueryTabState {
             batch_cancelled: false,
             total_duration_ms: None,
             explain_plan: None,
+            explain_context: None,
             explain_loading: false,
             explain_req_id: None,
             explain_error: None,
@@ -1721,6 +1732,17 @@ impl QueryTabState {
             .position(|r| r.staged.has_changes() || r.committing)
     }
 
+    pub(crate) fn analyze_sql(&self, session: &SessionState) -> Option<&str> {
+        let context = self.explain_context.as_ref()?;
+        if !self.show_explain || self.explain_loading || self.explain_error.is_some()
+            || session.explain_context().as_ref() != Some(context)
+        {
+            return None;
+        }
+        let sql = self.explain_plan.as_ref()?.sql.as_str();
+        (!sql.trim().is_empty()).then_some(sql)
+    }
+
     fn check_rerun(&mut self, engine: DbEngine) -> Result<(), &'static str> {
         if let Some(idx) = self.results.iter().position(|r| r.editing_cell.is_some()) {
             self.active_result = idx;
@@ -1774,6 +1796,8 @@ impl QueryTabState {
         if self.results.len() == 1
             && let Some(plan) = ExplainPlan::try_extract_from_result(&self.results[0].statement)
         {
+            // A result shaped like a plan may contain a whole EXPLAIN command or unrelated SQL.
+            self.explain_context = None;
             self.explain_plan = Some(plan);
             self.explain_error = None;
             self.show_explain = true;
@@ -2182,6 +2206,18 @@ impl SessionState {
             mysql: self.mysql_quote_mode(),
             postgres: self.postgres_session_mode(),
         }
+    }
+
+    pub(crate) fn explain_context(&self) -> Option<ExplainContext> {
+        if self.pending_db_switch_req.is_some() || !self.profile.engine.supports_explain_analyze() {
+            return None;
+        }
+        let database = self.status.as_connected()?.active_database.as_ref()?;
+        Some(ExplainContext {
+            connect_req_id: self.active_connect_req_id,
+            database: database.clone(),
+            sql_mode: self.sql_mode(),
+        })
     }
 
     pub fn grid_sql_mode(&self) -> SqlSessionMode {
@@ -6341,6 +6377,15 @@ impl AppState {
             let Some(tab_id) = session.active_tab else {
                 return false;
             };
+            let source = if analyze {
+                let Some(sql) = session.active_query_tab().and_then(|tab| tab.analyze_sql(session)) else {
+                    self.set_notice(FRESH_EXPLAIN, true);
+                    return true;
+                };
+                Some(sql.to_owned())
+            } else {
+                None
+            };
             let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) else {
                 return false;
             };
@@ -6352,7 +6397,11 @@ impl AppState {
                 tab.show_explain = true;
                 return true;
             }
-            let Some((stmts, _)) = statements_for_current(&tab.editor, engine, sql_mode.clone()) else {
+            let stmts = if let Some(sql) = source {
+                vec![sql]
+            } else if let Some((stmts, _)) = statements_for_current(&tab.editor, engine, sql_mode.clone()) {
+                stmts
+            } else {
                 self.set_notice("Place cursor inside a SQL statement to explain", false);
                 return true;
             };
@@ -6389,7 +6438,6 @@ impl AppState {
             }
         };
 
-        let analyze = analyze && engine.supports_explain_analyze();
         if analyze {
             let wrapped = vec![build_explain_sql_for_engine(engine, &statement, true)];
             match evaluate_sql_safety_for_engine_with_session_mode(
@@ -6514,6 +6562,13 @@ impl AppState {
                 statement,
                 approved_sql_mode,
             } => {
+                let current = session.active_query_tab()
+                    .filter(|tab| tab.tab_id == modal.tab_id && !tab.running)
+                    .and_then(|tab| tab.analyze_sql(session));
+                if current != Some(statement.as_str()) {
+                    self.set_notice(FRESH_EXPLAIN, true);
+                    return;
+                }
                 self.dispatch_explain_execution(
                     modal.session_id,
                     modal.tab_id,
@@ -6612,12 +6667,16 @@ impl AppState {
                 return;
             };
             let cid = session.active_connect_req_id;
-            if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) {
-                tab.explain_loading = self.worker.is_some();
-                tab.explain_req_id = self.worker.as_ref().map(|_| req_id);
-                tab.explain_error = None;
-                tab.show_explain = true;
+            let context = session.explain_context();
+            let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) else { return };
+            if self.worker.is_some() {
+                tab.explain_plan = None;
+                tab.explain_context = context;
+                tab.explain_loading = true;
+                tab.explain_req_id = Some(req_id);
             }
+            tab.explain_error = None;
+            tab.show_explain = true;
             cid
         };
         if let Some(worker) = &self.worker {
@@ -8959,6 +9018,26 @@ fn connection_matches_search(c: &ConnectionProfile, query_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_detected_in_output_cannot_inherit_an_earlier_explain_context() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-sql-editor-dark")
+            else { panic!("missing SQL scene") };
+        scene(&mut s);
+        let Some(session) = s.active_session_mut() else { panic!("session") };
+        let context = session.explain_context();
+        assert!(context.is_some());
+        let Some(q) = session.active_query_tab_mut() else { panic!("query") };
+        q.explain_context = context;
+        let mut output = q.results[1].statement.clone();
+        output.sql = "EXPLAIN (FORMAT JSON) SELECT * FROM students".into();
+        output.columns[0].name = "QUERY PLAN".into();
+        output.rows = vec![vec![CellValue::Text(r#"[{"Plan":{"Node Type":"Result"}}]"#.into())]];
+        q.finish_query(Ok(QueryBatchResult { results: vec![output], cancelled: false, total_elapsed_ms: 1 }));
+        assert!(q.show_explain && q.explain_plan.is_some());
+        assert!(q.explain_context.is_none());
+    }
 
     #[test]
     fn rerun_keeps_previous_rows_on_failure_or_cancellation_but_shows_partial_results() {

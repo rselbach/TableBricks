@@ -344,7 +344,7 @@ fn build_results_pane(
     let header = build_results_header(session, tab, k);
 
     let body = if tab.show_explain {
-        explain_view::build_explain_pane(tab, session.profile.engine.supports_explain_analyze(), k)
+        explain_view::build_explain_pane(tab, session, k)
     } else if let Some(err) = &tab.batch_error
         && tab.results.is_empty()
     {

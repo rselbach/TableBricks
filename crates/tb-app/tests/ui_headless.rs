@@ -4158,6 +4158,84 @@ fn connect_select_db_schema_and_students(rt: &mut Runtime<AppState>) {
     });
 }
 
+fn explain_first_statement(rt: &mut Runtime<AppState>, sql: &str) {
+    rt.update(|s, _| {
+        let editor = s.active_query_editor_mut();
+        *editor = rune::TextEdit::new(sql);
+        editor.anchor = 0;
+        editor.focus = 0;
+        assert!(s.run_active_query_explain(false));
+    });
+    poll_until(rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.explain_loading && q.explain_plan.is_some())
+    });
+    settle_frames(rt);
+}
+
+#[test]
+fn analyze_uses_the_displayed_plan_after_moving_the_caret_or_replacing_sql() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut rt = worker_runtime(&cluster);
+    rt.frame(0.0);
+    connect_select_db_schema_and_students(&mut rt);
+    rt.update(|s, tx| {
+        s.active_session_mut().expect("session").profile.safety = SafetyPolicy::ConfirmWrites;
+        s.open_new_query_tab(tx);
+    });
+    let select = "SELECT full_name FROM study_room.students";
+    let update = "UPDATE study_room.students SET full_name = 'Abed Nadir' WHERE student_id = 2";
+    explain_first_statement(&mut rt, &format!("{select}; {update}"));
+    assert!(has_text(&rt, "greendale_local / greendale_idp_dev"));
+    assert!(has_text(&rt, select));
+    rt.update(|s, _| {
+        let editor = s.active_query_editor_mut();
+        editor.anchor = editor.text.len() - 1;
+        editor.focus = editor.anchor;
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Analyze this statement");
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab)
+            .and_then(|q| q.explain_plan.as_ref()).is_some_and(|p| p.analyzed && p.sql == select)
+    });
+
+    explain_first_statement(&mut rt, update);
+    rt.update(|s, _| *s.active_query_editor_mut() = rune::TextEdit::new(select));
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, update));
+    click_button_by_label(&mut rt, "Analyze this statement");
+    settle_frames(&mut rt);
+    let OverlayState::SafetyConfirm(modal) = &rt.state.overlay else {
+        panic!("expected write confirmation for the displayed UPDATE");
+    };
+    assert_eq!(modal.statements[0].sql, tb_core::build_explain_sql(update, true));
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.pending_db_switch_req = Some(session.latest_req_id);
+        s.confirm_safety_modal();
+    });
+    assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.message.contains("run Explain again")));
+    assert_eq!(cluster.latest_session().explain_calls.load(Ordering::Acquire), 3);
+    settle_frames(&mut rt);
+    assert!(rt.find("explain-analyze-btn").is_none());
+}
+
+#[test]
+fn analyze_requires_a_fresh_explain_after_switching_database() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-explain-plan");
+    settle_frames(&mut rt);
+    assert!(rt.find("explain-analyze-btn").is_some());
+    rt.update(|s, tx| s.select_database("study_groups_dev".to_owned(), tx));
+    settle_frames(&mut rt);
+    assert!(rt.find("explain-pane-root").is_some());
+    assert!(rt.find("explain-analyze-btn").is_none());
+    rt.update(|s, _| assert!(s.run_active_query_explain(true)));
+    assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.message.contains("run Explain again")));
+}
+
 #[test]
 fn idle_disconnect_silently_reconnects_in_background_on_table_click() {
     let cluster = MockCluster::new(Duration::from_millis(25));
@@ -5000,17 +5078,11 @@ fn pre_dispatch_disconnect_reconnects_write_once_and_failed_db_switch_keeps_prio
             .is_some_and(|q| !q.running && q.results.first().is_some_and(|r| !r.statement.rows.is_empty()))
     });
 
+    explain_first_statement(&mut rt, "UPDATE study_room.students SET full_name = 'Annie' WHERE student_id = 2;");
     let db_a = cluster.latest_session();
     db_a.set_ping_delay(Duration::from_millis(120));
     db_a.set_half_open(true);
-    rt.update(|s, _| {
-        let q = s
-            .active_session_mut()
-            .and_then(|sess| sess.active_query_tab_mut())
-            .expect("query tab");
-        q.editor = rune::TextEdit::new("UPDATE study_room.students SET full_name = 'Annie' WHERE student_id = 2;");
-        assert!(s.run_active_query_explain(true));
-    });
+    rt.update(|s, _| assert!(s.run_active_query_explain(true)));
     std::thread::sleep(Duration::from_millis(20));
     rt.frame(0.02);
 
@@ -7472,13 +7544,8 @@ fn postgres_aborted_tx_explain_analyze_and_cross_run_savepoints_stay_synced() {
     assert!(!before_explain_mode.standard_conforming_strings);
     assert_eq!(before_explain_mode.session_standard_conforming_strings, Some(true));
 
+    explain_first_statement(&mut rt, "SELECT set_config('standard_conforming_strings', 'off', false);");
     rt.update(|s, _| {
-        let tab = s
-            .active_session_mut()
-            .expect("session")
-            .active_query_tab_mut()
-            .expect("query tab");
-        tab.editor = rune::TextEdit::new("SELECT set_config('standard_conforming_strings', 'off', false);");
         assert!(s.run_active_query_explain(true));
         if matches!(s.overlay, OverlayState::SafetyConfirm(_)) {
             s.confirm_safety_modal();
