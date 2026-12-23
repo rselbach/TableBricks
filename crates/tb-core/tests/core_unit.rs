@@ -7,11 +7,12 @@ use tempfile::tempdir;
 use tb_core::engine::postgres::{quote_ident, synthesize_table_ddl};
 use tb_core::{
     AccentColor, AppSettings, AppearancePreference, CellValue, ColumnMeta, ConnectionId, ConnectionProfile,
-    ConnectionStore, DbEngine, EnvTag, ExplainError, ExplainPlan, ExportFormat, FkLookupComponent, ForeignKeyRef,
-    IndexInfo, MysqlQuoteMode, MysqlRawValue, NewHistoryEntry, PasswordMode, PostgresServerEncoding,
-    PostgresSessionMode, QueryStatementResult, QueryStore, RawCellValue, SafetyDecision, SafetyPolicy, SavedQuery,
-    SavedQueryId, SettingsStore, SortOrder, SqlSessionMode, SqliteRawValue, SslMode, StagedCellValue, StagedChanges,
-    StagedMutation, StagingError, StatementRisk, StoreData, UrlParseError, ValidationError, atomic_write_bytes,
+    ConnectionStore, ConnectionWorkspaceState, DatabaseWorkspaceState, DbEngine, EnvTag, ExplainError, ExplainPlan,
+    ExportFormat, FkLookupComponent, ForeignKeyRef, IndexInfo, MysqlQuoteMode, MysqlRawValue, NewHistoryEntry,
+    PasswordMode, PersistedQueryTab, PostgresServerEncoding, PostgresSessionMode, QueryStatementResult, QueryStore,
+    RawCellValue, SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SettingsStore, SortOrder, SqlSessionMode,
+    SqliteRawValue, SslMode, StagedCellValue, StagedChanges, StagedMutation, StagingError, StatementRisk,
+    StoreData, UrlParseError, ValidationError, WorkspaceStateStore, atomic_write_bytes,
     batch_sets_credentials_with_mysql_mode, batch_sets_credentials_with_session_mode, build_explain_sql,
     build_explain_sql_for_engine, build_fk_where_clause, build_fk_where_clause_for_engine, collect_foreign_keys,
     cursor_line_col, evaluate_sql_safety, evaluate_sql_safety_for_engine,
@@ -234,6 +235,94 @@ fn settings_store_roundtrip_and_missing_file_defaults() {
     assert_eq!(legacy.appearance, AppearancePreference::Dark);
     assert!(legacy.record_query_history);
     assert_eq!(legacy.session_rail_width, None);
+}
+
+#[test]
+fn workspace_state_store_roundtrip_multi_database_cleanup_and_errors() {
+    let dir = tempdir().expect("create tempdir");
+    let store = WorkspaceStateStore::at(dir.path().join("workspaces"));
+    let conn_id = ConnectionId::new();
+    let saved_id = SavedQueryId::new();
+
+    assert_eq!(store.load(conn_id).expect("missing file returns default"), ConnectionWorkspaceState::default());
+
+    let mut state = ConnectionWorkspaceState::default();
+    let greendale = DatabaseWorkspaceState {
+        query_tabs: vec![
+            PersistedQueryTab {
+                title: "Query 1".to_owned(),
+                sql: "SELECT full_name FROM students".to_owned(),
+                saved_query_id: None,
+                saved_snapshot: String::new(),
+            },
+            PersistedQueryTab {
+                title: "Study room roster".to_owned(),
+                sql: "SELECT * FROM study_groups ORDER BY name".to_owned(),
+                saved_query_id: Some(saved_id),
+                saved_snapshot: "SELECT * FROM study_groups".to_owned(),
+            },
+        ],
+        active_query_index: Some(1),
+    };
+    let city_college = DatabaseWorkspaceState {
+        query_tabs: vec![PersistedQueryTab {
+            title: "Query 1".to_owned(),
+            sql: "SELECT * FROM rival_deans".to_owned(),
+            saved_query_id: None,
+            saved_snapshot: String::new(),
+        }],
+        active_query_index: Some(0),
+    };
+
+    assert!(state.set_database("greendale".to_owned(), greendale.clone()));
+    assert!(!state.set_database("greendale".to_owned(), greendale.clone()));
+    assert!(state.set_database("city_college".to_owned(), city_college.clone()));
+    store.save(conn_id, &state).expect("save multi-database workspace state");
+
+    let path = store.path_for(conn_id);
+    assert!(path.is_file());
+    let loaded = store.load(conn_id).expect("reload workspace state");
+    assert_eq!(loaded, state);
+    assert_eq!(loaded.database("greendale"), Some(&greendale));
+    assert_eq!(loaded.database("city_college"), Some(&city_college));
+
+    // Clearing one database keeps the other.
+    let mut updated = loaded;
+    assert!(updated.set_database("greendale".to_owned(), DatabaseWorkspaceState::default()));
+    assert!(!updated.is_empty());
+    store.save(conn_id, &updated).expect("save after clearing one db");
+    let reloaded = store.load(conn_id).expect("reload after clearing one db");
+    assert!(reloaded.database("greendale").is_none());
+    assert_eq!(reloaded.database("city_college"), Some(&city_college));
+    assert!(path.is_file());
+
+    // Clearing the remaining database removes the file.
+    let mut empty = reloaded;
+    assert!(empty.set_database("city_college".to_owned(), DatabaseWorkspaceState::default()));
+    assert!(empty.is_empty());
+    store.save(conn_id, &empty).expect("save empty removes file");
+    assert!(!path.exists());
+
+    // delete removes an existing file and succeeds when absent.
+    store.save(conn_id, &state).expect("re-save file");
+    assert!(path.is_file());
+    store.delete(conn_id).expect("delete existing file");
+    assert!(!path.exists());
+    store.delete(conn_id).expect("delete missing file succeeds");
+
+    // Corrupt JSON returns Parse error.
+    std::fs::create_dir_all(store.dir()).expect("create workspaces dir");
+    std::fs::write(&path, b"{not valid json").expect("write corrupt json");
+    assert!(matches!(store.load(conn_id), Err(tb_core::StorageError::Parse(_))));
+    std::fs::remove_file(&path).expect("cleanup corrupt file");
+
+    #[cfg(unix)]
+    {
+        let dangling = dir.path().join("missing-target.json");
+        std::os::unix::fs::symlink(&dangling, &path).expect("create dangling symlink");
+        assert!(matches!(store.load(conn_id), Err(tb_core::StorageError::Io(_))));
+        std::fs::remove_file(&path).expect("cleanup symlink");
+    }
 }
 
 #[test]

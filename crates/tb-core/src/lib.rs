@@ -59,6 +59,8 @@ pub use staging::{
     validate_row_editable_with_sources,
 };
 pub use storage::{
-    AppSettings, AppearancePreference, ConnectionStore, SETTINGS_SCHEMA_VERSION, SettingsStore, SortOrder, StorageError,
-    StoreData, atomic_write_bytes, config_dir, data_local_dir, migrate_legacy_storage,
+    AppSettings, AppearancePreference, ConnectionStore, ConnectionWorkspaceState, DatabaseWorkspaceState,
+    PersistedQueryTab, SETTINGS_SCHEMA_VERSION, SettingsStore, SortOrder, StorageError, StoreData,
+    WORKSPACE_STATE_SCHEMA_VERSION, WorkspaceStateStore, atomic_write_bytes, config_dir, data_local_dir,
+    migrate_legacy_storage,
 };

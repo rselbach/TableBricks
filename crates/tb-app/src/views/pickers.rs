@@ -3,7 +3,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit};
 use tb_core::{ConnectionId, DbObjectKind};
 
 use crate::icons;
-use crate::state::{AppState, OverlayState, PickerKind, PickerState, Screen};
+use crate::state::{AppState, OverlayState, PickerKind, PickerState};
 use crate::theme;
 use crate::views::{format_bytes, pill_badge};
 
@@ -122,9 +122,7 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
-                    s.overlay = OverlayState::None;
-                    s.screen = Screen::Launcher;
-                    s.sync_window_title(tx);
+                    s.show_launcher(tx);
                 })
                 .build(k),
         );

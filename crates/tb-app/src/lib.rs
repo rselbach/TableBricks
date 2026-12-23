@@ -49,7 +49,10 @@ pub fn run() {
         })
         .on_close_request(AppState::handle_close_request)
         .on_quit_request_with_reason(AppState::handle_quit_request)
-        .on_quit(|s: &mut AppState, _| s.install_update_on_quit());
+        .on_quit(|s: &mut AppState, _| {
+            s.flush_all_workspace_states();
+            s.install_update_on_quit();
+        });
 
     let initial_menu_ctx = platform::MenuContext::for_launcher(initial_scheme);
     let app = platform::install_native_menu(base, initial_menu_ctx);

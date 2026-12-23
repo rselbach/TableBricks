@@ -286,6 +286,7 @@ pub enum WorkerEvent {
     QueryLibraryLoaded {
         session_id: SessionId,
         saved_queries: Vec<SavedQuery>,
+        saved_queries_loaded: bool,
         history: Vec<QueryHistoryEntry>,
     },
     SavedQueryMutated {
@@ -2097,18 +2098,21 @@ async fn handle_cmd(
             connection_id,
         } => {
             let _publication = history_events.lock().await;
-            let (saved_queries, history) = if let Some(store) = query_store.clone() {
+            let (saved_queries, saved_queries_loaded, history) = if let Some(store) = query_store.clone() {
                 tokio::task::spawn_blocking(move || {
-                    let saved = store.list_saved_queries(Some(connection_id), None).unwrap_or_default();
+                    let (saved, saved_ok) = match store.list_saved_queries(Some(connection_id), None) {
+                        Ok(list) => (list, true),
+                        Err(_) => (Vec::new(), false),
+                    };
                     let hist = store
                         .list_history(Some(connection_id), None, QUERY_HISTORY_LIMIT)
                         .unwrap_or_default();
-                    (saved, hist)
+                    (saved, saved_ok, hist)
                 })
                 .await
-                .unwrap_or_default()
+                .unwrap_or_else(|_| (Vec::new(), false, Vec::new()))
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), false, Vec::new())
             };
             emit(
                 event_tx,
@@ -2116,6 +2120,7 @@ async fn handle_cmd(
                 WorkerEvent::QueryLibraryLoaded {
                     session_id,
                     saved_queries,
+                    saved_queries_loaded,
                     history,
                 },
             );

@@ -14,12 +14,13 @@ use rune_kit::shell::TabDragState;
 use rune_kit::{MenuState, PaneState, SortDir, TableState};
 use tb_core::{
     AccentColor, AppSettings, AppearancePreference, CellValue, ColumnMeta, ColumnSummary, ConnectionId,
-    ConnectionProfile, ConnectionStore, DatabaseInfo, DbEngine, DbError, DbObject, DbObjectKind, DraftRowId, EnvTag,
-    ExecutedSql, ExplainPlan, ExportFormat, FkLookupComponent, FkPeekRow, ForeignKeyRef, PageRequest, PasswordMode,
-    QueryBatchResult, QueryEditTarget, QueryHistoryEntry, QueryStatementResult, RawCellValue, RequestId,
-    SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo, SessionId, SettingsStore, SortOrder, SortSpec,
-    SslMode, ValidationError, StagedCellValue, StagedChanges, StatementInspection, StorageError, StoreData, TabId, TablePage,
-    TableStructure, TableTransactionSupport, atomic_write_bytes, build_explain_sql_for_engine,
+    ConnectionProfile, ConnectionStore, ConnectionWorkspaceState, DatabaseInfo, DatabaseWorkspaceState, DbEngine,
+    DbError, DbObject, DbObjectKind, DraftRowId, EnvTag, ExecutedSql, ExplainPlan, ExportFormat, FkLookupComponent,
+    FkPeekRow, ForeignKeyRef, PageRequest, PasswordMode, PersistedQueryTab, QueryBatchResult, QueryEditTarget,
+    QueryHistoryEntry, QueryStatementResult, RawCellValue, RequestId, SafetyDecision, SafetyPolicy, SavedQuery,
+    SavedQueryId, SchemaInfo, SessionId, SettingsStore, SortOrder, SortSpec, SslMode, StagedCellValue, StagedChanges,
+    StatementInspection, StorageError, StoreData, TabId, TablePage, TableStructure, TableTransactionSupport,
+    ValidationError, WorkspaceStateStore, atomic_write_bytes, build_explain_sql_for_engine,
     build_fk_where_clause_for_engine, default_export_filename, evaluate_sql_safety_for_engine_with_session_mode,
     evaluate_staged_commit_safety, export_rows_for_engine, validate_row_editable, validate_row_editable_with_sources,
     validate_table_filter_where,
@@ -39,6 +40,15 @@ use crate::worker::{LibraryDeletion, QUERY_HISTORY_LIMIT, WorkerBridge, WorkerCm
 pub const STATUS_NOTICE_DURATION_SECS: f64 = 4.0;
 pub const STATUS_NOTICE_ERROR_DURATION_SECS: f64 = 6.0;
 pub const STATUS_NOTICE_LEAVE_GRACE_SECS: f64 = 1.5;
+pub const WORKSPACE_AUTOSAVE_DEBOUNCE_SECS: f64 = 0.75;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum WorkspaceAutosaveTimer {
+    #[default]
+    Idle,
+    Pending,
+    Running { due: f64 },
+}
 
 pub const SESSION_RAIL_MIN_WIDTH: f32 = 72.0;
 pub const SESSION_RAIL_DEFAULT_WIDTH: f32 = 160.0;
@@ -1650,6 +1660,12 @@ impl QueryTabState {
         }
     }
 
+    pub fn from_persisted(tab_id: TabId, persisted: PersistedQueryTab) -> Self {
+        let mut tab = Self::new(tab_id, persisted.title, persisted.sql, persisted.saved_query_id);
+        tab.saved_snapshot = persisted.saved_snapshot;
+        tab
+    }
+
     pub fn is_dirty(&self) -> bool {
         if self.saved_query_id.is_some() {
             self.editor.text != self.saved_snapshot
@@ -2065,6 +2081,13 @@ impl WorkspaceTab {
         }
     }
 
+    pub fn from_persisted_query(id: TabId, persisted: PersistedQueryTab) -> Self {
+        Self {
+            id,
+            content: TabContent::Query(Box::new(QueryTabState::from_persisted(id, persisted))),
+        }
+    }
+
     pub fn title(&self) -> &str {
         match &self.content {
             TabContent::Table(t) => &t.object_name,
@@ -2188,6 +2211,8 @@ pub struct SessionState {
     pub saved_queries: Vec<SavedQuery>,
     pub query_history: Vec<QueryHistoryEntry>,
     pub query_seq: u64,
+    pub(crate) workspace_scope: Option<String>,
+    pub(crate) workspace_dirty: bool,
 }
 
 impl SessionState {
@@ -2224,6 +2249,38 @@ impl SessionState {
             saved_queries: Vec::new(),
             query_history: Vec::new(),
             query_seq: 1,
+            workspace_scope: None,
+            workspace_dirty: false,
+        }
+    }
+
+    pub fn has_query_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| matches!(t.content, TabContent::Query(_)))
+    }
+
+    pub fn workspace_query_snapshot(&self) -> DatabaseWorkspaceState {
+        let mut query_tabs = Vec::new();
+        let mut active_query_index = None;
+        for tab in &self.tabs {
+            let TabContent::Query(q) = &tab.content else {
+                continue;
+            };
+            if q.saved_query_id.is_none() && q.editor.text.trim().is_empty() {
+                continue;
+            }
+            if self.active_tab == Some(tab.id) {
+                active_query_index = Some(query_tabs.len());
+            }
+            query_tabs.push(PersistedQueryTab {
+                title: q.title.clone(),
+                sql: q.editor.text.clone(),
+                saved_query_id: q.saved_query_id,
+                saved_snapshot: q.saved_snapshot.clone(),
+            });
+        }
+        DatabaseWorkspaceState {
+            query_tabs,
+            active_query_index,
         }
     }
 
@@ -2654,6 +2711,7 @@ pub struct PendingProfileDelete {
 pub struct AppState {
     pub store_path: PathBuf,
     pub settings_path: PathBuf,
+    pub workspace_state_dir: Option<PathBuf>,
     pub persist_enabled: bool,
     pub store_load_error: Option<String>,
     pub connections: Vec<ConnectionProfile>,
@@ -2685,7 +2743,9 @@ pub struct AppState {
     pub worker: Option<WorkerBridge>,
     pub update: UpdateUiState,
     pub update_bridge: Option<UpdateBridge>,
-    restart_discards: HashMap<TabId, String>,
+    workspace_states: HashMap<ConnectionId, ConnectionWorkspaceState>,
+    workspace_load_errors: HashSet<ConnectionId>,
+    workspace_autosave: WorkspaceAutosaveTimer,
     in_memory: bool,
     next_session_id: u64,
     next_tab_id: u64,
@@ -2738,6 +2798,7 @@ impl AppState {
         let mut state = Self::from_store_data(store_path, StoreData::default(), persist_enabled);
         state.apply_connections_load(store_result);
         state.settings_path = settings_path;
+        state.workspace_state_dir = WorkspaceStateStore::default_dir().ok();
         state.apply_settings_load(settings_result);
         let worker = WorkerBridge::spawn();
         let update_bridge = worker
@@ -2764,6 +2825,7 @@ impl AppState {
         Self {
             store_path,
             settings_path: PathBuf::from("in-memory-settings.json"),
+            workspace_state_dir: None,
             persist_enabled,
             store_load_error: None,
             connections: data.connections,
@@ -2795,7 +2857,9 @@ impl AppState {
             worker: None,
             update: UpdateUiState::default(),
             update_bridge: None,
-            restart_discards: HashMap::new(),
+            workspace_states: HashMap::new(),
+            workspace_load_errors: HashSet::new(),
+            workspace_autosave: WorkspaceAutosaveTimer::Idle,
             in_memory: false,
             next_session_id: 1,
             next_tab_id: 1,
@@ -3434,6 +3498,227 @@ impl AppState {
         }
     }
 
+    fn workspace_state_store(&self) -> Option<WorkspaceStateStore> {
+        self.persist_enabled
+            .then(|| self.workspace_state_dir.clone().map(WorkspaceStateStore::at))
+            .flatten()
+    }
+
+    fn load_connection_workspace_state(
+        &mut self,
+        connection_id: ConnectionId,
+        connection_name: &str,
+    ) -> ConnectionWorkspaceState {
+        if let Some(cached) = self.workspace_states.get(&connection_id) {
+            return cached.clone();
+        }
+        let Some(store) = self.workspace_state_store() else {
+            return ConnectionWorkspaceState::default();
+        };
+        match store.load(connection_id) {
+            Ok(state) => {
+                self.workspace_load_errors.remove(&connection_id);
+                self.workspace_states.insert(connection_id, state.clone());
+                state
+            }
+            Err(err) => {
+                let path = store.path_for(connection_id);
+                self.workspace_load_errors.insert(connection_id);
+                self.set_notice(
+                    format!(
+                        "Failed to load saved queries for \"{connection_name}\" from {} ({err}). Existing file was preserved.",
+                        path.display()
+                    ),
+                    true,
+                );
+                ConnectionWorkspaceState::default()
+            }
+        }
+    }
+
+    fn restore_session_workspace_state(&mut self, session_id: SessionId) {
+        let Some((conn_id, conn_name, engine, target_db, has_queries)) = self.sessions.get(&session_id).map(|s| {
+            (
+                s.profile.id,
+                s.profile.name.clone(),
+                s.profile.engine,
+                s.current_database_name().map(str::to_owned),
+                s.has_query_tabs(),
+            )
+        }) else {
+            return;
+        };
+        let Some(scope) = workspace_scope_key(engine, target_db.as_deref()) else {
+            return;
+        };
+        let conn_state = self.load_connection_workspace_state(conn_id, &conn_name);
+        if has_queries {
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.workspace_scope = Some(scope);
+            }
+            return;
+        }
+        let saved = conn_state.database(&scope).cloned();
+        let tab_ids: Vec<TabId> = saved
+            .as_ref()
+            .map(|db| db.query_tabs.iter().map(|_| self.alloc_tab_id()).collect())
+            .unwrap_or_default();
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        session.workspace_scope = Some(scope);
+        session.workspace_dirty = false;
+        if let Some(saved) = saved
+            && !saved.query_tabs.is_empty()
+        {
+            for (&tab_id, tab) in tab_ids.iter().zip(saved.query_tabs) {
+                session.tabs.push(WorkspaceTab::from_persisted_query(tab_id, tab));
+            }
+            let active_idx = saved
+                .active_query_index
+                .filter(|&i| i < tab_ids.len())
+                .unwrap_or(tab_ids.len() - 1);
+            session.active_tab = Some(tab_ids[active_idx]);
+            session.query_seq = next_query_seq_for_tabs(&session.tabs, session.query_seq);
+        }
+    }
+
+    pub fn flush_session_workspace_state(&mut self, session_id: SessionId) {
+        let Some((scope, conn_id, conn_name, snapshot)) = self.sessions.get_mut(&session_id).and_then(|session| {
+            let scope = if let Some(scope) = session.workspace_scope.clone() {
+                scope
+            } else if session.has_query_tabs()
+                && let Some(scope) =
+                    workspace_scope_key(session.profile.engine, session.current_database_name())
+            {
+                session.workspace_scope = Some(scope.clone());
+                scope
+            } else {
+                session.workspace_dirty = false;
+                return None;
+            };
+            session.workspace_dirty = false;
+            Some((
+                scope,
+                session.profile.id,
+                session.profile.name.clone(),
+                session.workspace_query_snapshot(),
+            ))
+        }) else {
+            return;
+        };
+        if self.workspace_state_store().is_some()
+            && !self.workspace_states.contains_key(&conn_id)
+            && !self.workspace_load_errors.contains(&conn_id)
+        {
+            drop(self.load_connection_workspace_state(conn_id, &conn_name));
+        }
+        let mut next_state = self.workspace_states.get(&conn_id).cloned().unwrap_or_default();
+        if !next_state.set_database(scope, snapshot) {
+            return;
+        }
+        let store = (!self.workspace_load_errors.contains(&conn_id))
+            .then(|| self.workspace_state_store())
+            .flatten();
+        let Some(store) = store else {
+            if next_state.is_empty() {
+                self.workspace_states.remove(&conn_id);
+            } else {
+                self.workspace_states.insert(conn_id, next_state);
+            }
+            return;
+        };
+        match store.save(conn_id, &next_state) {
+            Ok(()) => {
+                if next_state.is_empty() {
+                    self.workspace_states.remove(&conn_id);
+                } else {
+                    self.workspace_states.insert(conn_id, next_state);
+                }
+            }
+            Err(err) => {
+                self.set_notice(
+                    format!("Failed to autosave queries for \"{conn_name}\": {err}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn flush_all_workspace_states(&mut self) {
+        let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for sid in session_ids {
+            self.flush_session_workspace_state(sid);
+        }
+        self.workspace_autosave = WorkspaceAutosaveTimer::Idle;
+    }
+
+    fn flush_dirty_workspace_states(&mut self) {
+        let dirty_ids: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|s| s.workspace_dirty)
+            .map(|s| s.id)
+            .collect();
+        for sid in dirty_ids {
+            self.flush_session_workspace_state(sid);
+        }
+        self.workspace_autosave = WorkspaceAutosaveTimer::Idle;
+    }
+
+    pub fn on_active_query_text_changed(&mut self, tx: &mut Tx) {
+        if let Screen::Workspace(sid) = self.screen
+            && let Some(session) = self.sessions.get_mut(&sid)
+        {
+            session.workspace_dirty = true;
+            self.workspace_autosave = WorkspaceAutosaveTimer::Running {
+                due: tx.clock() + WORKSPACE_AUTOSAVE_DEBOUNCE_SECS,
+            };
+            tx.wake_after(Duration::from_secs_f64(WORKSPACE_AUTOSAVE_DEBOUNCE_SECS));
+        }
+    }
+
+    fn schedule_active_session_workspace_autosave_pending(&mut self) {
+        if let Screen::Workspace(sid) = self.screen
+            && let Some(session) = self.sessions.get_mut(&sid)
+        {
+            session.workspace_dirty = true;
+            self.workspace_autosave = WorkspaceAutosaveTimer::Pending;
+        }
+    }
+
+    fn tick_workspace_autosave(&mut self, now: f64, tx: &mut Tx) -> bool {
+        match self.workspace_autosave {
+            WorkspaceAutosaveTimer::Idle => false,
+            WorkspaceAutosaveTimer::Pending => {
+                self.workspace_autosave = WorkspaceAutosaveTimer::Running {
+                    due: now + WORKSPACE_AUTOSAVE_DEBOUNCE_SECS,
+                };
+                tx.wake_after(Duration::from_secs_f64(WORKSPACE_AUTOSAVE_DEBOUNCE_SECS));
+                false
+            }
+            WorkspaceAutosaveTimer::Running { due } => {
+                if now + 1e-3 >= due {
+                    let had_notice = self.status_notice.is_some();
+                    self.flush_dirty_workspace_states();
+                    self.status_notice.is_some() != had_notice
+                } else {
+                    tx.wake_after(Duration::from_secs_f64((due - now).max(0.0)));
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn show_launcher(&mut self, tx: &mut Tx) {
+        if let Screen::Workspace(sid) = self.screen {
+            self.flush_session_workspace_state(sid);
+        }
+        self.overlay = OverlayState::None;
+        self.screen = Screen::Launcher;
+        self.sync_window_title(tx);
+    }
+
     pub fn switch_to_session(&mut self, session_id: SessionId, tx: &mut Tx) {
         if !self.sessions.contains_key(&session_id) {
             return;
@@ -3442,6 +3727,11 @@ impl AppState {
             Screen::Workspace(id) => Some(id),
             Screen::Launcher => None,
         };
+        if let Some(prev) = prev_sid
+            && prev != session_id
+        {
+            self.flush_session_workspace_state(prev);
+        }
         self.sync_pane_layout(prev_sid, session_id);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
@@ -4048,6 +4338,11 @@ impl AppState {
         self.delete_confirm_error = None;
         self.overlay = OverlayState::None;
         self.launcher_context_menu = None;
+        self.workspace_states.remove(&id);
+        self.workspace_load_errors.remove(&id);
+        if let Some(store) = self.workspace_state_store() {
+            drop(store.delete(id));
+        }
         self.set_notice(format!("Deleted connection \"{name}\""), false);
         if persist_recent {
             self.persist_merged_recent_if_needed(merged_recent);
@@ -4129,6 +4424,9 @@ impl AppState {
             Screen::Workspace(id) => Some(id),
             Screen::Launcher => None,
         };
+        if let Some(prev) = prev_sid {
+            self.flush_session_workspace_state(prev);
+        }
         let session_id = if let Some(ref db) = database_override {
             self.find_session_for_connection_and_database(connection_id, db)
                 .unwrap_or_else(|| self.alloc_session_id())
@@ -4139,11 +4437,15 @@ impl AppState {
                 .or_else(|| self.find_session_for_connection(connection_id))
                 .unwrap_or_else(|| self.alloc_session_id())
         };
+        if self.sessions.contains_key(&session_id) && Some(session_id) != prev_sid {
+            self.flush_session_workspace_state(session_id);
+        }
         let req_id = self.alloc_req_id();
         let mut session = SessionState::new(session_id, profile.clone(), req_id);
         session.target_database = database_override.clone().or_else(|| profile.database.clone());
         session.session_password = explicit_password.clone();
         self.insert_session(session);
+        self.restore_session_workspace_state(session_id);
         self.sync_pane_layout(prev_sid, session_id);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
@@ -4331,7 +4633,9 @@ impl AppState {
             }));
         }
 
+        self.flush_session_workspace_state(cur_sid);
         self.insert_session(session);
+        self.restore_session_workspace_state(new_sid);
         self.sync_pane_layout(Some(cur_sid), new_sid);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
@@ -4370,39 +4674,59 @@ impl AppState {
             return;
         }
         let has_worker = self.worker.is_some();
+        let immediate_switch = !has_worker
+            || !self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|s| matches!(s.status, ConnectionState::Connected(_)));
+        if immediate_switch
+            && self
+                .sessions
+                .get(&session_id)
+                .and_then(|s| s.workspace_scope.as_deref())
+                .is_some_and(|old| old != database.as_str())
+        {
+            self.flush_session_workspace_state(session_id);
+        }
         let req_id = self.alloc_req_id();
-        let Some(session) = self.sessions.get_mut(&session_id) else {
-            return;
-        };
-        session.latest_req_id = req_id;
-        let profile = session.profile.clone();
-        let prompt_password = session.session_password.clone();
+        let (profile, prompt_password) = {
+            let Some(session) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            session.latest_req_id = req_id;
+            let profile = session.profile.clone();
+            let prompt_password = session.session_password.clone();
 
-        if has_worker && matches!(session.status, ConnectionState::Connected(_)) {
-            session.pending_db_switch_req = Some(req_id);
-        } else {
-            session.active_connect_req_id = req_id;
-            session.pending_db_switch_req = has_worker.then_some(req_id);
-            session.target_database = Some(database.clone());
-            if let ConnectionState::Connected(ref mut data) = session.status {
-                data.active_database = Some(database.clone());
-                data.selected_object = None;
-                data.expanded_columns.clear();
+            if !immediate_switch {
+                session.pending_db_switch_req = Some(req_id);
             } else {
-                session.set_status(ConnectionState::Connecting);
-                session.reconnect_context = ReconnectContext {
-                    active_database: Some(database.clone()),
-                    active_schema: None,
-                    selected_object: None,
-                };
+                session.active_connect_req_id = req_id;
+                session.pending_db_switch_req = has_worker.then_some(req_id);
+                session.target_database = Some(database.clone());
+                if let ConnectionState::Connected(ref mut data) = session.status {
+                    data.active_database = Some(database.clone());
+                    data.selected_object = None;
+                    data.expanded_columns.clear();
+                } else {
+                    session.set_status(ConnectionState::Connecting);
+                    session.reconnect_context = ReconnectContext {
+                        active_database: Some(database.clone()),
+                        active_schema: None,
+                        selected_object: None,
+                    };
+                }
+                session.tabs.retain(|t| matches!(t.content, TabContent::Query(_)));
+                if let Some(active) = session.active_tab
+                    && !session.tabs.iter().any(|t| t.id == active)
+                {
+                    session.active_tab = session.tabs.last().map(|t| t.id);
+                }
+                session.tab_drag = TabDragState::new();
             }
-            session.tabs.retain(|t| matches!(t.content, TabContent::Query(_)));
-            if let Some(active) = session.active_tab
-                && !session.tabs.iter().any(|t| t.id == active)
-            {
-                session.active_tab = session.tabs.last().map(|t| t.id);
-            }
-            session.tab_drag = TabDragState::new();
+            (profile, prompt_password)
+        };
+        if immediate_switch {
+            self.restore_session_workspace_state(session_id);
             self.sync_window_title(tx);
         }
 
@@ -4587,6 +4911,7 @@ impl AppState {
         {
             data.selected_object = Some(obj);
         }
+        self.flush_session_workspace_state(session_id);
         self.sync_window_title(tx);
     }
 
@@ -4632,15 +4957,18 @@ impl AppState {
             return false;
         }
 
-        let dirty = self.sessions.iter().find_map(|(&sid, session)| {
-            session.tabs.iter().find_map(|tab| {
-                let q = tab.as_query()?;
-                (request.includes(sid, tab.id) && q.is_dirty()
-                    && request.discarded.get(&tab.id) != Some(&q.editor.text))
-                    .then_some((sid, tab.id))
-            })
-        });
-        let Some((sid, tid)) = dirty else { return true };
+        let CloseTarget::Tab(sid, tid) = request.target else {
+            return true;
+        };
+        let is_dirty_query = self
+            .sessions
+            .get(&sid)
+            .and_then(|session| session.tabs.iter().find(|t| t.id == tid))
+            .and_then(WorkspaceTab::as_query)
+            .is_some_and(|q| q.is_dirty() && request.discarded.get(&tid) != Some(&q.editor.text));
+        if !is_dirty_query {
+            return true;
+        }
         if !matches!(self.overlay, OverlayState::None | OverlayState::Settings | OverlayState::About) {
             self.set_notice("Finish or cancel the open dialog before closing.", true);
             return false;
@@ -4658,10 +4986,13 @@ impl AppState {
         match request.target {
             CloseTarget::Tab(sid, tid) => self.remove_tab(sid, tid, tx),
             CloseTarget::Session(sid) => self.remove_session(sid, tx),
-            CloseTarget::App => tx.quit(),
+            CloseTarget::App => {
+                self.flush_all_workspace_states();
+                tx.quit();
+            }
             CloseTarget::Restart => {
+                self.flush_all_workspace_states();
                 if let Some(bridge) = &self.update_bridge {
-                    self.restart_discards = request.discarded;
                     bridge.restart_to_update();
                 }
             }
@@ -4691,6 +5022,7 @@ impl AppState {
         if let ConnectionState::Connected(ref mut data) = session.status {
             data.selected_object = next_obj;
         }
+        self.flush_session_workspace_state(session_id);
         self.sync_window_title(tx);
     }
 
@@ -4721,7 +5053,10 @@ impl AppState {
     }
 
     pub fn reorder_tabs(&mut self, from: usize, to: usize) {
-        let Some(session) = self.active_session_mut() else {
+        let Screen::Workspace(session_id) = self.screen else {
+            return;
+        };
+        let Some(session) = self.sessions.get_mut(&session_id) else {
             return;
         };
         if from >= session.tabs.len() {
@@ -4730,6 +5065,7 @@ impl AppState {
         let tab = session.tabs.remove(from);
         let dest = to.min(session.tabs.len());
         session.tabs.insert(dest, tab);
+        self.flush_session_workspace_state(session_id);
     }
 
     pub fn set_active_tab_view_mode(&mut self, mode: TableViewMode) {
@@ -5232,6 +5568,7 @@ impl AppState {
         session.tabs.push(tab);
         session.active_tab = Some(tab_id);
         let editor_key = format!("sql-editor-{}", tab_id.get());
+        self.flush_session_workspace_state(session_id);
         self.sync_window_title(tx);
         tx.focus_when_shown_in(editor_key, "input", true);
     }
@@ -5239,11 +5576,15 @@ impl AppState {
     pub fn insert_newline_in_active_query_editor(&mut self) {
         if self.active_session().and_then(SessionState::active_query_tab).is_some() {
             self.active_query_editor_mut().insert("\n");
+            self.schedule_active_session_workspace_autosave_pending();
         }
     }
 
     pub fn format_active_query_sql(&mut self) -> bool {
-        let Some(tab) = self.active_session_mut().and_then(SessionState::active_query_tab_mut) else {
+        let Screen::Workspace(session_id) = self.screen else {
+            return false;
+        };
+        let Some(tab) = self.sessions.get_mut(&session_id).and_then(SessionState::active_query_tab_mut) else {
             return false;
         };
         let formatted = format_sql(&tab.editor.text);
@@ -5253,6 +5594,7 @@ impl AppState {
         let len = tab.editor.text.len();
         tab.editor.set_selection(0, len);
         tab.editor.insert(&formatted);
+        self.flush_session_workspace_state(session_id);
         true
     }
 
@@ -6820,9 +7162,6 @@ impl AppState {
 
     pub(crate) fn cancel_save_query(&mut self, tx: &mut Tx) {
         let OverlayState::SaveQuery(modal) = &self.overlay else { return };
-        if modal.close.as_ref().is_some_and(|r| matches!(r.target, CloseTarget::App)) {
-            tx.cancel_quit();
-        }
         tx.focus_when_shown_in(format!("sql-editor-{}", modal.tab_id.get()), "input", true);
         self.overlay = OverlayState::None;
     }
@@ -6902,6 +7241,7 @@ impl AppState {
         let tab = WorkspaceTab::new_query(tab_id, saved.name, saved.sql, Some(saved.id));
         session.tabs.push(tab);
         session.active_tab = Some(tab_id);
+        self.flush_session_workspace_state(session_id);
         self.sync_window_title(tx);
         tx.focus_when_shown_in(format!("sql-editor-{}", tab_id.get()), "input", true);
     }
@@ -6923,6 +7263,7 @@ impl AppState {
         let tab = WorkspaceTab::new_query(tab_id, title, entry.sql, None);
         session.tabs.push(tab);
         session.active_tab = Some(tab_id);
+        self.flush_session_workspace_state(session_id);
         self.sync_window_title(tx);
         tx.focus_when_shown_in(format!("sql-editor-{}", tab_id.get()), "input", true);
     }
@@ -7001,14 +7342,23 @@ impl AppState {
                 }
             }
             LibraryDeletion::SavedQuery(id) => {
+                let mut affected_sessions = Vec::new();
                 for session in self.sessions.values_mut() {
                     session.saved_queries.retain(|q| q.id != id);
+                    let mut detached = false;
                     for tab in session.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
                         if tab.saved_query_id == Some(id) {
                             tab.saved_query_id = None;
                             tab.saved_snapshot.clear();
+                            detached = true;
                         }
                     }
+                    if detached {
+                        affected_sessions.push(session.id);
+                    }
+                }
+                for sid in affected_sessions {
+                    self.flush_session_workspace_state(sid);
                 }
             }
         }
@@ -7096,11 +7446,13 @@ impl AppState {
             tx.focus_when_shown("password-prompt-input", true);
             return;
         }
+        self.flush_session_workspace_state(session_id);
         let req_id = self.alloc_req_id();
         let mut session = SessionState::new(session_id, profile.clone(), req_id);
         session.target_database = target_db.clone();
         session.session_password = explicit_password.clone();
         self.insert_session(session);
+        self.restore_session_workspace_state(session_id);
         self.rail_context_menu = None;
         self.rail_hovered_session = None;
         self.screen = Screen::Workspace(session_id);
@@ -7208,6 +7560,7 @@ impl AppState {
     }
 
     pub fn disconnect_session(&mut self, session_id: SessionId, tx: &mut Tx) {
+        self.flush_session_workspace_state(session_id);
         let req_id = self.alloc_req_id();
         let Some(session) = self.sessions.get_mut(&session_id) else {
             return;
@@ -7242,6 +7595,7 @@ impl AppState {
         if was_active && let Some(next_sid) = next_active {
             self.sync_pane_layout(Some(session_id), next_sid);
         }
+        self.flush_session_workspace_state(session_id);
         if let Some(worker) = &self.worker {
             worker.send(WorkerCmd::Disconnect { session_id });
         }
@@ -7449,7 +7803,7 @@ impl AppState {
             } => {
                 let mut page_reloads: Vec<(TabId, PageRequest, RequestId)> = Vec::new();
                 let mut struct_reloads: Vec<(TabId, String, String, RequestId)> = Vec::new();
-                let conn_id = {
+                let (conn_id, engine, need_workspace_restore) = {
                     let Some(session) = self.sessions.get_mut(&session_id) else {
                         return;
                     };
@@ -7483,8 +7837,13 @@ impl AppState {
                         expanded_columns: HashMap::new(),
                         selected_object: restored_selected,
                     })));
-                    session.profile.id
+                    let need_restore = session.workspace_scope.is_none()
+                        && workspace_scope_key(session.profile.engine, active_database.as_deref()).is_some();
+                    (session.profile.id, session.profile.engine, need_restore)
                 };
+                if need_workspace_restore && workspace_scope_key(engine, active_database.as_deref()).is_some() {
+                    self.restore_session_workspace_state(session_id);
+                }
 
                 let mut persisted_conn_change = false;
                 if let Some(profile) = self.connections.iter_mut().find(|c| c.id == conn_id) {
@@ -7671,7 +8030,32 @@ impl AppState {
                 objects,
                 logs,
             } => {
+                let flush_prev_scope = self.sessions.get(&session_id).is_some_and(|session| {
+                    let matches_pending = session.pending_db_switch_req == Some(req_id);
+                    let valid = if is_db_switch {
+                        matches_pending || req_id.get() > session.active_connect_req_id.get()
+                    } else {
+                        session.latest_req_id == req_id
+                            && matches!(session.status, ConnectionState::Connected(_))
+                    };
+                    let db_changed = is_db_switch
+                        || session
+                            .status
+                            .as_connected()
+                            .and_then(|c| c.active_database.as_deref())
+                            != Some(active_database.as_str());
+                    valid
+                        && db_changed
+                        && session
+                            .workspace_scope
+                            .as_deref()
+                            .is_some_and(|old| old != active_database.as_str())
+                });
+                if flush_prev_scope {
+                    self.flush_session_workspace_state(session_id);
+                }
                 let mut clear_password_prompt = false;
+                let mut restore_workspace = false;
                 let in_current_screen = {
                     let Some(session) = self.sessions.get_mut(&session_id) else {
                         return;
@@ -7746,9 +8130,13 @@ impl AppState {
                             session.active_tab = session.tabs.last().map(|t| t.id);
                         }
                         session.tab_drag = TabDragState::new();
+                        restore_workspace = true;
                     }
                     self.screen == Screen::Workspace(session_id)
                 };
+                if restore_workspace {
+                    self.restore_session_workspace_state(session_id);
+                }
                 if clear_password_prompt
                     && matches!(
                         &self.overlay,
@@ -7968,11 +8356,46 @@ impl AppState {
             WorkerEvent::QueryLibraryLoaded {
                 session_id,
                 saved_queries,
+                saved_queries_loaded,
                 history,
             } => {
+                let mut tab_changed = false;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.saved_queries = saved_queries;
                     session.query_history = history;
+                    if saved_queries_loaded {
+                        for tab in session.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
+                            let Some(qid) = tab.saved_query_id else {
+                                continue;
+                            };
+                            if let Some(sq) = session.saved_queries.iter().find(|s| s.id == qid).cloned() {
+                                if tab.title != sq.name {
+                                    tab.title = sq.name.clone();
+                                    tab_changed = true;
+                                }
+                                if tab.editor.text == tab.saved_snapshot {
+                                    if tab.saved_snapshot != sq.sql {
+                                        tab.editor = TextEdit::new(&sq.sql).with_line_home_end(true);
+                                        tab.saved_snapshot = sq.sql.clone();
+                                        tab_changed = true;
+                                    }
+                                } else if tab.saved_snapshot != sq.sql {
+                                    tab.saved_snapshot = sq.sql.clone();
+                                    tab_changed = true;
+                                }
+                            } else {
+                                tab.saved_query_id = None;
+                                tab.saved_snapshot.clear();
+                                tab_changed = true;
+                            }
+                        }
+                    }
+                }
+                if tab_changed {
+                    self.flush_session_workspace_state(session_id);
+                    if self.screen == Screen::Workspace(session_id) {
+                        self.sync_window_title(tx);
+                    }
                 }
             }
 
@@ -8039,6 +8462,7 @@ impl AppState {
                     }
                 }
                 if let Some(message) = saved_notice {
+                    self.flush_session_workspace_state(session_id);
                     self.sync_window_title(tx);
                     self.set_notice(message, false);
                     if matching_dialog && let OverlayState::SaveQuery(m) = std::mem::take(&mut self.overlay)
@@ -8831,6 +9255,7 @@ impl AppState {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.apply_worker_events(tx);
         changed |= self.tick_pending_menu_key(now, tx);
+        changed |= self.tick_workspace_autosave(now, tx);
         changed |= self.tick_status_notice(now, tx);
         changed
     }
@@ -8904,6 +9329,7 @@ impl AppState {
 
     pub fn handle_close_request(&mut self, tx: &mut Tx) -> rune::CloseResponse {
         if self.can_close(&CloseRequest::new(CloseTarget::App), tx) {
+            self.flush_all_workspace_states();
             rune::CloseResponse::Close
         } else {
             rune::CloseResponse::Defer
@@ -8911,11 +9337,8 @@ impl AppState {
     }
 
     pub fn handle_quit_request(&mut self, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
-        let mut request = CloseRequest::new(CloseTarget::App);
-        if reason == QuitReason::Update {
-            request.discarded = std::mem::take(&mut self.restart_discards);
-        }
-        if self.can_close(&request, tx) {
+        if self.can_close(&CloseRequest::new(CloseTarget::App), tx) {
+            self.flush_all_workspace_states();
             return QuitResponse::Quit;
         }
         // The updater requests termination only after the bundle swap. Its relauncher can time out.
@@ -8984,6 +9407,26 @@ fn append_logs(entries: &mut Vec<ConsoleLogEntry>, logs: Vec<ExecutedSql>) {
         let excess = entries.len() - MAX_LOGS;
         entries.drain(0..excess);
     }
+}
+
+fn workspace_scope_key(engine: DbEngine, database: Option<&str>) -> Option<String> {
+    match engine {
+        DbEngine::Sqlite => Some(String::new()),
+        DbEngine::Postgres | DbEngine::Mysql => database
+            .map(str::trim)
+            .filter(|db| !db.is_empty())
+            .map(str::to_owned),
+    }
+}
+
+fn next_query_seq_for_tabs(tabs: &[WorkspaceTab], min_seq: u64) -> u64 {
+    let max_existing = tabs
+        .iter()
+        .filter_map(WorkspaceTab::as_query)
+        .filter_map(|q| q.title.strip_prefix("Query ")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    min_seq.max(max_existing.saturating_add(1))
 }
 
 fn statements_for_all(
@@ -9296,5 +9739,134 @@ mod tests {
             Some(2)
         );
         assert_eq!(conn_id, cur.profile.id);
+    }
+
+    #[test]
+    fn restored_saved_query_tabs_reconcile_only_when_library_load_succeeds() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let store_data = crate::scenes::sample_store_data();
+        let conn_id = store_data.connections[0].id;
+        let clean_id = SavedQueryId::new();
+        let dirty_id = SavedQueryId::new();
+        let deleted_id = SavedQueryId::new();
+
+        let ws_dir = dir.path().join("workspaces");
+        let mut s = AppState::init_in_memory(store_data);
+        s.persist_enabled = true;
+        s.store_path = dir.path().join("connections.json");
+        s.settings_path = dir.path().join("settings.json");
+        s.workspace_state_dir = Some(ws_dir.clone());
+        let mut tx = Tx::default();
+        s.start_or_focus_connection(conn_id, None, None, &mut tx);
+        let Some(sess) = s.active_session_mut() else { panic!("session") };
+        sess.saved_queries = vec![
+            SavedQuery {
+                id: clean_id,
+                connection_id: Some(conn_id),
+                folder: None,
+                name: "Clean".to_owned(),
+                sql: "SELECT 1".to_owned(),
+                updated_at: chrono::Utc::now(),
+            },
+            SavedQuery {
+                id: dirty_id,
+                connection_id: Some(conn_id),
+                folder: None,
+                name: "Dirty".to_owned(),
+                sql: "SELECT 2".to_owned(),
+                updated_at: chrono::Utc::now(),
+            },
+            SavedQuery {
+                id: deleted_id,
+                connection_id: Some(conn_id),
+                folder: None,
+                name: "Deleted".to_owned(),
+                sql: "SELECT 3".to_owned(),
+                updated_at: chrono::Utc::now(),
+            },
+        ];
+        s.open_saved_query(clean_id, &mut tx);
+        s.open_saved_query(dirty_id, &mut tx);
+        s.active_query_editor_mut().text = "SELECT 2 -- local edit".to_owned();
+        s.open_saved_query(deleted_id, &mut tx);
+        s.flush_all_workspace_states();
+        let Some(active_sid) = s.active_session().map(|sess| sess.id) else { panic!("session id") };
+
+        // Failed library load must NOT detach saved query links.
+        s.handle_worker_event(
+            WorkerEvent::QueryLibraryLoaded {
+                session_id: active_sid,
+                saved_queries: Vec::new(),
+                saved_queries_loaded: false,
+                history: Vec::new(),
+            },
+            &mut tx,
+        );
+        let linked_count = s
+            .active_session()
+            .map(|sess| {
+                sess.tabs
+                    .iter()
+                    .filter_map(WorkspaceTab::as_query)
+                    .filter(|q| q.saved_query_id.is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(linked_count, 3);
+
+        // Successful library load reconciles clean, dirty, and deleted tabs.
+        s.handle_worker_event(
+            WorkerEvent::QueryLibraryLoaded {
+                session_id: active_sid,
+                saved_queries: vec![
+                    SavedQuery {
+                        id: clean_id,
+                        connection_id: Some(conn_id),
+                        folder: None,
+                        name: "Clean Renamed".to_owned(),
+                        sql: "SELECT 10".to_owned(),
+                        updated_at: chrono::Utc::now(),
+                    },
+                    SavedQuery {
+                        id: dirty_id,
+                        connection_id: Some(conn_id),
+                        folder: None,
+                        name: "Dirty Renamed".to_owned(),
+                        sql: "SELECT 20".to_owned(),
+                        updated_at: chrono::Utc::now(),
+                    },
+                ],
+                saved_queries_loaded: true,
+                history: Vec::new(),
+            },
+            &mut tx,
+        );
+        let Some(sess) = s.active_session() else { panic!("session") };
+        let queries: Vec<_> = sess.tabs.iter().filter_map(WorkspaceTab::as_query).collect();
+        assert_eq!(queries[0].title, "Clean Renamed");
+        assert_eq!(queries[0].editor.text, "SELECT 10");
+        assert_eq!(queries[0].saved_snapshot, "SELECT 10");
+        assert!(!queries[0].is_dirty());
+        assert_eq!(queries[1].title, "Dirty Renamed");
+        assert_eq!(queries[1].editor.text, "SELECT 2 -- local edit");
+        assert_eq!(queries[1].saved_snapshot, "SELECT 20");
+        assert!(queries[1].is_dirty());
+        assert_eq!(queries[2].saved_query_id, None);
+        assert_eq!(queries[2].saved_snapshot, "");
+        assert_eq!(queries[2].editor.text, "SELECT 3");
+        assert!(queries[2].is_dirty());
+
+        // Persisted state reflects reconciliation.
+        let store = WorkspaceStateStore::at(ws_dir);
+        let saved = match store.load(conn_id) {
+            Ok(state) => state,
+            Err(err) => panic!("reload workspace state: {err}"),
+        };
+        let scope = workspace_scope_key(sess.profile.engine, sess.current_database_name()).unwrap_or_default();
+        let Some(db_state) = saved.database(&scope) else { panic!("missing scope") };
+        assert_eq!(db_state.query_tabs[0].title, "Clean Renamed");
+        assert_eq!(db_state.query_tabs[0].sql, "SELECT 10");
+        assert_eq!(db_state.query_tabs[1].saved_snapshot, "SELECT 20");
+        assert_eq!(db_state.query_tabs[2].saved_query_id, None);
     }
 }

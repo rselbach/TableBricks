@@ -295,6 +295,7 @@ fn build_editor_pane(tab: &QueryTabState, editor_h: f32, k: &Kit) -> El {
         .highlight_active_line(true)
         .highlight_matching_brackets(true)
         .on_edit(AppState::active_query_editor_mut)
+        .on_change(AppState::on_active_query_text_changed)
         .build(k)
         .w_full()
         .min_h(0.0);

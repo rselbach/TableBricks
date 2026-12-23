@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
@@ -12,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::connection::ConnectionProfile;
-use crate::ids::ConnectionId;
+use crate::ids::{ConnectionId, SavedQueryId};
 
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const WORKSPACE_STATE_SCHEMA_VERSION: u32 = 1;
 
 const APP_QUALIFIER: &str = "com";
 const APP_ORGANIZATION: &str = "rselbach";
@@ -474,6 +476,142 @@ impl SettingsStore {
     }
 }
 
+/// Persisted state for a single open SQL query tab in a connection workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQueryTab {
+    pub title: String,
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_query_id: Option<SavedQueryId>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub saved_snapshot: String,
+}
+
+/// Persisted SQL query tabs for one database scope within a connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseWorkspaceState {
+    #[serde(default)]
+    pub query_tabs: Vec<PersistedQueryTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_query_index: Option<usize>,
+}
+
+impl DatabaseWorkspaceState {
+    pub fn is_empty(&self) -> bool {
+        self.query_tabs.is_empty()
+    }
+}
+
+/// Persisted per-connection workspace state (open SQL query tabs, never results).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionWorkspaceState {
+    #[serde(default = "default_workspace_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub databases: BTreeMap<String, DatabaseWorkspaceState>,
+}
+
+const fn default_workspace_state_version() -> u32 {
+    WORKSPACE_STATE_SCHEMA_VERSION
+}
+
+impl Default for ConnectionWorkspaceState {
+    fn default() -> Self {
+        Self {
+            version: WORKSPACE_STATE_SCHEMA_VERSION,
+            databases: BTreeMap::new(),
+        }
+    }
+}
+
+impl ConnectionWorkspaceState {
+    pub fn is_empty(&self) -> bool {
+        self.databases.values().all(DatabaseWorkspaceState::is_empty)
+    }
+
+    pub fn database(&self, scope: &str) -> Option<&DatabaseWorkspaceState> {
+        self.databases.get(scope).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_database(&mut self, scope: String, state: DatabaseWorkspaceState) -> bool {
+        if state.is_empty() {
+            self.databases.remove(&scope).is_some()
+        } else if self.databases.get(&scope) == Some(&state) {
+            false
+        } else {
+            self.databases.insert(scope, state);
+            true
+        }
+    }
+}
+
+/// Atomic per-connection JSON persistence for open SQL query tabs.
+#[derive(Clone, Debug)]
+pub struct WorkspaceStateStore {
+    dir: PathBuf,
+}
+
+impl WorkspaceStateStore {
+    /// Resolves the default platform workspace state directory (`workspaces` under `data_local_dir`).
+    pub fn default_dir() -> Result<PathBuf, StorageError> {
+        Ok(data_local_dir().ok_or(StorageError::NoDataDir)?.join("workspaces"))
+    }
+
+    /// Opens a store backed by the given directory (used for custom paths and isolated tests).
+    pub fn at(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// Opens the default platform workspace state store.
+    pub fn open_default() -> Result<Self, StorageError> {
+        Ok(Self::at(Self::default_dir()?))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn path_for(&self, connection_id: ConnectionId) -> PathBuf {
+        self.dir.join(format!("{connection_id}.json"))
+    }
+
+    /// Loads saved workspace state for `connection_id`, returning defaults if missing.
+    pub fn load(&self, connection_id: ConnectionId) -> Result<ConnectionWorkspaceState, StorageError> {
+        let path = self.path_for(connection_id);
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let mut state: ConnectionWorkspaceState =
+                    serde_json::from_str(&raw).map_err(|e| StorageError::Parse(e.to_string()))?;
+                state.databases.retain(|_, db| !db.is_empty());
+                Ok(state)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                check_missing_or_dangling_symlink(&path, "workspace state file")?;
+                Ok(ConnectionWorkspaceState::default())
+            }
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+
+    /// Atomically saves workspace state for `connection_id`, removing the file when empty.
+    pub fn save(&self, connection_id: ConnectionId, state: &ConnectionWorkspaceState) -> Result<(), StorageError> {
+        if state.is_empty() {
+            self.delete(connection_id)
+        } else {
+            atomic_write_json(&self.path_for(connection_id), state)
+        }
+    }
+
+    /// Removes the persisted workspace state file for `connection_id` if present.
+    pub fn delete(&self, connection_id: ConnectionId) -> Result<(), StorageError> {
+        match fs::remove_file(self.path_for(connection_id)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StorageError::Io(err.to_string())),
+        }
+    }
+}
+
 fn check_missing_or_dangling_symlink(path: &Path, label: &str) -> Result<(), StorageError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(StorageError::Io(format!(
@@ -723,6 +861,8 @@ fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<(), StorageE
 pub enum StorageError {
     #[error("unable to locate platform configuration directory")]
     NoConfigDir,
+    #[error("unable to locate platform data directory")]
+    NoDataDir,
     #[error("failed to read or write connections file: {0}")]
     Io(String),
     #[error("failed to parse connections file: {0}")]

@@ -13,7 +13,7 @@ use tb_app::scenes::{reset_to_sample_state, sample_store_data};
 use tb_app::state::{
     AppState, GridRows, CONSOLE_DEFAULT_HEIGHT, CONSOLE_MIN_HEIGHT, CONSOLE_MIN_STAGE_HEIGHT, ConnectionState,
     ConsoleLogEntry, OverlayState, PickerKind, RowKey, SESSION_RAIL_DEFAULT_WIDTH, SESSION_RAIL_MAX_WIDTH,
-    SESSION_RAIL_MIN_WIDTH, Screen, SessionState, SidebarTab, TableViewMode,
+    SESSION_RAIL_MIN_WIDTH, Screen, SessionState, SidebarTab, TableViewMode, WORKSPACE_AUTOSAVE_DEBOUNCE_SECS,
 };
 use tb_app::views;
 use tb_app::worker::{CredentialBackend, SessionConnector, WorkerBridge, WorkerCmd};
@@ -21,10 +21,11 @@ use tb_core::{
     AppearancePreference, CellValue, ColumnMeta, ColumnSummary, ConnectionProfile, ConnectionStore, DatabaseInfo,
     DbEngine, DbError, DbObject, DbObjectKind, DbSession, EnvTag, ExecutedSql, ExplainPlan, ExportFormat,
     FkLookupComponent, FkPeekRow, ForeignKeyRef, IndexInfo, MysqlQuoteMode, PageRequest, PasswordMode,
-    PostgresSessionMode, QueryBatchResult, QueryStatementResult, RawCellValue, SafetyPolicy, SchemaInfo, ServerInfo,
-    SettingsStore, SqlSessionMode, SqliteRawValue, StagedCellValue, StagedCommitBatch, StoreData, TablePage,
-    TableStats, TableStructure, TableTransactionSupport, TransactionOutcome, build_fk_where_clause_for_engine,
-    connect_session, format_fk_lookup_display,
+    PostgresSessionMode, QueryBatchResult, QueryStatementResult, RawCellValue, SafetyPolicy, SavedQuery,
+    SavedQueryId, SchemaInfo, ServerInfo, SettingsStore, SqlSessionMode, SqliteRawValue, StagedCellValue,
+    StagedCommitBatch, StoreData, TablePage, TableStats, TableStructure, TableTransactionSupport,
+    TransactionOutcome, WorkspaceStateStore, build_fk_where_clause_for_engine, connect_session,
+    format_fk_lookup_display,
 };
 use tb_update::{UpdateFailure, UpdateStatus};
 
@@ -14591,54 +14592,83 @@ fn sql_close_from_keyboard_and_tab_button_can_cancel_save_or_discard() {
 }
 
 #[test]
-fn cancelling_a_multi_query_close_preserves_all_drafts() {
+fn closing_a_session_autosaves_and_restores_query_drafts_on_reopen() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");
+    let (conn_id, db_name) = {
+        let session = rt.state.active_session().expect("session");
+        (
+            session.profile.id,
+            session.current_database_name().expect("db name").to_owned(),
+        )
+    };
+    let first_sql = "SELECT * FROM students";
+    let second_sql = "SELECT * FROM study_groups";
     rt.update(|s, tx| {
-        for sql in ["SELECT * FROM students", "SELECT * FROM study_groups"] {
+        for sql in [first_sql, second_sql] {
             s.open_new_query_tab(tx);
             s.active_query_editor_mut().text = sql.into();
         }
         s.close_active_session(tx);
     });
     settle_frames(&mut rt);
-    click_button_by_label(&mut rt, "Discard");
-    settle_frames(&mut rt);
-    click_button_by_label(&mut rt, "Cancel");
-    settle_frames(&mut rt);
-    let session = rt.state.active_session().expect("session");
-    assert_eq!(session.tabs.iter().filter_map(|t| t.as_query()).filter(|q| q.is_dirty()).count(), 2);
-    rt.update(|s, tx| s.close_active_session(tx));
-    settle_frames(&mut rt);
-    for _ in 0..2 {
-        click_button_by_label(&mut rt, "Discard");
-        settle_frames(&mut rt);
-    }
+    assert!(matches!(rt.state.overlay, OverlayState::None));
     assert!(rt.state.sessions.is_empty());
+
+    rt.update(|s, tx| s.start_or_focus_connection(conn_id, None, Some(db_name), tx));
+    settle_frames(&mut rt);
+    let session = rt.state.active_session().expect("reopened session");
+    let queries: Vec<_> = session.tabs.iter().filter_map(|t| t.as_query()).collect();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0].editor.text, first_sql);
+    assert_eq!(queries[1].editor.text, second_sql);
+    assert!(queries[0].is_dirty());
+    assert!(queries[1].is_dirty());
+    assert!(queries[0].results.is_empty());
+    assert!(queries[1].results.is_empty());
+    assert_eq!(session.active_tab, Some(queries[1].tab_id));
+
+    rt.update(|s, tx| s.open_new_query_tab(tx));
+    let newest = rt.state.active_session().expect("session").active_query_tab().expect("new tab");
+    assert_eq!(newest.title, "Query 3");
 }
 
 #[test]
-fn sql_draft_defers_window_close_restart_and_quit() {
+fn sql_draft_autosaves_on_window_close_restart_and_quit() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-update-ready");
+    let (conn_id, db_name) = {
+        let session = rt.state.active_session().expect("session");
+        (
+            session.profile.id,
+            session.current_database_name().expect("db name").to_owned(),
+        )
+    };
+    let sql = "SELECT * FROM students";
     rt.update(|s, tx| {
         s.open_new_query_tab(tx);
-        s.active_query_editor_mut().text = "SELECT * FROM students".into();
-        assert_eq!(s.handle_close_request(tx), rune::CloseResponse::Defer);
+        s.active_query_editor_mut().text = sql.into();
+        assert_eq!(s.handle_close_request(tx), rune::CloseResponse::Close);
     });
     settle_frames(&mut rt);
-    click_button_by_label(&mut rt, "Cancel");
-    settle_frames(&mut rt);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
     rt.update(|s, tx| s.restart_to_update(tx));
     settle_frames(&mut rt);
-    click_button_by_label(&mut rt, "Cancel");
-    settle_frames(&mut rt);
-    rt.update(|s, tx| assert_eq!(s.handle_quit_request(rune::QuitReason::User, tx), rune::QuitResponse::Defer));
-    settle_frames(&mut rt);
-    click_button_by_label(&mut rt, "Discard");
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    rt.update(|s, tx| assert_eq!(s.handle_quit_request(rune::QuitReason::User, tx), rune::QuitResponse::Quit));
     rt.frame(0.1);
     assert!(matches!(rt.state.overlay, OverlayState::None));
-    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+
+    rt.update(|s, tx| {
+        s.sessions.clear();
+        s.screen = Screen::Launcher;
+        s.start_or_focus_connection(conn_id, None, Some(db_name), tx);
+    });
+    let session = rt.state.active_session().expect("reopened session");
+    let q = session.active_query_tab().expect("restored draft");
+    assert_eq!(q.editor.text, sql);
+    assert!(q.is_dirty());
+    assert!(q.results.is_empty());
 }
 
 #[test]
@@ -14944,4 +14974,277 @@ fn zero_column_select_renders_result_view_instead_of_dml_rows_affected() {
     assert!(has_text(&rt, "Showing 10 of 30 rows"));
     assert!(has_text(&rt, "Query returned 10 of 30 rows with 0 columns"));
     assert!(rt.find("query-dml-summary").is_none());
+}
+
+#[test]
+fn workspace_queries_persist_across_restart_without_results_and_tab_close_still_prompts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_dir = dir.path().join("workspaces");
+    let store_data = sample_store_data();
+    let conn_id = store_data.connections[0].id;
+    let clean_saved_id = SavedQueryId::new();
+    let dirty_saved_id = SavedQueryId::new();
+
+    let make_runtime = |ws_path: std::path::PathBuf| {
+        let mut state = AppState::init_in_memory(store_data.clone());
+        state.persist_enabled = true;
+        state.store_path = dir.path().join("connections.json");
+        state.settings_path = dir.path().join("settings.json");
+        state.workspace_state_dir = Some(ws_path);
+        let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.on_key = Some(tb_app::platform::handle_global_key);
+        rt.poll = Some(AppState::poll);
+        rt
+    };
+
+    let mut rt = make_runtime(ws_dir.clone());
+    rt.update(|s, tx| {
+        s.start_or_focus_connection(conn_id, None, None, tx);
+        let session = s.active_session_mut().expect("session");
+        session.saved_queries = vec![
+            SavedQuery {
+                id: clean_saved_id,
+                connection_id: Some(conn_id),
+                folder: None,
+                name: "Clean roster".to_owned(),
+                sql: "SELECT id FROM students".to_owned(),
+                updated_at: chrono::Utc::now(),
+            },
+            SavedQuery {
+                id: dirty_saved_id,
+                connection_id: Some(conn_id),
+                folder: None,
+                name: "Dirty study groups".to_owned(),
+                sql: "SELECT * FROM study_groups".to_owned(),
+                updated_at: chrono::Utc::now(),
+            },
+        ];
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT full_name FROM students".to_owned();
+        let draft_tab_id = s.active_session().expect("session").active_tab.expect("draft tab");
+        s.active_session_mut()
+            .expect("session")
+            .active_query_tab_mut()
+            .expect("draft query")
+            .replace_results(vec![QueryStatementResult {
+                sql: "SELECT full_name FROM students".to_owned(),
+                has_result_set: true,
+                columns: vec![ColumnMeta {
+                    name: "full_name".to_owned(),
+                    data_type: "text".to_owned(),
+                    udt_name: "text".to_owned(),
+                    nullable: false,
+                    default_expr: None,
+                    is_primary_key: false,
+                    is_unique: false,
+                    comment: None,
+                    foreign_key: None,
+                }],
+                rows: vec![vec![CellValue::Text("Troy Barnes".to_owned())]],
+                raw_rows: Vec::new(),
+                edit_target: None,
+                rows_affected: None,
+                truncated: false,
+                total_rows_seen: 1,
+                elapsed_ms: 4,
+                error: None,
+            }]);
+
+        s.open_saved_query(clean_saved_id, tx);
+        s.open_saved_query(dirty_saved_id, tx);
+        s.active_query_editor_mut().text = "SELECT * FROM study_groups WHERE name = 'Spanish 101'".to_owned();
+        // Untouched blank tab should not be persisted.
+        s.open_new_query_tab(tx);
+        // Reorder dirty saved tab before clean saved tab, then focus draft tab.
+        s.reorder_tabs(2, 1);
+        s.activate_tab(draft_tab_id, tx);
+        assert_eq!(s.handle_quit_request(rune::QuitReason::User, tx), rune::QuitResponse::Quit);
+    });
+
+    let ws_store = WorkspaceStateStore::at(ws_dir.clone());
+    assert!(ws_store.path_for(conn_id).is_file());
+
+    // Fresh app instance restarts from disk.
+    let mut rt2 = make_runtime(ws_dir.clone());
+    rt2.update(|s, tx| s.start_or_focus_connection(conn_id, None, None, tx));
+    settle_frames(&mut rt2);
+
+    let session = rt2.state.active_session().expect("restored session");
+    let queries: Vec<_> = session.tabs.iter().filter_map(|t| t.as_query()).collect();
+    assert_eq!(queries.len(), 3, "untouched blank tab must not be restored");
+    assert_eq!(queries[0].title, "Query 1");
+    assert_eq!(queries[0].editor.text, "SELECT full_name FROM students");
+    assert_eq!(queries[0].saved_query_id, None);
+    assert!(queries[0].is_dirty());
+    assert!(queries[0].results.is_empty());
+    assert!(!queries[0].running);
+    assert_eq!(queries[1].title, "Dirty study groups");
+    assert_eq!(queries[1].saved_query_id, Some(dirty_saved_id));
+    assert_eq!(queries[1].saved_snapshot, "SELECT * FROM study_groups");
+    assert_eq!(queries[1].editor.text, "SELECT * FROM study_groups WHERE name = 'Spanish 101'");
+    assert!(queries[1].is_dirty());
+    assert_eq!(queries[2].title, "Clean roster");
+    assert_eq!(queries[2].saved_query_id, Some(clean_saved_id));
+    assert_eq!(queries[2].saved_snapshot, "SELECT id FROM students");
+    assert!(!queries[2].is_dirty());
+    assert_eq!(session.active_tab, Some(queries[0].tab_id));
+
+    // Closing a restored dirty tab still offers to save; discarding removes it from disk.
+    rt2.update(|s, tx| {
+        s.close_active_tab(tx);
+    });
+    settle_frames(&mut rt2);
+    assert!(matches!(rt2.state.overlay, OverlayState::SaveQuery(_)));
+    click_button_by_label(&mut rt2, "Discard");
+    settle_frames(&mut rt2);
+    assert_eq!(rt2.state.active_session().expect("session").tabs.len(), 2);
+
+    // Third restart verifies the discarded tab does not reappear.
+    let mut rt3 = make_runtime(ws_dir);
+    rt3.update(|s, tx| s.start_or_focus_connection(conn_id, None, None, tx));
+    let session3 = rt3.state.active_session().expect("third session");
+    let titles: Vec<_> = session3.tabs.iter().map(|t| t.title()).collect();
+    assert_eq!(titles, vec!["Dirty study groups", "Clean roster"]);
+}
+
+#[test]
+fn typing_in_query_editor_debounces_autosave_to_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_dir = dir.path().join("workspaces");
+    let mut rt = sample_runtime(true);
+
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    rt.update(|s, _| {
+        s.persist_enabled = true;
+        s.store_path = dir.path().join("connections.json");
+        s.settings_path = dir.path().join("settings.json");
+        s.workspace_state_dir = Some(ws_dir.clone());
+    });
+    let conn_id = rt.state.active_session().expect("session").profile.id;
+    let ws_store = WorkspaceStateStore::at(ws_dir);
+    rt.update(|s, tx| s.open_new_query_tab(tx));
+    settle_frames(&mut rt);
+
+    let typed = "SELECT 'Troy Barnes' AS student";
+    rt.key(KeyEvent::from(Key::Text(typed.to_owned())));
+    rt.frame(0.1);
+    assert!(!ws_store.path_for(conn_id).exists(), "autosave should wait for debounce");
+
+    rt.frame(WORKSPACE_AUTOSAVE_DEBOUNCE_SECS + 0.1);
+    let persisted = ws_store.load(conn_id).expect("load autosaved state");
+    let scope = rt
+        .state
+        .active_session()
+        .expect("session")
+        .current_database_name()
+        .expect("db name");
+    let db_state = persisted.database(scope).expect("database scope saved");
+    assert_eq!(db_state.query_tabs.len(), 1);
+    assert_eq!(db_state.query_tabs[0].sql, typed);
+}
+
+#[test]
+fn multi_database_and_no_db_connections_isolate_and_restore_queries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_dir = dir.path().join("workspaces");
+    let mut profile = ConnectionProfile::new_postgres("greendale_multi", "127.0.0.1", "troy");
+    profile.database = Some("greendale".to_owned());
+    let conn_id = profile.id;
+    let store_data = StoreData {
+        connections: vec![profile.clone()],
+        ..StoreData::default()
+    };
+
+    let mut state = AppState::init_in_memory(store_data.clone());
+    state.persist_enabled = true;
+    state.store_path = dir.path().join("connections.json");
+    state.settings_path = dir.path().join("settings.json");
+    state.workspace_state_dir = Some(ws_dir.clone());
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.poll = Some(AppState::poll);
+
+    rt.update(|s, tx| {
+        s.start_or_focus_connection(conn_id, None, None, tx);
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT * FROM greendale_students".to_owned();
+        s.open_database_session("study_room_f".to_owned(), tx);
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT * FROM study_room_logs".to_owned();
+        let sids: Vec<_> = s.sessions.keys().copied().collect();
+        for sid in sids {
+            s.close_session(sid, tx);
+        }
+    });
+    assert!(rt.state.sessions.is_empty());
+
+    rt.update(|s, tx| s.start_or_focus_connection(conn_id, None, Some("greendale".to_owned()), tx));
+    let db1_sql = rt.state.active_session().expect("db1").active_query_tab().expect("q1").editor.text.clone();
+    assert_eq!(db1_sql, "SELECT * FROM greendale_students");
+
+    rt.update(|s, tx| s.open_database_session("study_room_f".to_owned(), tx));
+    let db2_sql = rt.state.active_session().expect("db2").active_query_tab().expect("q2").editor.text.clone();
+    assert_eq!(db2_sql, "SELECT * FROM study_room_logs");
+
+    // Connection profile with database = None restores queries once a database is selected.
+    let mut no_db_profile = profile;
+    no_db_profile.database = None;
+    let mut state2 = AppState::init_in_memory(StoreData {
+        connections: vec![no_db_profile],
+        ..StoreData::default()
+    });
+    state2.persist_enabled = true;
+    state2.store_path = dir.path().join("connections.json");
+    state2.settings_path = dir.path().join("settings.json");
+    state2.workspace_state_dir = Some(ws_dir);
+    let mut rt2 = Runtime::new(state2, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt2.update(|s, tx| {
+        s.start_or_focus_connection(conn_id, None, None, tx);
+        assert!(s.active_session().expect("no-db session").tabs.is_empty());
+        s.select_database("greendale".to_owned(), tx);
+    });
+    let restored = rt2.state.active_session().expect("selected db session").active_query_tab().expect("restored");
+    assert_eq!(restored.editor.text, "SELECT * FROM greendale_students");
+}
+
+#[test]
+fn delete_connection_cleans_workspace_file_and_corrupt_file_is_preserved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_dir = dir.path().join("workspaces");
+    let ws_store = WorkspaceStateStore::at(ws_dir.clone());
+    let store_data = sample_store_data();
+    let conn_id = store_data.connections[0].id;
+    let conn2_id = store_data.connections[1].id;
+
+    let mut state = AppState::init_in_memory(store_data);
+    state.persist_enabled = true;
+    state.store_path = dir.path().join("connections.json");
+    state.settings_path = dir.path().join("settings.json");
+    state.workspace_state_dir = Some(ws_dir.clone());
+    let mut rt = Runtime::new(state, views::view, (1280.0, 800.0), Env::new(true, 1.0));
+
+    rt.update(|s, tx| {
+        s.start_or_focus_connection(conn_id, None, None, tx);
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT * FROM study_groups".to_owned();
+        s.flush_all_workspace_states();
+    });
+
+    // Deleting the connection removes its workspace file from disk.
+    let ws_file = ws_store.path_for(conn_id);
+    assert!(ws_file.is_file());
+    rt.update(|s, _| s.delete_connection(conn_id));
+    assert!(!ws_file.exists());
+
+    // Corrupt workspace file surfaces an error notice, allows opening, and is preserved on disk.
+    let corrupt_path = ws_store.path_for(conn2_id);
+    std::fs::create_dir_all(&ws_dir).expect("create ws_dir");
+    std::fs::write(&corrupt_path, b"{corrupt").expect("write corrupt file");
+    rt.update(|s, tx| {
+        s.start_or_focus_connection(conn2_id, None, None, tx);
+        s.open_new_query_tab(tx);
+        s.active_query_editor_mut().text = "SELECT * FROM students".to_owned();
+        s.flush_all_workspace_states();
+    });
+    assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.is_error));
+    assert_eq!(std::fs::read(&corrupt_path).expect("read corrupt file"), b"{corrupt");
 }

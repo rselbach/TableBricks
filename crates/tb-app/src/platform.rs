@@ -643,9 +643,7 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
             }
         }
         Action::ShowLauncher => {
-            s.overlay = OverlayState::None;
-            s.screen = Screen::Launcher;
-            s.sync_window_title(tx);
+            s.show_launcher(tx);
             true
         }
         Action::CheckForUpdates => {
