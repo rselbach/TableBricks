@@ -391,7 +391,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
     };
 
     let search_edit = session.sidebar_search();
-    let search = super::clearable_input(search_edit, "sidebar-search", "Clear sidebar search", |s| {
+    let search = super::clearable_input(search_edit, "sidebar-search", "Clear sidebar search", |s, _| {
         s.sidebar_search_mut().clear();
     })
         .label("Filter sidebar")

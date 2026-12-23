@@ -249,7 +249,7 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
             .py(8.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
             .child(
-                super::clearable_input(edit, "inspector-search-row", "Clear inspector search", |s| {
+                super::clearable_input(edit, "inspector-search-row", "Clear inspector search", |s, _| {
                     s.active_inspector_search_mut().clear();
                 })
                     .label("Search inspector fields")

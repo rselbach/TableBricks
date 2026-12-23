@@ -318,7 +318,7 @@ fn build_data_view(
     let c = &k.c;
 
     let filter_input = super::clearable_input(
-        &tab.filter_input, "table-filter-input", "Clear SQL filter", AppState::clear_active_tab_filter,
+        &tab.filter_input, "table-filter-input", "Clear SQL filter", |s, _| s.clear_active_tab_filter(),
     )
         .label("SQL WHERE filter")
         .placeholder("WHERE condition")

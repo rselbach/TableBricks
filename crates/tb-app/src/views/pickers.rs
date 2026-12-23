@@ -31,6 +31,17 @@ enum PickerEntry {
     },
 }
 
+fn picker_item_key(idx: usize) -> String {
+    format!("picker/item/{idx}")
+}
+
+fn reset_picker_selection(s: &mut AppState, tx: &mut Tx) {
+    if let OverlayState::Picker(p) = &mut s.overlay {
+        p.highlighted = 0;
+        tx.scroll_to_y("picker-scroll", 0.0);
+    }
+}
+
 pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let items = collect_entries(s, picker, k.dark);
@@ -47,21 +58,16 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::QuickJump => ("Jump to object", "Search tables and views…", "Open"),
     };
 
-    let search = super::clearable_input(&picker.query, "picker-search", "Clear picker search", |s| {
-        if let OverlayState::Picker(p) = &mut s.overlay {
-            p.query.clear();
-            p.highlighted = 0;
-        }
+    let search = super::clearable_input(&picker.query, "picker-search", "Clear picker search", |s, tx| {
+        s.picker_query_mut().clear();
+        reset_picker_selection(s, tx);
     })
         .label(title)
         .placeholder(placeholder)
         .leading_icon(k.glyph.search)
+        .active_descendant(highlighted.map(picker_item_key))
         .on_edit(AppState::picker_query_mut)
-        .on_change(|s: &mut AppState, _| {
-            if let OverlayState::Picker(p) = &mut s.overlay {
-                p.highlighted = 0;
-            }
-        })
+        .on_change(reset_picker_selection)
         .on_key(|s: &mut AppState, ev, tx| handle_picker_key(s, ev, tx))
         .on_submit(|s: &mut AppState, tx| activate_highlighted(s, tx))
         .build(k)
@@ -69,7 +75,7 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
 
     let mut rows_col = col().key("picker-rows").role("listbox").label(title).w_full().gap(2.0);
     if let Some(idx) = highlighted {
-        rows_col = rows_col.active_descendant(format!("picker/item/{idx}"));
+        rows_col = rows_col.active_descendant(picker_item_key(idx));
     }
     if items.is_empty() {
         rows_col = rows_col.child(
@@ -236,8 +242,9 @@ fn collect_entries(s: &AppState, picker: &PickerState, dark: bool) -> Vec<Picker
 fn render_entry(entry: &PickerEntry, idx: usize, highlighted: bool, k: &Kit) -> El {
     let c = &k.c;
     let base = row()
-        .key(format!("picker/item/{idx}"))
+        .key(picker_item_key(idx))
         .role("option")
+        .checked(highlighted)
         .focusable(false)
         .w_full()
         .h(34.0)
@@ -355,23 +362,22 @@ fn handle_picker_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool
     let OverlayState::Picker(ref picker) = s.overlay else {
         return false;
     };
-    let count = collect_entries(s, picker, false).len();
     match ev.key {
         Key::Escape => {
             s.overlay = OverlayState::None;
             true
         }
-        Key::Down => {
-            if let OverlayState::Picker(ref mut p) = s.overlay
+        Key::Down | Key::Up => {
+            let count = collect_entries(s, picker, false).len();
+            if let OverlayState::Picker(p) = &mut s.overlay
                 && count > 0
             {
-                p.highlighted = (p.highlighted + 1).min(count - 1);
-            }
-            true
-        }
-        Key::Up => {
-            if let OverlayState::Picker(ref mut p) = s.overlay {
-                p.highlighted = p.highlighted.saturating_sub(1);
+                p.highlighted = if ev.key == Key::Down {
+                    (p.highlighted + 1).min(count - 1)
+                } else {
+                    p.highlighted.min(count - 1).saturating_sub(1)
+                };
+                tx.scroll_into_view_in("picker-scroll", picker_item_key(p.highlighted));
             }
             true
         }

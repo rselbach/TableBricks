@@ -753,6 +753,72 @@ fn search_clear_buttons_restore_results_and_keep_the_input_focused() {
 }
 
 #[test]
+fn picker_keyboard_keeps_the_selected_result_visible_through_filtering() {
+    let mut rt = sample_runtime(true);
+    rt.update(|s, tx| {
+        s.connections = (0..30)
+            .map(|i| {
+                let name = if i < 5 { "Greendale" } else { "Troy Barnes" };
+                ConnectionProfile::new_postgres(format!("{name} {i}"), "localhost", "abed")
+            })
+            .collect();
+        s.open_picker(PickerKind::Connection, tx);
+    });
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+    let navigate = |rt: &mut Runtime<AppState>, key: Key, steps: usize| {
+        for _ in 0..steps {
+            rt.key(KeyEvent::from(key.clone()));
+            rt.frame(1.0 / 60.0);
+        }
+        settle_frames(rt);
+    };
+    let check = |rt: &Runtime<AppState>, idx: usize, name: &str| {
+        let [_, top, _, height] = element_rect(rt, "picker-scroll");
+        let [_, y, _, h] = element_rect(rt, &format!("picker/item/{idx}"));
+        assert!(h > 0.0 && y >= top && y + h <= top + height, "{name} at {y}+{h} outside {top}+{height}");
+        let tree = rt.accessibility_tree();
+        let (_, input) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused search");
+        let (_, option) = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == input.active_descendant())
+            .expect("highlighted option");
+        let label = option.label().expect("connection and endpoint");
+        assert!(label.starts_with(&format!("{name} ")), "{label}");
+        assert_eq!(option.is_selected(), Some(true));
+    };
+
+    navigate(&mut rt, Key::Down, 14);
+    check(&rt, 14, "Troy Barnes 14");
+    navigate(&mut rt, Key::Up, 12);
+    check(&rt, 2, "Greendale 2");
+    navigate(&mut rt, Key::Down, 12);
+    rt.key(KeyEvent::from(Key::Text("Troy".into())));
+    settle_frames(&mut rt);
+    check(&rt, 0, "Troy Barnes 5");
+    navigate(&mut rt, Key::Down, 14);
+    check(&rt, 14, "Troy Barnes 19");
+    click_button_by_label(&mut rt, "Clear picker search");
+    settle_frames(&mut rt);
+    check(&rt, 0, "Greendale 0");
+    rt.key(KeyEvent::from(Key::Text("Troy".into())));
+    settle_frames(&mut rt);
+    navigate(&mut rt, Key::Down, 14);
+    check(&rt, 14, "Troy Barnes 19");
+
+    // A refresh can shorten the visible list without changing the search.
+    rt.update(|s, _| s.connections.truncate(17));
+    settle_frames(&mut rt);
+    check(&rt, 11, "Troy Barnes 16");
+    navigate(&mut rt, Key::Up, 1);
+    check(&rt, 10, "Troy Barnes 15");
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.active_session().expect("session").profile.name, "Troy Barnes 15");
+}
+
+#[test]
 fn workspace_filter_bar_applies_and_clears_where_clause() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");

@@ -26,14 +26,14 @@ fn clearable_input(
     edit: &rune::TextEdit,
     scope: &'static str,
     clear_label: &'static str,
-    clear: fn(&mut AppState),
+    clear: fn(&mut AppState, &mut Tx),
 ) -> TextInput {
     let input = TextInput::new(edit).width(None);
     if edit.text.is_empty() {
         return input;
     }
     input.clear_button().clear_button_label(clear_label).on_action(move |s, tx| {
-        clear(s);
+        clear(s, tx);
         tx.focus_in(scope, "input", tx.by_keys());
     })
 }

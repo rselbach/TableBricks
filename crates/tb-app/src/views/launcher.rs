@@ -227,7 +227,7 @@ fn build_main_panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k, layer);
 
-    let search = super::clearable_input(&s.launcher_search, "launcher-search-wrap", "Clear connection search", |s| {
+    let search = super::clearable_input(&s.launcher_search, "launcher-search-wrap", "Clear connection search", |s, _| {
         s.launcher_search.clear();
     })
         .label("Search connections")
