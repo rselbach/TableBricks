@@ -407,16 +407,30 @@ fn narrow_workspace_keeps_database_and_review_controls_reachable() {
         rt.pointer_up(x, y);
         settle_frames(&mut rt);
         let header = element_rect(&rt, "staged-diff-header");
+        let commit = element_rect(&rt, "staged-commit-btn");
         let close = element_rect(&rt, "staged-close-btn");
+        assert!(commit[0] + commit[2] <= close[0]);
         assert!(close[0] + close[2] <= header[0] + header[2]);
         assert!(rt.find("table-staged-banner").is_none());
-        assert!(rt.find("staged-commit-btn").is_some());
+        assert!(has_text(&rt, "Commit 3 changes"));
         let (x, y) = rt.find("staged-close-btn").expect("close");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         settle_frames(&mut rt);
         assert!(rt.find("staged-diff-drawer").is_none());
     }
+}
+
+#[test]
+fn read_only_review_keeps_the_staged_count_without_enabling_commit() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-staged-diff-drawer");
+    rt.update(|s, _| s.active_session_mut().expect("session").profile.safety = SafetyPolicy::ReadOnly);
+    settle_frames(&mut rt);
+    let elements = rt.elements();
+    let commit = find_el_by_key(&elements, "staged-commit-btn");
+    assert!(commit.disabled);
+    assert_eq!(commit.label.as_deref(), Some("Commit 3 changes"));
 }
 
 #[test]
@@ -12014,6 +12028,7 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     });
     settle_frames(&mut rt);
     assert!(rt.find("staged-diff-drawer").is_some());
+    assert!(has_text(&rt, "Commit 1 change"));
     assert!(
         rt.state
             .status_notice
@@ -12046,15 +12061,13 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
         s.toggle_delete_row(RowKey::Existing(1));
     });
     settle_frames(&mut rt);
-    assert!(has_text(&rt, "3 changes"));
+    assert!(has_text(&rt, "Commit 3 changes"));
 
     let q_tab_id = rt.state.active_session().expect("session").active_tab.expect("active tab");
     rt.update(|s, tx| s.close_tab(q_tab_id, tx));
     assert_eq!(rt.state.active_session().expect("session").tabs.len(), 1);
 
-    let (commit_x, commit_y) = rt.find("staged-commit-btn").expect("commit button in diff drawer");
-    rt.pointer_down(commit_x, commit_y);
-    rt.pointer_up(commit_x, commit_y);
+    click_button_by_label(&mut rt, "Commit 3 changes");
     poll_until(&mut rt, Duration::from_secs(3), |rt| {
         rt.state
             .active_session()

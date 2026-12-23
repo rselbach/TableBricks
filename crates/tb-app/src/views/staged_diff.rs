@@ -106,7 +106,7 @@ fn build_drawer_inner(
         .fill(c.layer_01)
         .border_sides([1.0, 0.0, 1.0, 0.0], c.border_base)
         .child(icon_el(&icons::DIFF_CHANGES, c.text_accent))
-        .child(text(change_label(staged)).font(k.ty.ui_medium).color(c.text_base));
+        .child(text("Staged changes").font(k.ty.ui_medium).color(c.text_base).shrink().truncate());
 
     if staged.insert_count() > 0 {
         header = header.child(pill_badge(
@@ -177,13 +177,18 @@ fn build_drawer_inner(
                 .key("staged-discard-btn"),
         );
 
-    if committing {
+    let commit_label = if committing {
         header = header.child(Spinner::new().size(13.0).color(c.text_accent).build(k));
-    }
+        "Committing…".to_owned()
+    } else if staged.is_empty() {
+        "Commit".to_owned()
+    } else {
+        format!("Commit {}", change_label(staged))
+    };
 
     header = header
         .child(
-            Button::new(if committing { "Committing…" } else { "Commit" })
+            Button::new(commit_label)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
                 .icon(&icons::CHECK)
