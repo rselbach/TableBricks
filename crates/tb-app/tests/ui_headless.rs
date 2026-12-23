@@ -1013,6 +1013,53 @@ fn query_save_waits_for_the_worker_and_keeps_newer_edits_dirty() {
 }
 
 #[test]
+fn sql_gutter_tracks_wrapped_comments_and_statements_after_resize() {
+    let mut rt = sample_runtime(true);
+    rt.set_viewport((860.0, 560.0), 1.0);
+    apply_scene(&mut rt, "workspace-sql-editor-dark");
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Toggle inspector");
+    rt.frame(0.5);
+    let sql = concat!(
+        "-- Greendale Community College active roster\n",
+        "SELECT full_name AS greendale_community_college_study_group_member_name\n",
+        "FROM public.students;"
+    );
+    rt.update(|s, _| *s.active_query_editor_mut() = rune::TextEdit::new(sql));
+    for width in [860.0, 1440.0, 860.0] {
+        rt.set_viewport((width, 560.0), 1.0);
+        rt.frame(0.5);
+        settle_frames(&mut rt);
+        let elements = rt.elements();
+        let gutter = find_el_by_key(&elements, "gutter-numbers");
+        let numbers = gutter.text.as_deref().expect("line numbers");
+        let input = elements
+            .iter()
+            .find(|e| e.path.contains("sql-editor-") && e.key.as_deref() == Some("input"))
+            .expect("SQL input");
+        let row_height = gutter.rect[3] / numbers.lines().count() as f32;
+        let mut previous = 0;
+        // The narrow pane wraps the comment and splits the long, unbroken alias.
+        for (number, start, min_rows) in [("2", "SELECT", 2), ("3", "FROM", 3)] {
+            let row = numbers.lines().position(|n| n.trim() == number).expect("number");
+            if width == 860.0 {
+                assert!(row >= previous + min_rows, "{width} {numbers:?}");
+            } else {
+                assert_eq!(row, previous + 1, "{width} {numbers:?}");
+            }
+            previous = row;
+            let x = input.rect[0] + 1.0;
+            let y = gutter.rect[1] + (row as f32 + 0.5) * row_height;
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle_frames(&mut rt);
+            let query = rt.state.active_session().and_then(SessionState::active_query_tab).expect("query");
+            assert_eq!(query.editor.focus, sql.find(start).expect("SQL token"), "{width} {start}");
+        }
+    }
+}
+
+#[test]
 fn sql_workbench_switches_multi_results_and_populates_inspector() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-sql-editor-dark");

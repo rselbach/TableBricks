@@ -283,6 +283,7 @@ fn build_editor_pane(tab: &QueryTabState, editor_h: f32, k: &Kit) -> El {
     let editor = CodeEditor::new(&tab.editor)
         .key(format!("sql-editor-{}", tab.tab_id.get()))
         .language("sql")
+        .wrap_anywhere(true)
         .style(code_style)
         .label("SQL query editor")
         .placeholder(placeholder)
