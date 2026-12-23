@@ -70,6 +70,7 @@ pub const fn show_in_window_menu_bar() -> bool {
 pub struct MenuContext {
     pub appearance: ColorScheme,
     pub in_workspace: bool,
+    pub save_label: Option<&'static str>,
     pub showing_plan: bool,
     pub can_edit_connection: bool,
     pub sidebar_open: bool,
@@ -83,6 +84,7 @@ impl MenuContext {
         Self {
             appearance,
             in_workspace: false,
+            save_label: None,
             showing_plan: false,
             can_edit_connection: false,
             sidebar_open: false,
@@ -106,6 +108,9 @@ impl MenuContext {
         Self {
             appearance: s.appearance,
             in_workspace,
+            save_label: active.and_then(|s| s.active_tab()).map(|tab| {
+                if tab.as_query().is_some() { "Save SQL Query" } else { "Review Changes…" }
+            }),
             showing_plan: active.and_then(|s| s.active_query_tab()).is_some_and(|q| q.show_explain),
             can_edit_connection,
             sidebar_open,
@@ -945,6 +950,7 @@ fn app_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
 
 fn file_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     let export = MenuNode::item("File/Export", "Export Loaded Rows…", Action::ExportData).in_menu("File");
+    let save = MenuNode::item("File/Save", ctx.save_label.unwrap_or("Save"), Action::SaveQuery).in_menu("File");
     let mut items = vec![
         MenuNode::item("File/NewConnection", "New Connection…", Action::NewConnection)
             .in_menu("File")
@@ -956,9 +962,7 @@ fn file_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
             .in_menu("File")
             .with_action_shortcut(platform),
         MenuNode::sep().in_menu("File"),
-        MenuNode::item("File/Save", "Save / Review Changes…", Action::SaveQuery)
-            .in_menu("File")
-            .with_action_shortcut(platform),
+        if ctx.save_label.is_some() { save.with_action_shortcut(platform) } else { save.enabled(false) },
         if ctx.showing_plan { export.enabled(false) } else { export.with_action_shortcut(platform) },
     ];
     if platform != KeyPlatform::Mac {
@@ -1662,6 +1666,7 @@ mod tests {
             MenuContext {
                 appearance: ColorScheme::Light,
                 in_workspace: false,
+                save_label: None,
                 showing_plan: false,
                 can_edit_connection: false,
                 sidebar_open: false,

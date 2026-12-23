@@ -184,11 +184,7 @@ fn build_action_bar(
             || (tab.saving && action == Action::SaveQuery)
             || (tab.explain_loading && action == Action::ExplainQuery);
         let dispatch = move |s: &mut AppState, tx: &mut Tx| {
-            if action == Action::SaveQuery {
-                s.open_save_query_modal(tx);
-            } else {
-                platform::dispatch_action(s, action, tx);
-            }
+            platform::dispatch_action(s, action, tx);
         };
         if overflow && (action != Action::SaveQuery || tab.running || width < 285.0) {
             menu = menu.item(
@@ -469,7 +465,7 @@ fn build_results_pane(
         }
         if res.staged.has_changes() && !res.diff_drawer_open {
             pane = pane.child(table_grid::build_staged_banner_for_changes(
-                session.profile.safety == SafetyPolicy::ReadOnly,
+                None,
                 &res.staged,
                 res.committing,
                 k,

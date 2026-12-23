@@ -1103,6 +1103,7 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     assert_eq!(tab.staged.update_count(), 1);
     assert_eq!(tab.staged.delete_count(), 1);
     assert!(rt.find("table-staged-banner").is_some());
+    assert_eq!(MenuContext::from_state(&rt.state).save_label, Some("Review Changes…"));
 
     rt.key(KeyEvent {
         key: Key::Command('s'),
@@ -11977,6 +11978,42 @@ fn editable_students_query() -> Runtime<AppState> {
     rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
     settle_frames(&mut rt);
     rt
+}
+
+#[test]
+fn saving_sql_leaves_staged_result_rows_for_explicit_review() {
+    let mut rt = editable_students_query();
+    rt.update(|s, _| s.stage_cell_null(RowKey::Existing(0), 2));
+    settle_frames(&mut rt);
+    assert_eq!(MenuContext::from_state(&rt.state).save_label, Some("Save SQL Query"));
+    let review = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("staged-review-btn")).expect("review");
+    assert!(review.help.is_none());
+
+    rt.key(KeyEvent { key: Key::Command('s'), mods: Mods { cmd: true, ..Mods::default() } });
+    settle_frames(&mut rt);
+    assert!(rt.find("save-query-name").is_some());
+    assert!(rt.find("staged-diff-drawer").is_none());
+    click_button_by_label(&mut rt, "Save Query");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab).is_some_and(|q| q.saved_query_id.is_some())
+    });
+    rt.update(|s, _| s.active_query_editor_mut().text = "SELECT * FROM students".into());
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Save •");
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab)
+            .is_some_and(|q| q.saved_snapshot == "SELECT * FROM students")
+    });
+    let q = rt.state.active_session().and_then(SessionState::active_query_tab).expect("query");
+    assert_eq!(q.total_staged_change_count(), 1);
+    assert!(!q.is_committing());
+    rt.update(|s, _| s.active_session_mut().expect("session").profile.safety = SafetyPolicy::ReadOnly);
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Review Changes");
+    settle_frames(&mut rt);
+    assert!(rt.find("staged-diff-drawer").is_some());
+    assert!(find_el_by_key(&rt.elements(), "staged-commit-btn").disabled);
+    assert!(has_text(&rt, "Commit 1 change"));
 }
 
 #[test]

@@ -5284,15 +5284,6 @@ impl AppState {
             }
             return true;
         }
-        let query_has_staged = self
-            .active_session()
-            .and_then(SessionState::active_query_tab)
-            .and_then(QueryTabState::active_result_if_visible)
-            .is_some_and(|r| r.staged.has_changes());
-        if query_has_staged {
-            self.open_staged_diff_drawer();
-            return true;
-        }
         self.open_save_query_modal(tx)
     }
 

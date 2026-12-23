@@ -165,7 +165,7 @@ pub fn build_table_tab(
 
     if tab.view_mode == TableViewMode::Data && tab.staged.has_changes() && !tab.diff_drawer_open {
         root = root.child(build_staged_banner_for_changes(
-            session.profile.safety == SafetyPolicy::ReadOnly,
+            Some("mod+s"),
             &tab.staged,
             tab.committing,
             k,
@@ -234,12 +234,20 @@ pub(crate) fn build_nontransactional_banner_for_support(support: &TableTransacti
 }
 
 pub(crate) fn build_staged_banner_for_changes(
-    is_ro: bool,
+    review_shortcut: Option<&str>,
     staged: &tb_core::StagedChanges,
     committing: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let mut review = Button::new("Review Changes")
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Mini)
+        .disabled(committing)
+        .on_press(|s: &mut AppState| s.open_staged_diff_drawer());
+    if let Some(shortcut) = review_shortcut {
+        review = review.shortcut(shortcut);
+    }
     row()
         .key("table-staged-banner")
         .w_full()
@@ -266,16 +274,7 @@ pub(crate) fn build_staged_banner_for_changes(
                 .build(k)
                 .key("staged-banner-discard-btn"),
         )
-        .child(
-            Button::new("Review & Commit")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Mini)
-                .shortcut("mod+s")
-                .disabled(is_ro || committing)
-                .on_press(|s: &mut AppState| s.open_staged_diff_drawer())
-                .build(k)
-                .key("staged-review-btn"),
-        )
+        .child(review.build(k).key("staged-review-btn"))
 }
 
 fn page_failure(k: &Kit, key: &str, title: &str, action: El, details: Option<&str>, dismiss: Option<El>) -> El {
