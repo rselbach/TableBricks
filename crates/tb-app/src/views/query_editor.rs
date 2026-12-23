@@ -767,6 +767,7 @@ fn build_result_grid(
         table = table.column(column);
     }
 
+    let visible_columns = table.visible_columns(s);
     let can_insert = !res.committing
         && res
             .can_edit_target(session.profile.engine, session.profile.safety)
@@ -1060,7 +1061,9 @@ fn build_result_grid(
         built
     };
 
-    let grid_host = attach_table_hscroll_shim(&res.table_key, grid, cx);
+    let table_key = res.table_key.clone();
+    let grid_host = attach_table_hscroll_shim(&table_key, grid, cx)
+        .on_key_preview(move |s, ev, tx| table_grid::grid_key(s, ev, tx, &table_key, &visible_columns));
 
     let visible_anchor = anchor_rect.filter(|&[ax, ay, aw, ah]| {
         grid_rect.is_none_or(|[gx, gy, gw, gh]| {
@@ -1096,7 +1099,7 @@ fn build_result_grid(
             editor_size,
             win_size,
         };
-        mount_inline_cell_editor(editing, col_meta, bounds, k, layer);
+        mount_inline_cell_editor(editing, col_meta, bounds, res.table_key.clone(), k, layer);
     }
 
     if let Some(ref peek) = res.fk_peek {

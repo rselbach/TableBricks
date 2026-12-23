@@ -541,6 +541,7 @@ fn build_data_grid(
         table = table.column(column);
     }
 
+    let visible_columns = table.visible_columns(s);
     let can_insert = !tab.committing && tab.can_edit_table(session.profile.safety).is_ok();
     let mut built = table
         .row(move |s: &AppState, visual_idx, r| {
@@ -830,7 +831,9 @@ fn build_data_grid(
     } else {
         built
     };
-    let grid_host = attach_table_hscroll_shim(&format!("tb-data-{}", tab.tab_id.get()), grid_host, cx);
+    let table_key = format!("tb-data-{}", tab.tab_id.get());
+    let grid_host = attach_table_hscroll_shim(&table_key, grid_host, cx)
+        .on_key_preview(move |s, ev, tx| grid_key(s, ev, tx, &table_key, &visible_columns));
 
     let visible_anchor = anchor_rect.filter(|&[ax, ay, aw, ah]| {
         grid_rect.is_none_or(|[gx, gy, gw, gh]| {
@@ -866,7 +869,7 @@ fn build_data_grid(
             editor_size,
             win_size,
         };
-        mount_inline_cell_editor(editing, col_meta, bounds, k, layer);
+        mount_inline_cell_editor(editing, col_meta, bounds, format!("tb-data-{}", tab.tab_id.get()), k, layer);
     }
 
     if let Some(ref peek) = tab.fk_peek {
@@ -935,6 +938,101 @@ fn build_data_grid(
     } else {
         grid_host
     }
+}
+
+pub(super) fn grid_key(
+    s: &mut AppState,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    table_key: &str,
+    visible: &[TableColumn],
+) -> bool {
+    let copy = ev.key == Key::Command('c') && platform::is_primary_mod(ev.mods) && !ev.mods.shift;
+    if tx.focused() != Some(table_key) || (!copy && ev.mods != Default::default()) {
+        return false;
+    }
+    let Some(tab) = s.active_session().and_then(SessionState::active_tab) else { return false };
+    let (grid, state, selection, named): (&dyn GridRows, _, _, _) = match &tab.content {
+        TabContent::Table(t) => (t.as_ref(), &t.data_table, t.selection, t.columns()),
+        TabContent::Query(q) => {
+            let Some(r) = q.active_result_if_visible() else { return false };
+            (r, &r.table, r.selection, None)
+        }
+    };
+    let row_index = selection.row().and_then(|row| grid.row_key_to_visual_idx(row));
+    let current = match selection {
+        GridSelection::Cell(_, col) => {
+            let id = match named {
+                Some(names) => names.get(col).map(|c| Cow::Borrowed(c.name.as_str())),
+                None => Some(Cow::Owned(format!("c-{col}"))),
+            };
+            visible.iter().position(|c| Some(c.id()) == id.as_deref())
+        }
+        _ => None,
+    };
+    if copy || ev.key == Key::Enter {
+        let (GridSelection::Cell(row, col), Some(index), Some(_)) = (selection, current, row_index) else {
+            return false;
+        };
+        if copy {
+            tx.copy(grid.effective_cell(row, col).copy_text());
+        } else {
+            let bounds = grid_column_bounds(state, visible, index);
+            if s.begin_cell_edit(row, col, tx) {
+                reveal_grid_column(table_key, bounds, tx);
+            }
+        }
+        return true;
+    }
+
+    // The gutter can move with header reordering. Skip it wherever it appears.
+    let mut columns = visible.iter().enumerate().filter_map(|(i, c)| (c.id() != "#").then_some(i));
+    let Some(first) = columns.clone().next() else { return false };
+    let mut col_index = current.unwrap_or(first);
+    let mut i = row_index.unwrap_or(0);
+    match ev.key {
+        Key::Left => col_index = columns.rfind(|&j| j < col_index).unwrap_or(col_index),
+        Key::Right if current.is_some() => col_index = columns.find(|&j| j > col_index).unwrap_or(col_index),
+        Key::Up => i = i.saturating_sub(1),
+        Key::Down if row_index.is_some() => i = (i + 1).min(grid.visual_row_count() - 1),
+        Key::Right | Key::Down => {}
+        _ => return false,
+    }
+    let Some(row) = grid.visual_row_key(i) else { return false };
+    let target = &visible[col_index];
+    let col = match named {
+        Some(names) => names.iter().position(|c| c.name == target.id()),
+        None => target.id().strip_prefix("c-").and_then(|id| id.parse().ok()),
+    };
+    let Some(col) = col else { return false };
+    reveal_grid_column(table_key, grid_column_bounds(state, visible, col_index), tx);
+    tx.scroll_into_view_in(table_key, grid.row_id_string(i));
+    s.select_table_cell(row, col);
+    true
+}
+
+// A virtual column may not be mounted yet. Reveal its bounds clear of the first, frozen column.
+fn grid_column_bounds(state: &rune_kit::TableState, cols: &[TableColumn], index: usize) -> Option<(f32, f32)> {
+    if index == 0 {
+        return None;
+    }
+    let width = |c: &TableColumn| c.clamp(state.column_width(c.id()).or(c.fixed_width()).unwrap_or(c.min_width()));
+    let left: f32 = cols[1..index].iter().map(width).sum();
+    let right = left + width(&cols[index]) + width(&cols[0]);
+    Some((left, right))
+}
+
+fn reveal_grid_column(table_key: &str, bounds: Option<(f32, f32)>, tx: &mut Tx) {
+    let Some((left, right)) = bounds else { return };
+    let viewport = format!("{table_key}/viewport-scroll-area/viewport");
+    tx.read_scroll_offset(viewport.clone(), move |_: &mut AppState, pos, tx| {
+        if let Some(pos) = pos {
+            let x = pos.offset[0].max(right - pos.viewport[0]).min(left);
+            if x != pos.offset[0] {
+                tx.scroll_to_x(viewport, x);
+            }
+        }
+    });
 }
 
 pub(super) fn cell_menu_items(
@@ -1282,6 +1380,7 @@ pub(crate) fn mount_inline_cell_editor(
     editing: &ActiveCellEdit,
     col_meta: &ColumnMeta,
     bounds: InlineEditorBounds,
+    table_key: String,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
@@ -1299,7 +1398,10 @@ pub(crate) fn mount_inline_cell_editor(
         .color(c.text_base)
         .caret(c.text_accent, c.text_accent.alpha(0.24))
         .on_edit(AppState::inline_cell_edit_mut)
-        .on_submit(|s: &mut AppState, _| s.commit_inline_cell_edit());
+        .on_submit(move |s: &mut AppState, tx| {
+            s.commit_inline_cell_edit();
+            tx.focus(table_key.clone(), true);
+        });
     let field_slot = el()
         .key("inline-editor-field-slot")
         .grow(1.0)

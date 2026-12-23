@@ -12372,6 +12372,111 @@ fn click_menu_item(rt: &mut Runtime<AppState>, label: &str) {
 }
 
 #[test]
+fn grid_keys_follow_visible_cells_and_leave_text_copy_to_the_editor() {
+    for (scene, name, hidden, id) in [
+        ("workspace-data-grid-dark", "full_name", "email", "student_id"),
+        ("workspace-sql-editor-dark", "c-2", "c-3", "c-0"),
+    ] {
+        let mut rt = sample_runtime(true);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        apply_scene(&mut rt, scene);
+        rt.update(|s, _| {
+            let table = if s.active_session().expect("session").active_table_tab().is_some() {
+                s.active_data_table_mut()
+            } else {
+                s.active_query_result_table_mut()
+            };
+            table.set_column_order([name, "#", hidden, id]);
+            table.hide_column(hidden);
+        });
+        settle_frames(&mut rt);
+        let (x, y) = rt.find(&format!("r-0/{name}")).expect("name cell");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(&mut rt);
+        let copy = tb_app::platform::edit_key_event(Action::EditCopy).expect("copy");
+        rt.key(copy.clone());
+        settle_frames(&mut rt);
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("Troy Barnes"), "{scene}");
+        for (key, row, col) in [(Key::Right, 0, 0), (Key::Down, 1, 0), (Key::Left, 1, 2), (Key::Up, 0, 2)] {
+            rt.key(KeyEvent::from(key));
+            settle_frames(&mut rt);
+            let session = rt.state.active_session().expect("session");
+            let selection = match session.active_table_tab() {
+                Some(tab) => tab.selection,
+                None => session.active_query_tab().expect("query").active_result_state().expect("result").selection,
+            };
+            assert_eq!(selection.column_for(RowKey::Existing(row)), Some(col), "{scene}");
+        }
+        rt.key(KeyEvent::from(Key::Enter));
+        settle_frames(&mut rt);
+        if name == "full_name" {
+            assert!(rt.find("inline-cell-editor").is_some());
+            rt.update(|s, _| s.inline_cell_edit_mut().set_selection(0, 4));
+            rt.key(copy);
+            settle_frames(&mut rt);
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("Troy"));
+            rt.key(KeyEvent::from(Key::Enter));
+            settle_frames(&mut rt);
+            assert!(find_el_by_key(&rt.elements(), "tb-data-1").focused, "resume navigating after edit");
+            rt.key(KeyEvent::from(Key::Enter));
+            settle_frames(&mut rt);
+            assert!(rt.find("inline-cell-editor").is_some());
+            rt.key(KeyEvent::from(Key::Escape));
+            settle_frames(&mut rt);
+            assert!(find_el_by_key(&rt.elements(), "tb-data-1").focused, "resume navigating after cancel");
+        } else {
+            assert!(rt.find("inline-cell-editor").is_none(), "read-only result");
+        }
+    }
+}
+
+#[test]
+fn grid_keys_reveal_virtual_columns_and_copy_the_full_value() {
+    let mut rt = sample_runtime(true);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+    let (x, y) = rt.find("r-0/student_id").expect("first column");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    for (key, count, name) in [(Key::Right, 6, "profile"), (Key::Right, 2, "group_id"), (Key::Left, 8, "student_id")] {
+        for _ in 0..count {
+            rt.key(KeyEvent::from(key.clone()));
+            rt.frame(0.0);
+        }
+        settle_frames(&mut rt);
+        let els = rt.elements();
+        let cell = find_el_by_path_suffix(&els, &format!("/r-0/{name}")).expect("selected cell");
+        let gutter = find_el_by_path_suffix(&els, "/r-0/#").expect("gutter");
+        assert!(cell.rect[0] >= gutter.rect[0] + gutter.rect[2] - 1.0, "{name} behind gutter");
+        assert!(cell.visible[2] >= cell.rect[2] - 1.0, "{name} clipped: {:?} {:?}", cell.rect, cell.visible);
+        if name == "profile" {
+            rt.key(tb_app::platform::edit_key_event(Action::EditCopy).expect("copy"));
+            settle_frames(&mut rt);
+            let tab = rt.state.active_session().expect("session").active_table_tab().expect("table");
+            assert_eq!(*clipboard.text().expect("full JSON"), tab.effective_cell(RowKey::Existing(0), 6).copy_text());
+        }
+    }
+
+    for _ in 0..3 {
+        rt.key(KeyEvent { key: Key::Right, mods: Mods { shift: true, ..Mods::default() } });
+        settle_frames(&mut rt);
+    }
+    assert!(find_el_by_path_suffix(&rt.elements(), "/r-0/student_id").is_none(), "column unmounted");
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+    let els = rt.elements();
+    assert!(find_el_by_key(&els, "inline-cell-editor").focused);
+    let anchor = find_el_by_key(&els, "inline-editor-anchor");
+    let gutter = find_el_by_path_suffix(&els, "/r-0/#").expect("gutter");
+    assert!(anchor.rect[0] >= gutter.rect[0] + gutter.rect[2]);
+}
+
+#[test]
 fn right_click_targets_the_pressed_cell_and_never_guesses_a_gutter_column() {
     for (scene, column, index) in [
         ("workspace-data-grid-dark", "full_name", 2),

@@ -389,6 +389,7 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                 if let Some(tab) = session.active_table_tab_mut() {
                     if tab.editing_cell.is_some() {
                         tab.editing_cell = None;
+                        tx.focus(format!("tb-data-{}", tab.tab_id.get()), true);
                         return true;
                     }
                     if tab.fk_peek.is_some() {
@@ -420,6 +421,7 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                     if let Some(res) = q.active_result_if_visible_mut() {
                         if res.editing_cell.is_some() {
                             res.editing_cell = None;
+                            tx.focus(res.table_key.clone(), true);
                             return true;
                         }
                         if res.fk_peek.is_some() {
