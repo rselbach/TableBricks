@@ -21,7 +21,7 @@ use tb_core::{
 use crate::icons;
 use crate::platform;
 use crate::state::{
-    ActiveCellEdit, AppState, FkPeekState, GridRows, GridSelection, RowKey, SessionState, TabContent,
+    ActiveCellEdit, AppState, FilterError, FkPeekState, GridRows, GridSelection, RowKey, SessionState, TabContent,
     TableTabState, TableViewMode, parse_tab_id,
 };
 use crate::views::table_scroll::attach_table_hscroll_shim;
@@ -278,6 +278,36 @@ pub(crate) fn build_staged_banner_for_changes(
         )
 }
 
+fn page_failure(k: &Kit, key: &str, title: &str, action: El, details: Option<&str>, dismiss: Option<El>) -> El {
+    let c = &k.c;
+    let mut banner = col()
+        .key(key)
+        .w_full()
+        .px(10.0)
+        .py(4.0)
+        .fill(c.danger.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.danger.border)
+        .child(
+            row().w_full().center_y().gap(6.0)
+                .child(text(title).font(k.ty.ui_medium).color(c.danger.fg).grow(1.0).min_w(0.0).wrap())
+                .child(action),
+        );
+    if let Some(message) = details {
+        let detail = col()
+            .key(format!("{key}-details"))
+            .w_full()
+            .max_h(64.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(text(message).font(k.ty.small).color(c.danger.fg).w_full().wrap());
+        banner = banner.child(
+            row().w_full().gap(6.0)
+                .child(k.scroll_bar(detail).grow(1.0).min_w(0.0))
+                .children(dismiss),
+        );
+    }
+    banner
+}
+
 fn build_data_view(
     s: &AppState,
     session: &SessionState,
@@ -335,31 +365,51 @@ fn build_data_view(
         .min_h(0.0)
         .child(filter_bar);
 
-    if let Some(err) = &tab.filter_error {
-        stage = stage.child(
-            row()
-                .key("table-filter-error")
-                .w_full()
-                .px(12.0)
-                .py(6.0)
-                .gap(8.0)
-                .center_y()
-                .fill(c.danger.bg)
-                .border_sides([0.0, 0.0, 1.0, 0.0], c.danger.border)
-                .child(text(err).font(k.ty.small).color(c.danger.fg).grow(1.0).wrap())
-                .child(
-                    IconButton::new(k.glyph.close)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Mini)
-                        .label("Dismiss filter error")
-                        .on_press(|s: &mut AppState| {
-                            if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-                                t.filter_error = None;
-                            }
-                        })
-                        .build(k),
-                ),
-        );
+    if let Some(error) = &tab.filter_error {
+        let title = if tab.page.is_some() { "Filter failed · showing previous rows" } else { "Filter failed" };
+        let restore = Button::new("Restore filter")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                    tab.filter_input = rune::TextEdit::new(tab.applied_filter.as_deref().unwrap_or_default());
+                    tab.filter_error = None;
+                    tx.focus_when_shown_in("table-filter-input", "input", true);
+                }
+            })
+            .build(k);
+        let details = match error {
+            FilterError::Details(message) => Some(message.as_str()),
+            FilterError::Dismissed => None,
+        };
+        let dismiss = IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Mini)
+            .help("Dismiss filter error")
+            .on_press(|s: &mut AppState| {
+                if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                    tab.filter_error = Some(FilterError::Dismissed);
+                }
+            })
+            .build(k);
+        stage = stage.child(page_failure(k, "table-filter-error", title, restore, details, Some(dismiss)));
+    } else if tab.filter_pending() && tab.page.is_some() {
+        let status = if tab.page_loading {
+            "Applying filter · showing previous rows"
+        } else {
+            "Filter ready · resolve staged edits to show results"
+        };
+        stage = stage.child(text(status).font(k.ty.small).color(c.text_muted).px(10.0).py(6.0).wrap());
+    }
+    if tab.page.is_some() && let Some(err) = &tab.page_error {
+        let retry = Button::new("Retry")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(AppState::reload_active_tab)
+            .build(k);
+        stage = stage.child(page_failure(
+            k, "table-refresh-error", "Refresh failed · showing previous rows", retry, Some(err), None,
+        ));
     }
 
     let grid_area = if tab.page.is_none() && tab.page_loading {

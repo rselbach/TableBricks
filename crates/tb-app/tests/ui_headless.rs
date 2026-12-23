@@ -9718,6 +9718,7 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
             .active_table_tab()
             .expect("table tab");
         assert_eq!(tab.page.as_ref().expect("old page").limit, 100);
+        assert_eq!(tab.page_size, 100);
         assert_eq!(tab.staged.delete_count(), 1);
         assert_eq!(tab.pending_page.as_ref().expect("deferred page").limit, 50);
     }
@@ -9730,6 +9731,7 @@ fn staged_edits_preserved_across_reload_close_db_switch_fk_jump_and_races() {
             .active_table_tab()
             .expect("table tab");
         assert_eq!(tab.page.as_ref().expect("applied deferred page").limit, 50);
+        assert_eq!(tab.page_size, 50);
         assert!(tab.pending_page.is_none());
     }
 
@@ -10532,6 +10534,153 @@ fn nontransactional_tables_null_pk_and_stale_conflicts_guard_staged_edits() {
             .is_some_and(|e| e.contains("matched 0 rows"))
     );
     assert_eq!(sqlite_mock.tx_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn failed_filter_keeps_the_displayed_page_and_never_leaks_into_navigation() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut rt = worker_runtime(&cluster);
+    rt.frame(0.0);
+    connect_select_db_schema_and_students(&mut rt);
+    let db = cluster.latest_session();
+    let wait = |rt: &mut Runtime<AppState>| {
+        poll_until(rt, Duration::from_secs(3), |rt| {
+            rt.state.active_session().and_then(SessionState::active_table_tab).is_some_and(|t| !t.page_loading)
+        });
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let displayed = |rt: &Runtime<AppState>| {
+        rt.state.active_session().and_then(SessionState::active_table_tab).expect("table").page_request()
+    };
+    rt.update(|s, _| {
+        *s.active_filter_input_mut() = rune::TextEdit::new("student_id > 0");
+        s.apply_active_tab_filter();
+    });
+    wait(&mut rt);
+    rt.update(|s, _| s.sort_active_tab("student_id".into(), false));
+    wait(&mut rt);
+    rt.update(|s, _| {
+        let tab = s.active_session_mut().and_then(SessionState::active_table_tab_mut).expect("table");
+        tab.page.as_mut().expect("page").has_more = true;
+        s.paginate_active_tab(true);
+    });
+    wait(&mut rt);
+    let original = displayed(&rt);
+    assert_eq!(original.filter_where.as_deref(), Some("student_id > 0"));
+    assert_eq!(original.offset, original.limit);
+    assert!(!original.sort.as_ref().expect("sort").ascending);
+
+    db.set_fail_next_page(true);
+    rt.update(|s, _| {
+        *s.active_filter_input_mut() = rune::TextEdit::new("1/0 = 1");
+        s.apply_active_tab_filter();
+        let tab = s.active_session().and_then(SessionState::active_table_tab).expect("table");
+        assert!(tab.page_loading);
+        assert_eq!(tab.page_request(), original);
+        s.sort_active_tab("full_name".into(), true);
+        s.reload_active_tab();
+    });
+    wait(&mut rt);
+    assert_eq!(displayed(&rt), original);
+    assert!(has_text(&rt, "Filter failed · showing previous rows"));
+    click_button_by_label(&mut rt, "Dismiss filter error");
+    settle_frames(&mut rt);
+    let session = rt.state.active_session().expect("session");
+    assert!(session.active_tab().expect("tab").has_error());
+    let tab = session.active_table_tab().expect("table");
+    assert!(matches!(tab.filter_error, Some(tb_app::state::FilterError::Dismissed)), "did not click");
+    assert_eq!(tab.filter_input.text, "1/0 = 1");
+    assert_eq!(tab.page.as_ref().expect("page").offset, original.offset);
+    assert!(has_text(&rt, "Filter failed · showing previous rows"));
+    assert!(!rt.elements().iter().any(|e| !e.exiting && e.label.as_deref() == Some("Dismiss filter error")));
+
+    db.set_fail_next_page(true);
+    rt.update(|s, _| s.reload_active_tab());
+    wait(&mut rt);
+    assert_eq!(db.last_page_requests.lock().expect("requests").last(), Some(&original));
+    assert!(has_text(&rt, "Refresh failed · showing previous rows"));
+    click_button_by_label(&mut rt, "Retry");
+    wait(&mut rt);
+    assert!(rt.find("table-refresh-error").is_none());
+    assert!(has_text(&rt, "Filter failed · showing previous rows"));
+
+    db.set_fail_next_page(true);
+    rt.update(|s, _| s.sort_active_tab("full_name".into(), true));
+    wait(&mut rt);
+    assert_eq!(displayed(&rt), original);
+    assert_eq!(db.last_page_requests.lock().expect("requests").last().expect("sort").filter_where, original.filter_where);
+    rt.update(|s, _| s.paginate_active_tab(false));
+    wait(&mut rt);
+    assert_eq!(displayed(&rt), PageRequest { offset: 0, ..original.clone() });
+    assert_eq!(db.last_page_requests.lock().expect("requests").last(), Some(&displayed(&rt)));
+    assert!(has_text(&rt, "Filter failed · showing previous rows"));
+    let before_restore = db.page_calls.load(Ordering::Acquire);
+    click_button_by_label(&mut rt, "Restore filter");
+    settle_frames(&mut rt);
+    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+    assert_eq!(tab.filter_input.text, "student_id > 0");
+    assert!(tab.filter_error.is_none());
+    assert!(rt.elements().iter().any(|e| e.focused && e.path.contains("table-filter-input")));
+    assert_eq!(db.page_calls.load(Ordering::Acquire), before_restore);
+
+    // A locally rejected edit supersedes an earlier request even without another worker round trip.
+    rt.update(|s, _| {
+        s.clear_active_tab_filter();
+        assert!(s.active_session().and_then(SessionState::active_table_tab).is_some_and(|t| t.page_loading));
+        *s.active_filter_input_mut() = rune::TextEdit::new("student_id = 1; SELECT 2");
+        s.apply_active_tab_filter();
+        let tab = s.active_session().and_then(SessionState::active_table_tab).expect("table");
+        assert!(tab.latest_page_req.is_none());
+        assert!(!tab.page_loading);
+    });
+    wait(&mut rt);
+    assert_eq!(displayed(&rt).filter_where, original.filter_where);
+    assert!(has_text(&rt, "Filter failed · showing previous rows"));
+}
+
+#[test]
+fn deferred_filter_survives_commit_and_disconnected_refresh_preserves_edits() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut rt = worker_runtime(&cluster);
+    rt.frame(0.0);
+    connect_select_db_schema_and_students(&mut rt);
+    let db = cluster.latest_session();
+    let filter = "student_id > 0";
+    rt.update(|s, _| {
+        *s.active_filter_input_mut() = rune::TextEdit::new(filter);
+        s.apply_active_tab_filter();
+        s.toggle_delete_row(RowKey::Existing(0));
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_table_tab).is_some_and(|t| t.pending_page.is_some())
+    });
+    rt.update(|s, _| s.commit_staged_changes());
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_table_tab)
+            .is_some_and(|t| !t.committing && !t.staged.has_changes() && !t.page_loading)
+    });
+    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+    assert_eq!(tab.applied_filter.as_deref(), Some(filter));
+    assert_eq!(db.last_page_requests.lock().expect("requests").last(), Some(&tab.page_request()));
+
+    db.set_disconnect_next_page(true);
+    rt.update(|s, _| {
+        s.reload_active_tab();
+        s.toggle_delete_row(RowKey::Existing(0));
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_table_tab).is_some_and(|t| t.reload_on_reconnect)
+    });
+    rt.update(|s, tx| assert!(dispatch_action(s, Action::Reconnect, tx)));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(|s| s.status.as_connected()).is_some()
+    });
+    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+    assert_eq!(tab.staged.delete_count(), 1);
+    assert!(tab.page_error.is_none());
+    assert!(tab.filter_error.is_none());
 }
 
 #[test]

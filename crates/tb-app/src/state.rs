@@ -917,6 +917,11 @@ pub struct FkPeekState {
     pub error: Option<String>,
 }
 
+pub enum FilterError {
+    Details(String),
+    Dismissed,
+}
+
 pub struct TableTabState {
     pub engine: DbEngine,
     pub schema: String,
@@ -925,7 +930,9 @@ pub struct TableTabState {
     pub view_mode: TableViewMode,
     pub filter_input: TextEdit,
     pub applied_filter: Option<String>,
-    pub filter_error: Option<String>,
+    pub filter_error: Option<FilterError>,
+    // Kept until these rows are displayed, including responses deferred by staged edits.
+    requested_page: Option<PageRequest>,
     pub sort: Option<SortSpec>,
     pub page_size: i64,
     pub page_size_open: bool,
@@ -984,6 +991,7 @@ impl TableTabState {
             filter_input: TextEdit::new(""),
             applied_filter: None,
             filter_error: None,
+            requested_page: None,
             sort: None,
             page_size: 300,
             page_size_open: false,
@@ -1034,6 +1042,41 @@ impl TableTabState {
         }
     }
 
+    fn sync_sort_header(&mut self) {
+        if let Some(sort) = &self.sort {
+            let dir = if sort.ascending { SortDir::Ascending } else { SortDir::Descending };
+            self.data_table.set_sort(sort.column.clone(), dir);
+        } else {
+            self.data_table.clear_sort();
+        }
+    }
+
+    pub(crate) fn filter_pending(&self) -> bool {
+        self.requested_page.as_ref().is_some_and(|r| r.filter_where != self.applied_filter)
+    }
+
+    fn start_page(&mut self, req_id: Option<RequestId>, request: &PageRequest) {
+        self.pending_page = None;
+        self.page_error = None;
+        self.requested_page = Some(request.clone());
+        self.latest_page_req = req_id;
+        self.page_loading = req_id.is_some();
+        if req_id.is_none() {
+            // Workerless scenes apply controls synchronously.
+            self.accept_page_request();
+        }
+    }
+
+    fn accept_page_request(&mut self) {
+        if let Some(request) = self.requested_page.take() {
+            self.applied_filter = request.filter_where;
+            self.sort = request.sort;
+            self.offset = request.offset;
+            self.page_size = request.limit;
+            self.sync_sort_header();
+        }
+    }
+
     fn clear_selection(&mut self) {
         self.selection = GridSelection::None;
         self.editing_cell = None;
@@ -1058,11 +1101,12 @@ impl TableTabState {
         let row_count = page.rows.len();
         let auto_select = self.auto_select_first_row;
         self.auto_select_first_row = false;
+        self.accept_page_request();
+        // The engine can move an out-of-range request back to the last page.
         self.offset = page.offset.max(0);
         self.page = Some(page);
         self.pending_page = None;
         self.page_error = None;
-        self.filter_error = None;
         self.reload_on_reconnect = false;
         if clear_staged {
             self.editing_cell = None;
@@ -4689,7 +4733,7 @@ impl AppState {
         }
     }
 
-    fn dispatch_table_tab_page(&mut self, tab_id: TabId) {
+    fn dispatch_table_tab_page(&mut self, tab_id: TabId, request: Option<PageRequest>) {
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
@@ -4706,14 +4750,9 @@ impl AppState {
         tab.row_menu = None;
         tab.space_menu = None;
         tab.page_size_open = false;
-        let Some(rid) = req_id else {
-            return;
-        };
-        tab.page_loading = true;
-        tab.pending_page = None;
-        tab.latest_page_req = Some(rid);
-        let request = tab.page_request();
-        if let Some(worker) = &self.worker {
+        let request = request.unwrap_or_else(|| tab.page_request());
+        tab.start_page(req_id, &request);
+        if let (Some(worker), Some(rid)) = (&self.worker, req_id) {
             worker.send(WorkerCmd::FetchTablePage {
                 session_id,
                 tab_id,
@@ -4724,194 +4763,97 @@ impl AppState {
         }
     }
 
-    fn dispatch_active_tab_page(&mut self) {
-        let Some(tab_id) = self.active_session().and_then(|s| s.active_tab) else {
-            return;
-        };
-        self.dispatch_table_tab_page(tab_id);
-    }
-
     pub fn apply_active_tab_filter(&mut self) {
-        enum FilterAction {
-            StagedBlocked,
-            Invalid(String),
-            Ready,
-        }
-        let action = {
-            let Some(session) = self.active_session_mut() else {
-                return;
-            };
-            let engine = session.profile.engine;
-            let sql_mode = session.grid_sql_mode();
-            let Some(tab) = session.active_table_tab_mut() else {
-                return;
-            };
-            if tab.staged.has_changes() || tab.committing {
-                tab.diff_drawer_open = true;
-                FilterAction::StagedBlocked
-            } else {
-                let trimmed = tab.filter_input.text.trim().to_owned();
-                if !(engine == DbEngine::Mysql && sql_mode.mysql.is_none())
-                    && let Err(err) = validate_table_filter_where(engine, &trimmed, sql_mode)
-                {
-                    tab.filter_error = Some(err.clone());
-                    FilterAction::Invalid(err)
-                } else {
-                    tab.applied_filter = (!trimmed.is_empty()).then_some(trimmed);
-                    tab.filter_error = None;
-                    tab.offset = 0;
-                    tab.clear_selection();
-                    FilterAction::Ready
-                }
-            }
-        };
-        match action {
-            FilterAction::StagedBlocked => {
-                self.set_notice("Commit or discard staged changes before filtering rows", true);
-            }
-            FilterAction::Invalid(msg) => {
-                self.set_notice(msg, true);
-            }
-            FilterAction::Ready => {
-                self.dispatch_active_tab_page();
-            }
-        }
+        self.submit_active_filter(false);
     }
 
     pub fn clear_active_tab_filter(&mut self) {
-        let blocked = {
-            let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
-                return;
-            };
-            if tab.staged.has_changes() || tab.committing {
-                tab.diff_drawer_open = true;
-                true
-            } else {
-                tab.filter_input = TextEdit::new("");
-                tab.applied_filter = None;
-                tab.filter_error = None;
-                tab.offset = 0;
-                tab.clear_selection();
-                false
+        self.submit_active_filter(true);
+    }
+
+    fn submit_active_filter(&mut self, clear: bool) {
+        let Some(session) = self.active_session() else { return };
+        let engine = session.profile.engine;
+        let sql_mode = session.grid_sql_mode();
+        let action = if clear { "clearing filter" } else { "filtering rows" };
+        let Some(tab) = self.prepare_page_change(action) else { return };
+        if clear {
+            tab.filter_input = TextEdit::new("");
+        }
+        let filter = tab.filter_input.text.trim();
+        if !(engine == DbEngine::Mysql && sql_mode.mysql.is_none())
+            && let Err(err) = validate_table_filter_where(engine, filter, sql_mode)
+        {
+            // A late reply to an earlier filter must not replace this failure or a restored filter.
+            if tab.filter_pending() {
+                tab.latest_page_req = None;
+                tab.requested_page = None;
+                tab.page_loading = false;
+                tab.auto_select_first_row = false;
             }
-        };
-        if blocked {
-            self.set_notice("Commit or discard staged changes before clearing filter", true);
+            tab.filter_error = Some(FilterError::Details(err));
             return;
         }
-        self.dispatch_active_tab_page();
+        let request = PageRequest {
+            filter_where: (!filter.is_empty()).then(|| filter.to_owned()),
+            offset: 0,
+            ..tab.page_request()
+        };
+        tab.filter_error = None;
+        tab.clear_selection();
+        let tab_id = tab.tab_id;
+        self.dispatch_table_tab_page(tab_id, Some(request));
     }
 
     pub fn sort_active_tab(&mut self, column: String, ascending: bool) {
-        let blocked = {
-            let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
-                return;
-            };
-            let blocked = tab.staged.has_changes() || tab.committing;
-            if blocked {
-                tab.diff_drawer_open = true;
-            } else {
-                tab.sort = Some(SortSpec { column, ascending });
-                tab.offset = 0;
-                tab.clear_selection();
-            }
-            // Rune toggles the header before invoking on_sort, even if staged edits block the request.
-            if let Some(sort) = &tab.sort {
-                let dir = if sort.ascending { SortDir::Ascending } else { SortDir::Descending };
-                tab.data_table.set_sort(sort.column.clone(), dir);
-            } else {
-                tab.data_table.clear_sort();
-            }
-            blocked
-        };
-        if blocked {
-            self.set_notice("Commit or discard staged changes before sorting rows", true);
-            return;
-        }
-        self.dispatch_active_tab_page();
+        self.change_active_page("sorting rows", |_, request| {
+            request.sort = Some(SortSpec { column, ascending });
+        });
     }
 
     pub fn clear_active_tab_sort(&mut self) {
-        let blocked = {
-            let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
-                return;
-            };
-            if tab.staged.has_changes() || tab.committing {
-                tab.diff_drawer_open = true;
-                true
-            } else {
-                tab.sort = None;
-                tab.data_table.clear_sort();
-                tab.offset = 0;
-                tab.clear_selection();
-                false
-            }
-        };
-        if blocked {
-            self.set_notice("Commit or discard staged changes before clearing sort", true);
-            return;
-        }
-        self.dispatch_active_tab_page();
+        self.change_active_page("clearing sort", |_, request| request.sort = None);
     }
 
     pub fn set_active_tab_page_size(&mut self, page_size: i64) {
-        let blocked = {
-            let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
-                return;
-            };
-            if tab.staged.has_changes() || tab.committing {
-                tab.page_size_open = false;
-                tab.diff_drawer_open = true;
-                true
-            } else {
-                tab.page_size = page_size.clamp(10, 5000);
-                tab.page_size_open = false;
-                tab.offset = 0;
-                tab.clear_selection();
-                false
-            }
-        };
-        if blocked {
-            self.set_notice("Commit or discard staged changes before changing page size", true);
-            return;
-        }
-        self.dispatch_active_tab_page();
+        self.change_active_page("changing page size", |_, request| request.limit = page_size.clamp(10, 5000));
     }
 
     pub fn paginate_active_tab(&mut self, next: bool) {
-        let mut blocked = false;
-        let changed = {
-            let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut) else {
-                return;
-            };
-            if tab.staged.has_changes() || tab.committing {
-                tab.diff_drawer_open = true;
-                blocked = true;
-                false
-            } else if next {
-                let has_more = tab.page.as_ref().is_some_and(|p| p.has_more);
-                if !has_more {
-                    false
-                } else {
-                    tab.offset += tab.page_size;
-                    tab.clear_selection();
-                    true
-                }
-            } else if tab.offset > 0 {
-                tab.offset = (tab.offset - tab.page_size).max(0);
-                tab.clear_selection();
-                true
-            } else {
-                false
-            }
-        };
-        if blocked {
-            self.set_notice("Commit or discard staged changes before changing page", true);
+        let Some(tab) = self.active_session().and_then(SessionState::active_table_tab) else { return };
+        if tab.page_loading || (next && !tab.page.as_ref().is_some_and(|p| p.has_more)) || (!next && tab.offset == 0) {
             return;
         }
-        if changed {
-            self.dispatch_active_tab_page();
+        self.change_active_page("changing page", |tab, request| {
+            request.offset = if next { tab.offset + tab.page_size } else { (tab.offset - tab.page_size).max(0) };
+        });
+    }
+
+    fn prepare_page_change(&mut self, action: &str) -> Option<&mut TableTabState> {
+        let tab = self.active_session_mut()?.active_table_tab_mut()?;
+        // Rune toggles the header before on_sort. Keep it aligned with the displayed rows.
+        tab.sync_sort_header();
+        tab.page_size_open = false;
+        if tab.staged.has_changes() || tab.committing {
+            tab.diff_drawer_open = true;
+            self.set_notice(format!("Commit or discard staged changes before {action}"), true);
+            return None;
         }
+        self.active_session_mut()?.active_table_tab_mut()
+    }
+
+    fn change_active_page(&mut self, action: &str, change: impl FnOnce(&TableTabState, &mut PageRequest)) {
+        let Some(tab) = self.prepare_page_change(action) else { return };
+        if tab.filter_pending() {
+            self.set_notice(format!("Wait for the filter to finish before {action}"), false);
+            return;
+        }
+        let mut request = tab.page_request();
+        request.offset = 0;
+        change(tab, &mut request);
+        tab.clear_selection();
+        let tab_id = tab.tab_id;
+        self.dispatch_table_tab_page(tab_id, Some(request));
     }
 
     pub fn clear_active_session_menus(&mut self) {
@@ -4941,28 +4883,19 @@ impl AppState {
 
     pub fn reload_table_tab(&mut self, tab_id: TabId) {
         self.clear_active_session_menus();
-        let blocked = self.active_session_mut().is_some_and(|session| {
-            let dirty = session
-                .tab_mut(tab_id)
-                .and_then(WorkspaceTab::as_table_mut)
-                .is_some_and(|t| {
-                    if t.staged.has_changes() || t.committing {
-                        t.diff_drawer_open = true;
-                        true
-                    } else {
-                        false
-                    }
-                });
-            if dirty {
-                session.active_tab = Some(tab_id);
-            }
-            dirty
-        });
-        if blocked {
+        let Some(session) = self.active_session_mut() else { return };
+        let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) else { return };
+        if tab.staged.has_changes() || tab.committing {
+            tab.diff_drawer_open = true;
+            session.active_tab = Some(tab_id);
             self.set_notice("Commit or discard staged changes before reloading table", true);
             return;
         }
-        self.dispatch_table_tab_page(tab_id);
+        if tab.filter_pending() {
+            self.set_notice("Wait for the filter to finish before reloading", false);
+            return;
+        }
+        self.dispatch_table_tab_page(tab_id, None);
         let Screen::Workspace(session_id) = self.screen else {
             return;
         };
@@ -6091,20 +6024,18 @@ impl AppState {
             };
             tab.view_mode = TableViewMode::Data;
             tab.filter_input = TextEdit::new(&where_clause);
-            tab.applied_filter = Some(where_clause);
             tab.filter_error = None;
-            tab.sort = None;
-            tab.offset = 0;
             tab.clear_selection();
             tab.fk_peek = None;
-            tab.data_table.clear_sort();
             tab.auto_select_first_row = true;
-            if let Some(rid) = page_req {
-                tab.page_loading = true;
-                tab.pending_page = None;
-                tab.latest_page_req = Some(rid);
-            }
-            (connect_req_id, tab.page_request())
+            let request = PageRequest {
+                filter_where: Some(where_clause),
+                sort: None,
+                offset: 0,
+                ..tab.page_request()
+            };
+            tab.start_page(page_req, &request);
+            (connect_req_id, request)
         };
 
         self.sync_window_title(tx);
@@ -7510,12 +7441,10 @@ impl AppState {
                         for (tab_id, p_req, s_req) in allocated {
                             if let Some(t) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_table_mut) {
                                 if let Some(rid) = p_req {
-                                    t.page_loading = true;
-                                    t.pending_page = None;
-                                    t.page_error = None;
+                                    let request = t.page_request();
+                                    t.start_page(Some(rid), &request);
                                     t.reload_on_reconnect = false;
-                                    t.latest_page_req = Some(rid);
-                                    page_reloads.push((tab_id, t.page_request(), rid));
+                                    page_reloads.push((tab_id, request, rid));
                                 }
                                 if let Some(rid) = s_req {
                                     t.structure_loading = true;
@@ -7821,19 +7750,20 @@ impl AppState {
                         if preserve_staged && !can_populate_initial_page_around_inserts {
                             tab.pending_page = Some(page);
                             tab.page_error = None;
-                            tab.filter_error = None;
                             tab.reload_on_reconnect = false;
                         } else {
                             tab.apply_page(page, !preserve_staged);
                         }
                     }
                     Err(err) => {
+                        let filter_failed = tab.filter_pending();
+                        tab.requested_page = None;
                         tab.pending_page = None;
-                        if matches!(err, tb_core::DbError::Disconnected) {
-                            tab.reload_on_reconnect = true;
-                        } else if tab.applied_filter.is_some() && tab.page.is_some() {
-                            tab.filter_error = Some(err.to_string());
-                        } else {
+                        tab.auto_select_first_row = false;
+                        tab.reload_on_reconnect = matches!(err, DbError::Disconnected);
+                        if filter_failed {
+                            tab.filter_error = Some(FilterError::Details(err.to_string()));
+                        } else if !tab.reload_on_reconnect {
                             tab.page_error = Some(err.to_string());
                         }
                     }
@@ -8187,7 +8117,7 @@ impl AppState {
                                         reload_target = Some(ReloadAfterCommit::Table {
                                             tab_id,
                                             connect_req_id,
-                                            request: tab.page_request(),
+                                            request: tab.requested_page.take().unwrap_or_else(|| tab.page_request()),
                                         });
                                         notice = Some((
                                             format!(
@@ -8287,9 +8217,7 @@ impl AppState {
                             .and_then(|s| s.tab_mut(tid))
                             .and_then(WorkspaceTab::as_table_mut)
                         {
-                            t.page_loading = true;
-                            t.pending_page = None;
-                            t.latest_page_req = Some(next_req);
+                            t.start_page(Some(next_req), &request);
                         }
                         if let Some(worker) = &self.worker {
                             worker.send(WorkerCmd::FetchTablePage {

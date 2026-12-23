@@ -296,11 +296,10 @@ fn scene_workspace_filter_error(s: &mut AppState) {
     setup_connected_workspace(s, true, TableViewMode::Data, None);
     if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
         tab.filter_input = rune::TextEdit::new("gpa >> 'abc'");
-        tab.applied_filter = Some("gpa >> 'abc'".to_owned());
-        tab.filter_error = Some(
+        tab.filter_error = Some(crate::state::FilterError::Details(
             "operator does not exist: numeric >> unknown — No operator matches the given name and argument types."
                 .to_owned(),
-        );
+        ));
     }
 }
 
