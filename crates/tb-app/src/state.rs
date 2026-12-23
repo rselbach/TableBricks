@@ -4796,6 +4796,13 @@ impl AppState {
     }
 
     pub fn clear_active_tab_filter(&mut self) {
+        if let Some(tab) = self.active_session_mut().and_then(SessionState::active_table_tab_mut)
+            && tab.applied_filter.is_none() && !tab.filter_pending()
+        {
+            tab.filter_input.clear();
+            tab.filter_error = None;
+            return;
+        }
         self.submit_active_filter(true);
     }
 

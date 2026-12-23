@@ -1,5 +1,5 @@
 use rune::{El, Key, ScrollSpec, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit};
 use tb_core::{ConnectionId, DbObjectKind};
 
 use crate::icons;
@@ -47,12 +47,15 @@ pub fn build(s: &AppState, picker: &PickerState, k: &Kit, layer: &mut Vec<El>) {
         PickerKind::QuickJump => ("Jump to object", "Search tables and views…", "Open"),
     };
 
-    let search = TextInput::new(&picker.query)
+    let search = super::clearable_input(&picker.query, "picker-search", "Clear picker search", |s| {
+        if let OverlayState::Picker(p) = &mut s.overlay {
+            p.query.clear();
+            p.highlighted = 0;
+        }
+    })
         .label(title)
         .placeholder(placeholder)
         .leading_icon(k.glyph.search)
-        .clear_button()
-        .width(None)
         .on_edit(AppState::picker_query_mut)
         .on_change(|s: &mut AppState, _| {
             if let OverlayState::Picker(p) = &mut s.overlay {

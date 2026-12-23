@@ -4,7 +4,7 @@ use rune_kit::shell::SidebarToggle;
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, MenuItem, SegmentedControl, Select,
-    SelectAppearance, Sidebar, SidebarSection, Spinner, SplitView, TextInput, Toolbar, context_menu,
+    SelectAppearance, Sidebar, SidebarSection, Spinner, SplitView, Toolbar, context_menu,
 };
 use tb_core::{DbObject, DbObjectKind, QueryHistoryEntry, SafetyPolicy, SavedQuery};
 
@@ -390,14 +390,15 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
         SidebarTab::History => "Search query history…",
     };
 
-    let search = TextInput::new(&session.sidebar_search)
+    let search = super::clearable_input(&session.sidebar_search, "sidebar-search", "Clear sidebar search", |s| {
+        s.sidebar_search_mut().clear();
+    })
         .label("Filter sidebar")
         .placeholder(search_placeholder)
         .leading_icon(k.glyph.search)
-        .clear_button()
-        .width(None)
         .on_edit(AppState::sidebar_search_mut)
-        .build(k);
+        .build(k)
+        .key("sidebar-search");
 
     let trailing_action = match session.sidebar_tab {
         SidebarTab::Items => Some(IconButton::new(&icons::FILTER)

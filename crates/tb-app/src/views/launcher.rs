@@ -1,7 +1,7 @@
 use rune::{Cx, El, Key, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, MenuItem, Select,
-    SelectAppearance, TextInput, context_menu,
+    SelectAppearance, context_menu,
 };
 use tb_core::{ConnectionProfile, DbEngine, EnvTag, SortOrder};
 
@@ -227,12 +227,12 @@ fn build_main_panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k, layer);
 
-    let search = TextInput::new(&s.launcher_search)
+    let search = super::clearable_input(&s.launcher_search, "launcher-search-wrap", "Clear connection search", |s| {
+        s.launcher_search.clear();
+    })
         .label("Search connections")
         .placeholder("Search connections by name, host, user, or database…")
         .leading_icon(k.glyph.search)
-        .clear_button()
-        .width(None)
         .on_edit(|s: &mut AppState| &mut s.launcher_search)
         .on_key(|s: &mut AppState, ev, tx| {
             if ev.key == Key::Enter

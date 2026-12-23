@@ -16,11 +16,27 @@ pub mod update_card;
 pub mod workspace;
 
 use rune::{ColorScheme, Cx, El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, Toast, ToastRegion};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, TextInput, Toast, ToastRegion};
 
 use crate::platform;
 use crate::state::{AppState, OverlayState, Screen};
 use crate::theme;
+
+fn clearable_input(
+    edit: &rune::TextEdit,
+    scope: &'static str,
+    clear_label: &'static str,
+    clear: fn(&mut AppState),
+) -> TextInput {
+    let input = TextInput::new(edit).width(None);
+    if edit.text.is_empty() {
+        return input;
+    }
+    input.clear_button().clear_button_label(clear_label).on_action(move |s, tx| {
+        clear(s);
+        tx.focus_in(scope, "input", tx.by_keys());
+    })
+}
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = match s.appearance {

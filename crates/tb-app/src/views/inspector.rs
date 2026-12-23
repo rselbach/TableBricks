@@ -1,7 +1,7 @@
 use chrono::Local;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, rich, row, spacer, text};
 use rune_kit::syntax::{self, SyntaxTheme};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit};
 use tb_core::{CellValue, ColumnMeta, ForeignKeyRef, RawCellValue, resolve_fk_lookup_components_with_raw};
 
 use crate::icons;
@@ -249,12 +249,12 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
             .py(8.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
             .child(
-                TextInput::new(edit)
+                super::clearable_input(edit, "inspector-search-row", "Clear inspector search", |s| {
+                    s.active_inspector_search_mut().clear();
+                })
                     .label("Search inspector fields")
                     .placeholder("Search for field…")
                     .leading_icon(k.glyph.search)
-                    .clear_button()
-                    .width(None)
                     .on_edit(AppState::active_inspector_search_mut)
                     .build(k),
             )

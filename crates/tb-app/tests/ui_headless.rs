@@ -704,6 +704,54 @@ fn grid_sort_keeps_the_original_direction_when_staged_edits_block_sorting() {
 }
 
 #[test]
+fn search_clear_buttons_restore_results_and_keep_the_input_focused() {
+    let mut rt = sample_runtime(true);
+    rt.frame(0.5);
+    let type_in = |rt: &mut Runtime<AppState>, field: &str, value: &str| {
+        let (x, y) = rt.find(field).expect("search field");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.key(KeyEvent::from(Key::Text(value.into())));
+        settle_frames(rt);
+    };
+    let clear = |rt: &mut Runtime<AppState>, label: &str, field: &str| {
+        click_button_by_label(rt, label);
+        settle_frames(rt);
+        let elements = rt.elements();
+        assert!(!elements.iter().any(|e| !e.exiting && e.label.as_deref() == Some(label)));
+        assert!(elements.iter().any(|e| e.focused && e.path.contains(field)), "{field}");
+    };
+
+    type_in(&mut rt, "launcher-search-wrap", "prod");
+    assert_eq!(rt.state.filtered_connections().len(), 1);
+    clear(&mut rt, "Clear connection search", "launcher-search-wrap");
+    assert_eq!(rt.state.filtered_connections().len(), rt.state.connections.len());
+    rt.key(KeyEvent::from(Key::Text("prod".into())));
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.launcher_search.text, "prod");
+
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+    type_in(&mut rt, "sidebar-search", "students");
+    assert!(rt.find("sidebar/obj/public.enrollments").is_none());
+    clear(&mut rt, "Clear sidebar search", "sidebar-search");
+    assert!(rt.find("sidebar/obj/public.enrollments").is_some());
+    type_in(&mut rt, "inspector-search-row", "email");
+    assert!(rt.find("inspector/edit/2").is_none());
+    clear(&mut rt, "Clear inspector search", "inspector-search-row");
+    assert!(rt.find("inspector/edit/2").is_some());
+
+    rt.update(|s, tx| s.open_picker(PickerKind::Connection, tx));
+    rt.frame(0.5);
+    type_in(&mut rt, "picker-search", "greendale");
+    rt.key(KeyEvent::from(Key::Down));
+    settle_frames(&mut rt);
+    assert!(matches!(&rt.state.overlay, OverlayState::Picker(p) if p.highlighted == 1));
+    clear(&mut rt, "Clear picker search", "picker-search");
+    assert!(matches!(&rt.state.overlay, OverlayState::Picker(p) if p.query.text.is_empty() && p.highlighted == 0));
+}
+
+#[test]
 fn workspace_filter_bar_applies_and_clears_where_clause() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-data-grid-dark");
@@ -728,10 +776,11 @@ fn workspace_filter_bar_applies_and_clears_where_clause() {
         .as_deref();
     assert_eq!(applied, Some("enrolled = true"));
 
-    let (cx, cy) = rt.find("filter-clear-btn").expect("filter clear button");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(0.0);
+    click_button_by_label(&mut rt, "Clear SQL filter");
+    settle_frames(&mut rt);
+    assert!(rt.elements().iter().any(|e| e.focused && e.path.contains("table-filter-input")));
+    assert!(!rt.elements().iter().any(|e| !e.exiting && e.label.as_deref() == Some("Clear SQL filter")));
+    assert!(rt.state.active_session().and_then(SessionState::active_table_tab).expect("table").filter_input.text.is_empty());
 
     assert_eq!(
         rt.state
@@ -11083,6 +11132,24 @@ fn failed_filter_keeps_the_displayed_page_and_never_leaks_into_navigation() {
     wait(&mut rt);
     assert_eq!(displayed(&rt).filter_where, original.filter_where);
     assert!(has_text(&rt, "Filter failed · showing previous rows"));
+
+    click_button_by_label(&mut rt, "Clear SQL filter");
+    wait(&mut rt);
+    assert_eq!(displayed(&rt).filter_where, None);
+    assert_eq!(db.last_page_requests.lock().expect("requests").last(), Some(&displayed(&rt)));
+    assert!(rt.find("table-filter-error").is_none());
+    let calls = db.page_calls.load(Ordering::Acquire);
+    rt.update(|s, _| {
+        s.select_table_cell(RowKey::Existing(0), 1);
+        *s.active_filter_input_mut() = rune::TextEdit::new("student_id >");
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Clear SQL filter");
+    settle_frames(&mut rt);
+    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+    assert!(tab.filter_input.text.is_empty() && !tab.page_loading);
+    assert_eq!(tab.selection.row(), Some(RowKey::Existing(0)));
+    assert_eq!(db.page_calls.load(Ordering::Acquire), calls);
 }
 
 #[test]

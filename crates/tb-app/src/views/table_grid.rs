@@ -9,7 +9,7 @@ use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, Divider, IconButton, IconButtonVariant, Kit, MenuItem, Placement,
     ScrollBarStyle, SegmentedControl, Select, SelectAppearance, SortDir, Spinner, TabStrip, Table, TableColumn,
-    TextInput, context_menu, popover, scrim,
+    context_menu, popover, scrim,
 };
 use tb_core::engine::encode_hex;
 use tb_core::{
@@ -317,17 +317,17 @@ fn build_data_view(
 ) -> El {
     let c = &k.c;
 
-    let filter_input = TextInput::new(&tab.filter_input)
+    let filter_input = super::clearable_input(
+        &tab.filter_input, "table-filter-input", "Clear SQL filter", AppState::clear_active_tab_filter,
+    )
         .label("SQL WHERE filter")
         .placeholder("WHERE condition")
-        .clear_button()
-        .width(None)
         .on_edit(AppState::active_filter_input_mut)
         .on_submit(|s: &mut AppState, _| s.apply_active_tab_filter())
         .build(k)
         .key("table-filter-input");
 
-    let mut filter_bar = row()
+    let filter_bar = row()
         .key("table-filter-bar")
         .w_full()
         .h(38.0)
@@ -345,17 +345,6 @@ fn build_data_view(
                 .build(k)
                 .key("filter-apply-btn"),
         );
-
-    if !tab.filter_input.text.is_empty() || tab.applied_filter.is_some() {
-        filter_bar = filter_bar.child(
-            Button::new("Clear")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.clear_active_tab_filter())
-                .build(k)
-                .key("filter-clear-btn"),
-        );
-    }
 
     let mut stage = col()
         .key("data-view-root")
