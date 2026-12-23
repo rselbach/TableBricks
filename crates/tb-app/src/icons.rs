@@ -241,12 +241,6 @@ pub static CHECK: Icon = Icon {
     body: r#"<path d="M3.2 8.4L6.4 11.6L12.8 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-pub static UNDO: Icon = Icon {
-    name: "tb-undo",
-    view: 16.0,
-    body: r#"<path d="M5.5 5H10C11.9 5 13.5 6.6 13.5 8.5C13.5 10.4 11.9 12 10 12H5.5M5.5 5L3.2 7.3L5.5 9.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-
 pub static EDIT_PENCIL: Icon = Icon {
     name: "tb-edit-pencil",
     view: 16.0,

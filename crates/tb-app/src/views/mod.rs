@@ -104,6 +104,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         OverlayState::DeleteFromLibrary { target, prompt, pending } => {
             workspace::build_library_confirmation(*target, prompt, *pending, &k, &mut layer);
         }
+        OverlayState::DiscardStaged(target) => {
+            staged_diff::build_discard_confirmation(target, &k, &mut layer);
+        }
         OverlayState::DeleteConfirm(id) => {
             connection_form::build_delete_confirm(s, *id, &k, &mut layer);
         }

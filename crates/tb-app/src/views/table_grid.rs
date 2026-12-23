@@ -258,7 +258,7 @@ pub(crate) fn build_staged_banner_for_changes(
         .fill(c.warning.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.warning.border)
         .child(
-            text(super::staged_diff::change_label(staged))
+            text(super::staged_diff::change_label(staged.change_count()))
                 .font(k.ty.small_medium)
                 .color(c.text_base)
                 .grow(1.0)
@@ -266,11 +266,11 @@ pub(crate) fn build_staged_banner_for_changes(
                 .truncate(),
         )
         .child(
-            Button::new("Discard")
+            Button::new("Discard…")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .disabled(committing)
-                .on_press(|s: &mut AppState| s.discard_staged_changes())
+                .on_press(AppState::request_staged_discard)
                 .build(k)
                 .key("staged-banner-discard-btn"),
         )

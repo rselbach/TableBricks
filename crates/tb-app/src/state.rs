@@ -532,6 +532,16 @@ pub struct ExportModalState {
     pub format: ExportFormat,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedDiscard {
+    session_id: SessionId,
+    tab_id: TabId,
+    result: Option<(u64, usize)>,
+    staged_gen: u64,
+    pub(crate) count: usize,
+    pub(crate) source: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum OverlayState {
     #[default]
@@ -545,6 +555,7 @@ pub enum OverlayState {
     Export(Box<ExportModalState>),
     DeleteConfirm(ConnectionId),
     DeleteFromLibrary { target: LibraryDeletion, prompt: String, pending: bool },
+    DiscardStaged(StagedDiscard),
     Settings,
     About,
 }
@@ -5594,6 +5605,42 @@ impl AppState {
         }
     }
 
+    fn staged_discard_target(&self) -> Option<StagedDiscard> {
+        let session = self.active_session()?;
+        let tab = session.active_tab()?;
+        let (result, staged_gen, count, source) = match &tab.content {
+            TabContent::Table(t) if t.editing_cell.is_none() => (
+                None, t.staged_gen, t.staged.change_count(), format!("“{}.{}”", t.schema, t.object_name),
+            ),
+            TabContent::Query(q) if !q.running => {
+                let r = q.active_result_if_visible().filter(|r| r.editing_cell.is_none())?;
+                (Some((q.result_gen, q.active_result)), r.staged_gen, r.staged.change_count(),
+                    format!("Result {} of “{}”", q.active_result + 1, q.title))
+            }
+            _ => return None,
+        };
+        (count > 0).then_some(StagedDiscard { session_id: session.id, tab_id: tab.id, result, staged_gen, count, source })
+    }
+
+    pub(crate) fn request_staged_discard(&mut self, tx: &mut Tx) {
+        self.commit_inline_cell_edit();
+        if let Some(target) = self.staged_discard_target() {
+            self.overlay = OverlayState::DiscardStaged(target);
+            tx.focus_when_shown("discard-staged-cancel", true);
+        }
+    }
+
+    pub(crate) fn confirm_staged_discard(&mut self) {
+        let OverlayState::DiscardStaged(target) = &self.overlay else { return };
+        let unchanged = self.staged_discard_target().as_ref() == Some(target);
+        self.overlay = OverlayState::None;
+        if unchanged {
+            self.discard_staged_changes();
+        } else {
+            self.set_notice("Nothing was discarded. Review the current edits and try again.", true);
+        }
+    }
+
     pub fn discard_staged_changes(&mut self) {
         let blocked_reason = {
             let Some(session) = self.active_session_mut() else {
@@ -7179,6 +7226,7 @@ impl AppState {
         let clear_overlay = match &self.overlay {
             OverlayState::PasswordPrompt(p) => p.session_id == Some(session_id),
             OverlayState::SaveQuery(m) => m.session_id == session_id,
+            OverlayState::DiscardStaged(target) => target.session_id == session_id,
             OverlayState::SafetyConfirm(m) => m.session_id == session_id,
             _ => false,
         };

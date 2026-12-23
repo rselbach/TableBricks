@@ -1246,6 +1246,18 @@ fn milestone4_inline_editing_insert_delete_and_staged_diff_drawer() {
     let (dx, dy) = rt.find("staged-discard-btn").expect("discard btn");
     rt.pointer_down(dx, dy);
     rt.pointer_up(dx, dy);
+    rt.frame(0.5);
+    assert!(has_text(&rt, "Discard 3 changes?"));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("public.students"))));
+    assert!(find_el_by_key(&rt.elements(), "discard-staged-cancel").focused);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.5);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert!(rt.find("staged-diff-drawer").is_some());
+    assert!(has_text(&rt, "Commit 3 changes"));
+    click_button_by_label(&mut rt, "Discard…");
+    rt.frame(0.5);
+    click_button_by_label(&mut rt, "Discard");
     rt.frame(0.1);
     let tab_after = rt
         .state
@@ -12081,6 +12093,38 @@ fn editable_students_query() -> Runtime<AppState> {
     rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
     settle_frames(&mut rt);
     rt
+}
+
+#[test]
+fn result_banner_discard_requires_confirmation_for_the_same_edits() {
+    let mut rt = editable_students_query();
+    rt.update(|s, _| s.toggle_delete_row(RowKey::Existing(0)));
+    settle_frames(&mut rt);
+    let request = |rt: &mut Runtime<AppState>| {
+        click_button_by_label(rt, "Discard…");
+        rt.frame(0.5);
+        assert!(has_text(rt, "Discard 1 change?"));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Result 3"))));
+    };
+    request(&mut rt);
+    click_button_by_label(&mut rt, "Cancel");
+    rt.frame(0.5);
+    request(&mut rt);
+    rt.update(|s, _| {
+        s.toggle_delete_row(RowKey::Existing(0));
+        s.toggle_delete_row(RowKey::Existing(1));
+    });
+    click_button_by_label(&mut rt, "Discard");
+    rt.frame(0.5);
+    let q = rt.state.active_session().and_then(SessionState::active_query_tab).expect("query");
+    assert!(q.results[2].staged.is_row_deleted(1));
+    assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.is_error));
+    request(&mut rt);
+    click_button_by_label(&mut rt, "Discard");
+    rt.frame(0.5);
+    let q = rt.state.active_session().and_then(SessionState::active_query_tab).expect("query");
+    assert!(!q.has_staged_changes());
+    assert_eq!(q.results[2].statement.rows.len(), 2);
 }
 
 #[test]

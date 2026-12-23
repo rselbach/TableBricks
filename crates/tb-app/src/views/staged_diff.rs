@@ -1,17 +1,36 @@
 use rune::{El, Tx, col, row, spacer, text};
 use rune_kit::diff::{DiffMode, DiffView};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, SegmentedControl, Spinner};
 use tb_core::{SafetyPolicy, StagedChanges};
 
 use crate::icons;
-use crate::state::{AppState, QueryResultTabState, QueryTabState, SessionState, TableTabState};
+use crate::state::{AppState, OverlayState, QueryResultTabState, QueryTabState, SessionState, StagedDiscard, TableTabState};
 use crate::views::pill_badge;
 
-pub(super) fn change_label(staged: &StagedChanges) -> String {
-    match staged.change_count() {
+pub(super) fn change_label(count: usize) -> String {
+    match count {
         1 => "1 change".to_owned(),
         count => format!("{count} changes"),
     }
+}
+
+pub(super) fn build_discard_confirmation(target: &StagedDiscard, k: &Kit, layer: &mut Vec<El>) {
+    let cancel = |s: &mut AppState| s.overlay = OverlayState::None;
+    let footer = row().gap(8.0)
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
+            .on_press(cancel).build(k).key("discard-staged-cancel"))
+        .child(Button::new("Discard").variant(ButtonVariant::Danger)
+            .on_press(AppState::confirm_staged_discard).build(k));
+    let message = format!("You’ll lose the staged edits in {}. The database won’t change.", target.source);
+    Dialog::new("discard-staged", format!("Discard {}?", change_label(target.count)))
+        .open(true)
+        .width(420.0)
+        .fit()
+        .footer(footer)
+        .on_close(cancel)
+        .child(col().w_full().px(20.0).pb(18.0)
+            .child(text(message).font(k.ty.ui).color(k.c.text_muted).wrap().w_full()))
+        .build(k, layer);
 }
 
 pub fn build_drawer(s: &AppState, session: &SessionState, tab: &TableTabState, k: &Kit) -> El {
@@ -167,12 +186,11 @@ fn build_drawer_inner(
                 .key("staged-copy-sql-btn"),
         )
         .child(
-            Button::new("Discard")
+            Button::new("Discard…")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .icon(&icons::UNDO)
                 .disabled(!staged.has_changes() || committing)
-                .on_press(|s: &mut AppState| s.discard_staged_changes())
+                .on_press(AppState::request_staged_discard)
                 .build(k)
                 .key("staged-discard-btn"),
         );
@@ -183,7 +201,7 @@ fn build_drawer_inner(
     } else if staged.is_empty() {
         "Commit".to_owned()
     } else {
-        format!("Commit {}", change_label(staged))
+        format!("Commit {}", change_label(staged.change_count()))
     };
 
     header = header
