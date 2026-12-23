@@ -1,10 +1,10 @@
-use chrono::Local;
+use chrono::{DateTime, Local};
 use rune::{Cursor, Cx, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, rich, row, spacer, text};
 use rune_kit::shell::SidebarToggle;
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, MenuItem, SegmentedControl, Select,
-    SelectAppearance, Sidebar, Spinner, SplitView, TextInput, Toolbar, context_menu,
+    SelectAppearance, Sidebar, SidebarSection, Spinner, SplitView, TextInput, Toolbar, context_menu,
 };
 use tb_core::{DbObject, DbObjectKind, QueryHistoryEntry, SafetyPolicy, SavedQuery};
 
@@ -612,7 +612,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                 );
             }
             let needle = session.sidebar_search.text.trim().to_ascii_lowercase();
-            let matches: Vec<&QueryHistoryEntry> = session
+            let matches: Vec<_> = session
                 .query_history
                 .iter()
                 .filter(|h| {
@@ -622,6 +622,7 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                             .as_deref()
                             .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
                 })
+                .map(|entry| (entry, entry.executed_at.with_timezone(&Local)))
                 .collect();
             if matches.is_empty() {
                 sb = sb.child(sidebar_message(
@@ -638,8 +639,17 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                     k,
                 ));
             } else {
-                for entry in matches {
-                    sb = sb.child(build_history_item(entry, k));
+                let today = Local::now().date_naive();
+                for day in matches.chunk_by(|(_, a), (_, b)| a.date_naive() == b.date_naive()) {
+                    let date = day[0].1.date_naive();
+                    let rows = day.iter().map(|(entry, time)| build_history_item(entry, time, k));
+                    if date == today {
+                        for row in rows {
+                            sb = sb.child(row);
+                        }
+                    } else {
+                        sb = sb.section(SidebarSection::new(date.format("%b %-d, %Y").to_string()).rows(rows));
+                    }
                 }
             }
             tab_footer = Some(
@@ -1351,11 +1361,11 @@ fn build_saved_query_item(q: &SavedQuery, selected: bool, k: &Kit) -> El {
         .child(delete_btn)
 }
 
-fn build_history_item(entry: &QueryHistoryEntry, k: &Kit) -> El {
+fn build_history_item(entry: &QueryHistoryEntry, time: &DateTime<Local>, k: &Kit) -> El {
     let c = &k.c;
     let entry_id = entry.id;
     let preview = collapse_sql_preview(&entry.sql);
-    let time_str = entry.executed_at.with_timezone(&Local).format("%H:%M").to_string();
+    let time_str = time.format("%H:%M").to_string();
     let dot_color = if entry.error.is_some() {
         c.danger.fg
     } else {

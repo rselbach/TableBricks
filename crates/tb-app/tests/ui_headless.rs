@@ -1010,6 +1010,40 @@ fn sidebar_queries_and_history_open_without_duplicating_saved_tabs() {
 }
 
 #[test]
+fn history_groups_older_queries_by_local_date_and_opens_filtered_rows() {
+    use chrono::{Local, TimeZone, Utc};
+
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-connected-dark");
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.sidebar_tab = SidebarTab::History;
+        session.sidebar_pane.set_width(180.0);
+        let history = &mut session.query_history;
+        for (entry, (day, hour, minute)) in history.iter_mut().zip([(12, 0, 15), (11, 23, 45), (11, 19, 30)]) {
+            entry.executed_at = Local.with_ymd_and_hms(2024, 12, day, hour, minute, 0)
+                .single().expect("local time").with_timezone(&Utc);
+        }
+    });
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+    for date in ["Dec 12, 2024", "Dec 11, 2024"] {
+        assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some(date)).count(), 1);
+    }
+    assert!(has_text(&rt, "00:15") && has_text(&rt, "23:45"));
+    rt.update(|s, _| *s.sidebar_search_mut() = rune::TextEdit::new("Annie Edison"));
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+    assert!(!has_text(&rt, "Dec 12, 2024") && has_text(&rt, "Dec 11, 2024"));
+    let (x, y) = rt.find("sidebar/history/2").expect("filtered history entry");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    let query = rt.state.active_session().and_then(SessionState::active_query_tab).expect("opened query");
+    assert!(query.editor.text.contains("Annie Edison"));
+}
+
+#[test]
 fn history_search_keeps_the_recent_window_visible_while_typing() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-connected-dark");
