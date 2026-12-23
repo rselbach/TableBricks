@@ -11,7 +11,7 @@ use rune::{
 };
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::shell::TabDragState;
-use rune_kit::{PaneState, SortDir, TableState};
+use rune_kit::{MenuState, PaneState, SortDir, TableState};
 use tb_core::{
     AccentColor, AppSettings, AppearancePreference, CellValue, ColumnMeta, ColumnSummary, ConnectionId,
     ConnectionProfile, ConnectionStore, DatabaseInfo, DbEngine, DbError, DbObject, DbObjectKind, DraftRowId, EnvTag,
@@ -1477,6 +1477,7 @@ pub struct QueryTabState {
     pub(crate) saving: bool,
     pub row_limit: Option<usize>,
     pub limit_dropdown_open: bool,
+    pub(crate) actions_menu: MenuState,
     pub record_history_override: Option<bool>,
     pub split_ratio: f32,
     pub running: bool,
@@ -1519,6 +1520,7 @@ impl QueryTabState {
             saving: false,
             row_limit: Some(1000),
             limit_dropdown_open: false,
+            actions_menu: MenuState::new(),
             record_history_override: None,
             split_ratio: 0.42,
             running: false,
@@ -2543,6 +2545,7 @@ pub struct AppState {
     pub fallback_table: TableState,
     pub fallback_tab_drag: TabDragState,
     pub fallback_diff: DiffState,
+    fallback_menu: MenuState,
 }
 
 pub const fn appearance_from_pref(pref: AppearancePreference) -> ColorScheme {
@@ -2651,6 +2654,7 @@ impl AppState {
             fallback_table: TableState::new().key("tb-fallback-table"),
             fallback_tab_drag: TabDragState::new(),
             fallback_diff: DiffState::default(),
+            fallback_menu: MenuState::new(),
         }
     }
 
@@ -2717,6 +2721,15 @@ impl AppState {
                 .map_or(&mut self.fallback_edit, |q| &mut q.inspector_search),
             None => &mut self.fallback_edit,
         }
+    }
+
+    pub(crate) fn active_query_actions_mut(&mut self) -> &mut MenuState {
+        if let Screen::Workspace(sid) = self.screen
+            && let Some(tab) = self.sessions.get_mut(&sid).and_then(SessionState::active_query_tab_mut)
+        {
+            return &mut tab.actions_menu;
+        }
+        &mut self.fallback_menu
     }
 
     pub fn active_query_editor_mut(&mut self) -> &mut TextEdit {
@@ -4873,6 +4886,8 @@ impl AppState {
                     t.space_menu = None;
                 }
                 TabContent::Query(q) => {
+                    q.actions_menu.close();
+                    q.limit_dropdown_open = false;
                     for res in &mut q.results {
                         res.row_menu = None;
                         res.space_menu = None;
@@ -6622,6 +6637,7 @@ impl AppState {
             tab.batch_error = None;
             tab.batch_cancelled = false;
             tab.show_explain = false;
+            tab.actions_menu.close();
             tab.limit_dropdown_open = false;
             (engine, connect_req_id, connection_id, connection_name, database, record_history)
         };
@@ -8967,12 +8983,7 @@ fn statements_for_current(
     sql_mode: SqlSessionMode,
 ) -> Option<(Vec<String>, String)> {
     if editor.anchor != editor.focus {
-        let sel = editor.selected();
-        let stmts = split_statements_for_engine_with_session_mode(sel, engine, sql_mode.clone());
-        if !stmts.is_empty() {
-            let texts = stmts.into_iter().map(|s| s.sql).collect();
-            return Some((texts, trim_sql_whitespace_for_engine(engine, sel).to_owned()));
-        }
+        return statements_for_all(editor.selected(), engine, sql_mode);
     }
     let stmt = statement_at_cursor_for_engine_with_session_mode(
         &editor.text,

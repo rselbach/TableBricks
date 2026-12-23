@@ -7,11 +7,11 @@ use rune::{
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, CodeEditor, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit,
-    MenuItem, Placement, RollingText, ScrollBarStyle, Select, SelectAppearance, Spinner, Table, TextInput,
+    Menu, MenuItem, Placement, RollingText, ScrollBarStyle, Select, SelectAppearance, Spinner, Table, TextInput,
     context_menu,
 };
 use tb_core::{
-    CellValue, DbEngine, DbObjectKind, ExportFormat, FkLookupComponent, ForeignKeyRef, SafetyPolicy, StagedCellValue,
+    CellValue, DbObjectKind, ExportFormat, FkLookupComponent, ForeignKeyRef, SafetyPolicy, StagedCellValue,
     TableTransactionSupport, export_rows_for_engine, format_fk_lookup_display,
 };
 
@@ -39,9 +39,9 @@ pub fn build_query_tab(
 ) -> El {
     let action_bar = build_action_bar(
         tab,
-        session.profile.engine,
-        session.sql_mode(),
+        session,
         s.record_query_history,
+        cx.layout_size("workspace-main-inner").map_or(300.0, |size| size[0]),
         k,
         layer,
     );
@@ -75,18 +75,22 @@ pub fn build_query_tab(
 
 fn build_action_bar(
     tab: &QueryTabState,
-    engine: DbEngine,
-    sql_mode: tb_core::SqlSessionMode,
+    session: &SessionState,
     record_query_history: bool,
+    width: f32,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
     let c = &k.c;
-    let (line, col_num) = tab.cursor_line_col();
+    // Budget for the longest history and execution labels, including a selection.
+    let width = width / k.text_scale().max(1.0);
+    let show_limit = width >= 400.0;
+    let show_history = width >= 550.0;
+    let overflow = width < 700.0 || tab.actions_menu.is_open();
     let timer_font = k.ty.small.mono().features("'tnum'");
     let tab_recording = tab.effective_record_history(record_query_history);
     let (current_excluded, buffer_excluded) = if tab_recording {
-        tab.history_indicator_exclusions(engine, sql_mode)
+        tab.history_indicator_exclusions(session.profile.engine, session.sql_mode())
     } else {
         (false, false)
     };
@@ -100,53 +104,146 @@ fn build_action_bar(
         "History On"
     };
 
-    let mut left = row()
-        .gap(6.0)
+    let mut bar = row()
+        .key("query-action-bar")
+        .w_full()
+        .h(38.0)
+        .px(8.0)
+        .gap(4.0)
         .center_y()
-        .child(
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted);
+
+    if width >= 820.0 && !tab.running {
+        let (line, col_num) = tab.cursor_line_col();
+        bar = bar.child(
             text(format!("Ln {line}, Col {col_num}"))
                 .key("query-cursor-pos")
                 .font(timer_font)
-                .color(c.text_muted),
-        )
-        .child(
+                .color(c.text_muted)
+                .shrink()
+                .truncate(),
+        );
+    }
+    if show_history {
+        bar = bar.child(
             Button::new(history_label)
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| s.toggle_active_query_tab_history())
+                .on_press(AppState::toggle_active_query_tab_history)
                 .build(k)
                 .key("query-history-toggle-btn"),
         );
-
-    if tab.is_dirty() {
-        left = left.child(pill_badge(
-            "query/dirty-badge",
-            "Unsaved",
-            c.layer_02,
-            c.warning.fg,
-            c.border_muted,
-            k,
-        ));
     }
-
     if tab.running {
-        let elapsed_str = format!("{:.1}s", tab.elapsed_ms as f64 / 1000.0);
-        let tick_val = (tab.elapsed_ms / 100) as f64;
-        left = left
+        bar = bar
             .child(Spinner::new().size(13.0).color(c.text_accent).build(k))
             .child(
-                RollingText::new(format!("q-timer-{}", tab.tab_id.get()), elapsed_str)
+                RollingText::new(format!("q-timer-{}", tab.tab_id.get()), format!("{:.1}s", tab.elapsed_ms as f64 / 1000.0))
                     .font(timer_font)
                     .color(c.text_base)
-                    .value(tick_val)
+                    .value((tab.elapsed_ms / 100) as f64)
                     .trailing()
                     .build(k)
                     .px(2.0),
             );
     }
+    bar = bar.child(spacer());
+    if show_limit {
+        bar = bar.child(build_query_limit(tab, k, layer));
+    }
+    let save_label = if tab.is_dirty() { "Save •" } else { "Save" };
+    let mut menu = Menu::new("query-more")
+        .label("More query actions")
+        .placement(Placement::BottomEnd)
+        .trigger(
+            Button::new("More")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .trailing(icon(k.glyph.triangle_down, 10.0))
+                .build(k)
+                .key("query-more-btn"),
+        )
+        .open_state(&tab.actions_menu, AppState::active_query_actions_mut);
 
+    let actions = [
+        ("Explain", "query-explain-btn", Action::ExplainQuery, "mod+shift+e", Some(&icons::EXPLAIN_TREE)),
+        ("Format", "query-format-btn", Action::FormatSql, "mod+shift+f", None),
+        (save_label, "query-save-btn", Action::SaveQuery, "mod+s", Some(&icons::BOOKMARK)),
+        ("Run All", "query-run-all-btn", Action::RunAllQueries, "mod+shift+enter", Some(&icons::PLAY)),
+    ];
+    for (label, key, action, shortcut, glyph) in actions {
+        if tab.running && action == Action::RunAllQueries {
+            continue;
+        }
+        let disabled = (tab.running && action != Action::SaveQuery)
+            || (tab.explain_loading && action == Action::ExplainQuery);
+        let dispatch = move |s: &mut AppState, tx: &mut Tx| {
+            if action == Action::SaveQuery {
+                s.open_save_query_modal(tx);
+            } else {
+                platform::dispatch_action(s, action, tx);
+            }
+        };
+        if overflow && (action != Action::SaveQuery || tab.running || width < 285.0) {
+            menu = menu.item(
+                MenuItem::new(label)
+                    .shortcut(platform::shortcut_label(action))
+                    .disabled(disabled)
+                    .on_select_tx(dispatch),
+            );
+        } else {
+            let mut button = Button::new(label)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .shortcut(shortcut)
+                .disabled(disabled)
+                .on_press(dispatch);
+            if let Some(icon) = glyph {
+                button = button.icon(icon);
+            }
+            bar = bar.child(button.build(k).key(key));
+        }
+    }
+    if !show_history {
+        menu = menu.separator().item(MenuItem::new(history_label).on_select(AppState::toggle_active_query_tab_history));
+    }
+    if !show_limit {
+        menu = menu.separator();
+        for &(limit, label) in QUERY_LIMIT_OPTIONS {
+            menu = menu.item(MenuItem::new(label).radio(tab.row_limit == limit)
+                .on_select(move |s: &mut AppState| s.set_active_query_row_limit(limit)));
+        }
+    }
+    if overflow {
+        bar = bar.child(menu.build(k, layer));
+    }
+
+    bar.child(if tab.running {
+        Button::new(if tab.cancelling { "Cancelling…" } else { "Cancel" })
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Small)
+            .icon(&icons::STOP_SQUARE)
+            .shortcut("mod+period")
+            .disabled(tab.cancelling)
+            .on_press(|s: &mut AppState| { s.cancel_active_query(); })
+            .build(k)
+            .key("query-cancel-btn")
+    } else {
+        Button::new(if tab.editor.anchor != tab.editor.focus { "Run selection" } else { "Run current" })
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .icon(&icons::PLAY)
+            .shortcut("mod+enter")
+            .on_press(|s: &mut AppState| { s.run_active_query(false); })
+            .build(k)
+            .key("query-run-cur-btn")
+    })
+}
+
+fn build_query_limit(tab: &QueryTabState, k: &Kit, layer: &mut Vec<El>) -> El {
     let limit_labels: Vec<&str> = QUERY_LIMIT_OPTIONS.iter().map(|(_, label)| *label).collect();
-    let limit_select = Select::new(format!("query-limit-{}", tab.tab_id.get()), &limit_labels)
+    Select::new(format!("query-limit-{}", tab.tab_id.get()), &limit_labels)
         .label("Query row limit")
         .appearance(SelectAppearance::Inline)
         .placement(Placement::BottomEnd)
@@ -169,101 +266,7 @@ fn build_action_bar(
                 .map_or(Some(1000), |(lim, _)| *lim);
             s.set_active_query_row_limit(chosen);
         })
-        .build(k, layer);
-
-    let save_label = if tab.is_dirty() { "Save •" } else { "Save" };
-
-    row()
-        .key("query-action-bar")
-        .w_full()
-        .h(38.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .fill(c.layer_01)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
-        .child(left)
-        .child(spacer())
-        .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(limit_select)
-                .child(
-                    Button::new("Explain")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .icon(&icons::EXPLAIN_TREE)
-                        .shortcut("mod+shift+e")
-                        .disabled(tab.running || tab.explain_loading)
-                        .on_press(|s: &mut AppState| {
-                            s.run_active_query_explain(false);
-                        })
-                        .build(k)
-                        .key("query-explain-btn"),
-                )
-                .child(
-                    Button::new("Format")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .shortcut("mod+shift+f")
-                        .disabled(tab.running)
-                        .on_press(|s: &mut AppState| {
-                            s.format_active_query_sql();
-                        })
-                        .build(k)
-                        .key("query-format-btn"),
-                )
-                .child(
-                    Button::new(save_label)
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .icon(&icons::BOOKMARK)
-                        .shortcut("mod+s")
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            s.open_save_query_modal(tx);
-                        })
-                        .build(k)
-                        .key("query-save-btn"),
-                )
-                .child(
-                    Button::new("Run All")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .icon(&icons::PLAY)
-                        .shortcut("mod+shift+enter")
-                        .disabled(tab.running)
-                        .on_press(|s: &mut AppState| {
-                            s.run_active_query(true);
-                        })
-                        .build(k)
-                        .key("query-run-all-btn"),
-                )
-                .child(if tab.running {
-                    Button::new(if tab.cancelling { "Cancelling…" } else { "Cancel" })
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .icon(&icons::STOP_SQUARE)
-                        .shortcut("mod+period")
-                        .disabled(tab.cancelling)
-                        .on_press(|s: &mut AppState| {
-                            s.cancel_active_query();
-                        })
-                        .build(k)
-                        .key("query-cancel-btn")
-                } else {
-                    Button::new("Run")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Small)
-                        .icon(&icons::PLAY)
-                        .shortcut("mod+enter")
-                        .on_press(|s: &mut AppState| {
-                            s.run_active_query(false);
-                        })
-                        .build(k)
-                        .key("query-run-cur-btn")
-                }),
-        )
+        .build(k, layer)
 }
 
 fn build_editor_pane(tab: &QueryTabState, editor_h: f32, k: &Kit) -> El {

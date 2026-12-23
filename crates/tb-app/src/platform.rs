@@ -418,6 +418,10 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
                     }
                 }
                 if let Some(q) = session.active_query_tab_mut() {
+                    if q.actions_menu.is_open() {
+                        q.actions_menu.close();
+                        return true;
+                    }
                     if let Some(res) = q.active_result_if_visible_mut() {
                         if res.editing_cell.is_some() {
                             res.editing_cell = None;

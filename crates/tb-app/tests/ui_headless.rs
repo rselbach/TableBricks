@@ -152,6 +152,111 @@ fn workspace_database_picker_and_pane_toggles_work() {
 }
 
 #[test]
+fn query_actions_fit_and_execute_the_visible_scope_with_both_panes_open() {
+    for scene in ["workspace-connected-dark", "workspace-multi-session-dark"] {
+        let mut rt = sample_runtime(true);
+        apply_scene(&mut rt, scene);
+        rt.update(|s, tx| {
+            s.open_new_query_tab(tx);
+            let session = s.active_session_mut().expect("session");
+            session.sidebar_pane.set_open(true);
+            session.inspector_pane.set_open(true);
+            session.profile.safety = SafetyPolicy::ConfirmWrites;
+            let q = session.active_query_tab_mut().expect("query");
+            q.title = "Greendale Community College student enrollment by study group".into();
+            q.editor = rune::TextEdit::new("DELETE FROM students; UPDATE students SET full_name = 'Troy Barnes'");
+        });
+        for size in [(1280.0, 800.0), (1152.0, 720.0), (860.0, 560.0)] {
+            rt.set_viewport(size, 1.0);
+            for selection in [false, true] {
+                rt.update(|s, _| {
+                    let editor = s.active_query_editor_mut();
+                    editor.anchor = if selection { 22 } else { 0 };
+                    editor.focus = if selection { editor.text.len() } else { 0 };
+                });
+                settle_frames(&mut rt);
+                let label = if selection { "Run selection" } else { "Run current" };
+                assert_query_controls_fit(&rt);
+                click_button_by_label(&mut rt, label);
+                settle_frames(&mut rt);
+                let OverlayState::SafetyConfirm(modal) = &rt.state.overlay else {
+                    panic!("{scene} {size:?} {label} did not run");
+                };
+                assert_eq!(modal.statements.len(), 1);
+                assert!(modal.statements[0].sql.starts_with(if selection { "UPDATE" } else { "DELETE" }));
+                rt.key(KeyEvent::from(Key::Escape));
+                rt.frame(0.5);
+            }
+            rt.update(|s, _| {
+                let q = s.active_session_mut().and_then(SessionState::active_query_tab_mut).expect("query");
+                q.running = true;
+                q.elapsed_ms = 65000;
+            });
+            settle_frames(&mut rt);
+            assert_query_controls_fit(&rt);
+            click_button_by_label(&mut rt, "Cancel");
+            settle_frames(&mut rt);
+            assert!(rt.state.active_session().and_then(SessionState::active_query_tab).expect("query").cancelling);
+            assert_query_controls_fit(&rt);
+            rt.update(|s, _| {
+                let q = s.active_session_mut().and_then(SessionState::active_query_tab_mut).expect("query");
+                q.running = false;
+                q.cancelling = false;
+            });
+        }
+    }
+}
+
+fn assert_query_controls_fit(rt: &Runtime<AppState>) {
+    let bar = element_rect(rt, "query-action-bar");
+    for el in rt.elements().iter().filter(|e| !e.exiting && e.path.contains("query-action-bar") && e.role == "button") {
+        let [x, y, w, h] = el.rect;
+        assert!(x >= bar[0] && x + w <= bar[0] + bar[2] && y >= bar[1] && y + h <= bar[1] + bar[3],
+            "{:?} {:?} outside {bar:?}", el.label, el.rect);
+    }
+}
+
+#[test]
+fn narrow_query_menu_keeps_run_all_separate_from_an_empty_selection() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-sql-editor-dark");
+    rt.set_viewport((860.0, 560.0), 1.0);
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.profile.safety = SafetyPolicy::ConfirmWrites;
+        let q = session.active_query_tab_mut().expect("query");
+        q.editor = rune::TextEdit::new("DELETE FROM students; DELETE FROM study_groups");
+        q.editor.anchor = 6;
+        q.editor.focus = 7;
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Run selection");
+    settle_frames(&mut rt);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.message.contains("No SQL statement")));
+    click_button_by_label(&mut rt, "More");
+    settle_frames(&mut rt);
+    for label in ["Explain", "Format", "Run All", "History On", "Limit 1,000"] {
+        assert!(rt.elements().iter().any(|e| e.label.as_deref() == Some(label)), "{label}");
+    }
+    click_menu_item(&mut rt, "History On");
+    settle_frames(&mut rt);
+    assert!(rt.find("query-more-menu").is_none(), "history selection left More open");
+    click_button_by_label(&mut rt, "More");
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, &tb_app::platform::shortcut_label(Action::RunAllQueries)));
+    click_menu_item(&mut rt, "Run All");
+    assert!(rt.find("query-more-menu").is_none(), "Run All left More open");
+    let OverlayState::SafetyConfirm(modal) = &rt.state.overlay else { panic!("expected confirmation") };
+    assert_eq!(modal.statements.len(), 2);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    assert!(rt.find("query-more-menu").is_none());
+}
+
+#[test]
 fn narrow_workspace_keeps_database_and_review_controls_reachable() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-staged-edits-dark");
