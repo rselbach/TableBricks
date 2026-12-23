@@ -672,7 +672,7 @@ fn build_query_overview_body(tab: &QueryTabState, k: &Kit) -> El {
         ("query", Some(tab.title.clone())),
         ("status", Some(status.to_owned())),
         ("cursor", Some(format!("Ln {line}, Col {col_num}"))),
-        ("row_limit", Some(tab.row_limit_label().to_owned())),
+        ("display_limit", Some(tab.row_limit_label().to_owned())),
         ("results", result_count),
         ("last_duration", last_duration),
     ];

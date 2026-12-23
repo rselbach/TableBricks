@@ -291,11 +291,49 @@ fn query_actions_fit_and_execute_the_visible_scope_with_both_panes_open() {
 
 fn assert_query_controls_fit(rt: &Runtime<AppState>) {
     let bar = element_rect(rt, "query-action-bar");
-    for el in rt.elements().iter().filter(|e| !e.exiting && e.path.contains("query-action-bar") && e.role == "button") {
+    for el in rt.elements().iter().filter(|e| {
+        !e.exiting && e.path.contains("query-action-bar") && matches!(e.role, "button" | "combobox")
+    }) {
         let [x, y, w, h] = el.rect;
         assert!(x >= bar[0] && x + w <= bar[0] + bar[2] && y >= bar[1] && y + h <= bar[1] + bar[3],
             "{:?} {:?} outside {bar:?}", el.label, el.rect);
     }
+}
+
+#[test]
+fn query_display_limit_fits_with_long_history_and_selection_labels() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-sql-editor-dark");
+    rt.update(|s, _| {
+        let session = s.active_session_mut().expect("session");
+        session.inspector_pane.set_open(true);
+        session.sidebar_pane.set_open(true);
+        let q = session.active_query_tab_mut().expect("query");
+        q.editor = rune::TextEdit::new("SELECT 1; CREATE ROLE troy PASSWORD 'sample';");
+        q.editor.anchor = 0;
+        q.editor.focus = 8;
+    });
+    for width in [1022.0, 1162.0, 1312.0] {
+        rt.set_viewport((width, 800.0), 1.0);
+        rt.frame(0.5);
+        settle_frames(&mut rt);
+        assert_query_controls_fit(&rt);
+        let limit = rt.elements().into_iter().find(|e| e.label.as_deref() == Some("Rows to display per result"))
+            .expect("visible display limit");
+        assert!(limit.help.as_deref().is_some_and(|h| h.contains("full query")));
+    }
+    let id = rt.state.active_session().and_then(|s| s.active_tab).expect("query").get();
+    let (x, y) = rt.find(&format!("query-limit-{id}-trigger")).expect("display limit");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    let option = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Show all rows"))
+        .expect("unlimited option").rect;
+    let (x, y) = (option[0] + option[2] / 2.0, option[1] + option[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.active_session().and_then(SessionState::active_query_tab).expect("query").row_limit, None);
 }
 
 #[test]
@@ -320,9 +358,13 @@ fn narrow_query_menu_keeps_run_all_separate_from_an_empty_selection() {
     assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.message.contains("No SQL statement")));
     click_button_by_label(&mut rt, "More");
     settle_frames(&mut rt);
-    for label in ["Explain", "Format", "Run All", "History On", "Limit 1,000"] {
+    for label in ["Explain", "Format", "Run All", "History On", "Show up to 1,000 rows"] {
         assert!(rt.elements().iter().any(|e| e.label.as_deref() == Some(label)), "{label}");
     }
+    click_menu_item(&mut rt, "Show up to 500 rows");
+    assert_eq!(rt.state.active_session().and_then(SessionState::active_query_tab).expect("query").row_limit, Some(500));
+    click_button_by_label(&mut rt, "More");
+    settle_frames(&mut rt);
     click_menu_item(&mut rt, "History On");
     settle_frames(&mut rt);
     assert!(rt.find("query-more-menu").is_none(), "history selection left More open");
@@ -13251,7 +13293,7 @@ fn click_menu_item(rt: &mut Runtime<AppState>, label: &str) {
     let item = rt
         .elements()
         .into_iter()
-        .find(|el| el.role == "menuitem" && el.label.as_deref() == Some(label))
+        .find(|el| matches!(el.role, "menuitem" | "menuitemradio") && el.label.as_deref() == Some(label))
         .unwrap_or_else(|| panic!("missing menu item {label:?}"));
     let cx = item.rect[0] + item.rect[2] * 0.5;
     let cy = item.rect[1] + item.rect[3] * 0.5;

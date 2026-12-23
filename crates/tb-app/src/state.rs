@@ -587,7 +587,6 @@ impl MenuBarState {
     }
 }
 
-// Keep the query limit alongside Run and More when panes are open.
 pub(crate) const WORKSPACE_MAIN_MIN_WIDTH: f32 = 400.0;
 pub const CONSOLE_DEFAULT_HEIGHT: f32 = 184.0;
 pub const CONSOLE_MIN_HEIGHT: f32 = 96.0;
@@ -1273,11 +1272,11 @@ impl TableTabState {
 }
 
 pub const QUERY_LIMIT_OPTIONS: &[(Option<usize>, &str)] = &[
-    (Some(100), "Limit 100"),
-    (Some(500), "Limit 500"),
-    (Some(1000), "Limit 1,000"),
-    (Some(5000), "Limit 5,000"),
-    (None, "No limit"),
+    (Some(100), "Show up to 100 rows"),
+    (Some(500), "Show up to 500 rows"),
+    (Some(1000), "Show up to 1,000 rows"),
+    (Some(5000), "Show up to 5,000 rows"),
+    (None, "Show all rows"),
 ];
 
 pub struct QueryResultTabState {
@@ -1647,7 +1646,7 @@ impl QueryTabState {
         QUERY_LIMIT_OPTIONS
             .iter()
             .find(|(limit, _)| *limit == self.row_limit)
-            .map_or("Limit 1,000", |(_, label)| *label)
+            .map_or("Custom display limit", |(_, label)| *label)
     }
 
     pub fn effective_record_history(&self, global_enabled: bool) -> bool {

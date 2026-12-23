@@ -29,6 +29,9 @@ use crate::views::table_grid::{
 };
 use crate::views::table_scroll::attach_table_hscroll_shim;
 
+const DISPLAY_LIMIT_HELP: &str =
+    "Controls how many rows TableBricks keeps per result. The database still runs the full query.";
+
 pub fn build_query_tab(
     s: &AppState,
     session: &SessionState,
@@ -82,11 +85,7 @@ fn build_action_bar(
     layer: &mut Vec<El>,
 ) -> El {
     let c = &k.c;
-    // Budget for the longest history and execution labels, including a selection.
     let width = width / k.text_scale().max(1.0);
-    let show_limit = width >= crate::state::WORKSPACE_MAIN_MIN_WIDTH;
-    let show_history = width >= 550.0;
-    let overflow = width < 700.0 || tab.actions_menu.is_open();
     let timer_font = k.ty.small.mono().features("'tnum'");
     let tab_recording = tab.effective_record_history(record_query_history);
     let (current_excluded, buffer_excluded) = if tab_recording {
@@ -103,6 +102,11 @@ fn build_action_bar(
     } else {
         "History On"
     };
+    // Leave room for Run selection and the longer history warnings.
+    let history_width = if current_excluded || buffer_excluded { 140.0 } else { 90.0 };
+    let show_limit = width >= 470.0;
+    let show_history = width >= 470.0 + history_width;
+    let overflow = width < 620.0 + history_width || tab.actions_menu.is_open();
 
     let mut bar = row()
         .key("query-action-bar")
@@ -211,7 +215,7 @@ fn build_action_bar(
     if !show_limit {
         menu = menu.separator();
         for &(limit, label) in QUERY_LIMIT_OPTIONS {
-            menu = menu.item(MenuItem::new(label).radio(tab.row_limit == limit)
+            menu = menu.item(MenuItem::new(label).radio(tab.row_limit == limit).help(DISPLAY_LIMIT_HELP)
                 .on_select(move |s: &mut AppState| s.set_active_query_row_limit(limit)));
         }
     }
@@ -244,7 +248,8 @@ fn build_action_bar(
 fn build_query_limit(tab: &QueryTabState, k: &Kit, layer: &mut Vec<El>) -> El {
     let limit_labels: Vec<&str> = QUERY_LIMIT_OPTIONS.iter().map(|(_, label)| *label).collect();
     Select::new(format!("query-limit-{}", tab.tab_id.get()), &limit_labels)
-        .label("Query row limit")
+        .label("Rows to display per result")
+        .help(DISPLAY_LIMIT_HELP)
         .appearance(SelectAppearance::Inline)
         .placement(Placement::BottomEnd)
         .current(Some(tab.row_limit_label()))
