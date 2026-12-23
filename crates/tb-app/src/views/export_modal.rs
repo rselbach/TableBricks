@@ -1,10 +1,10 @@
-use rune::{El, ScrollSpec, Tx, col, rich, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, col, rich, row, text};
 use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Field, Kit, SegmentedControl, TextInput};
 use tb_core::{ExportFormat, export_rows_for_engine};
 
 use crate::icons;
-use crate::state::{AppState, ExportModalState, OverlayState};
+use crate::state::{AppState, ExportModalState, ExportScope, OverlayState};
 
 pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
@@ -70,28 +70,57 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
         .fill(c.layer_01)
         .border(0.5, c.border_muted);
 
+    let count = modal.rows.len();
+    let (title, rows) = match modal.scope {
+        ExportScope::Page { offset } => {
+            let rows = match count {
+                0 => "0 rows".to_owned(),
+                1 => format!("Row {}", offset + 1),
+                _ => format!("Rows {}–{}", offset + 1, offset + count as i64),
+            };
+            ("Export current page", rows)
+        }
+        ExportScope::Query { total_rows_seen } => {
+            let rows = if total_rows_seen > count {
+                format!("{count} of {total_rows_seen} rows")
+            } else if count == 1 {
+                "1 row".to_owned()
+            } else {
+                format!("{count} rows")
+            };
+            ("Export loaded rows", rows)
+        }
+    };
+    let columns = modal.columns.len();
+    let unit = if columns == 1 { "column" } else { "columns" };
+    let mut summary = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            text(&modal.source_label)
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .w_full()
+                .truncate()
+                .help(&modal.source_label),
+        )
+        .child(
+            text(format!("{rows} · {columns} {unit}"))
+                .font(k.ty.ui_compact)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    if modal.excludes_staged_edits {
+        summary = summary.child(text("Excludes staged edits").font(k.ty.ui_medium).color(c.warning.fg));
+    }
+
     let mut body = col()
         .w_full()
         .px(20.0)
         .pb(18.0)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(format!(
-                        "{} rows · {} columns from {}",
-                        modal.rows.len(),
-                        modal.columns.len(),
-                        modal.source_label
-                    ))
-                    .font(k.ty.ui_compact)
-                    .color(c.text_muted),
-                )
-                .child(spacer())
-                .child(format_switch),
-        );
+        .child(row().w_full().center_y().gap(12.0).child(summary).child(format_switch));
 
     if modal.format == ExportFormat::SqlInsert {
         let target_input = TextInput::new(&modal.table_name)
@@ -101,18 +130,19 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
             .on_edit(AppState::export_table_name_mut)
             .build(k)
             .key("export-table-name");
-        body = body.child(Field::new().label("Target Table").control(target_input).build(k));
+        body = body.child(Field::new().label("Target Table").control(target_input).build(k).key("export-target"));
     }
 
+    let preview_label = if count > preview_count {
+        format!("Preview (first {preview_count} rows)")
+    } else {
+        "Preview".to_owned()
+    };
     body = body.child(
         col()
             .w_full()
             .gap(4.0)
-            .child(
-                text(format!("Preview (first {preview_count} rows)"))
-                    .font(k.ty.small_medium)
-                    .color(c.text_muted),
-            )
+            .child(text(preview_label).font(k.ty.small_medium).color(c.text_muted))
             .child(preview_box),
     );
 
@@ -145,7 +175,7 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
                 .key("export-save-btn"),
         );
 
-    Dialog::new("export-modal", "Export Data")
+    Dialog::new("export-modal", title)
         .open(true)
         .width(580.0)
         .fit()

@@ -526,7 +526,7 @@ fn table_footer_keeps_paging_and_export_reachable_without_scrolling() {
             let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
             assert_eq!(tab.page_size, 100);
             assert!(!tab.page_size_open);
-            click_button_by_label(&mut rt, "Export data");
+            click_button_by_label(&mut rt, "Export current page");
             settle_frames(&mut rt);
             assert!(matches!(rt.state.overlay, OverlayState::Export(_)));
         }
@@ -1423,6 +1423,69 @@ fn milestone4_visual_explain_renders_and_toggles_json() {
 }
 
 #[test]
+fn table_export_identifies_the_fetched_range_and_excludes_staged_values() {
+    let mut rt = sample_runtime(true);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.set_viewport((860.0, 560.0), 1.0);
+    apply_scene(&mut rt, "workspace-staged-edits-dark");
+    rt.update(|s, _| {
+        let tab = s.active_session_mut().and_then(SessionState::active_table_tab_mut).expect("table");
+        tab.object_name = "greendale_community_college_students_enrolled_in_spanish_101".to_owned();
+        let page = tab.page.as_mut().expect("page");
+        page.offset = 100;
+        page.total_rows_estimate = Some(108);
+        tab.offset = page.offset;
+    });
+    settle_frames(&mut rt);
+    click_button_by_label(&mut rt, "Export current page");
+    rt.frame(0.5);
+    assert!(has_text(&rt, "Export current page"));
+    assert!(has_text(&rt, "Rows 101–108 · 9 columns"));
+    let [x, _, width, _] = element_rect(&rt, "export-format-switch");
+    let [left, _, dialog_width, _] = element_rect(&rt, "export-modal-dialog");
+    assert!(x + width <= left + dialog_width);
+    let warning = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Excludes staged edits"))
+        .expect("staged warning").rect;
+    assert!(warning[0] + warning[2] <= x);
+    rt.update(|s, tx| s.copy_export_to_clipboard(tx));
+    let csv = clipboard.text().expect("CSV");
+    assert!(csv.contains("Troy Barnes"));
+    assert!(!csv.contains("T-Bone"));
+}
+
+#[test]
+fn query_export_reports_retained_rows_and_cannot_export_from_a_plan() {
+    let mut rt = editable_students_query();
+    rt.update(|s, _| {
+        s.set_active_query_row_limit(Some(1));
+        *s.active_query_editor_mut() = rune::TextEdit::new("SELECT * FROM students ORDER BY student_id");
+        assert!(s.run_active_query(true));
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab).is_some_and(|q| !q.running)
+    });
+    rt.update(|s, _| s.show_active_query_explain_tab());
+    settle_frames(&mut rt);
+    assert!(MenuContext::from_state(&rt.state).showing_plan);
+    rt.key(KeyEvent { key: Key::Command('e'), mods: Mods { cmd: true, ..Default::default() } });
+    settle_frames(&mut rt);
+    assert!(matches!(rt.state.overlay, OverlayState::None));
+    rt.update(|s, _| {
+        s.select_active_query_result_tab(0);
+        s.toggle_delete_row(RowKey::Existing(0));
+    });
+    settle_frames(&mut rt);
+    assert!(!MenuContext::from_state(&rt.state).showing_plan);
+    rt.key(KeyEvent { key: Key::Command('e'), mods: Mods { cmd: true, ..Default::default() } });
+    rt.frame(0.5);
+    assert!(has_text(&rt, "Export loaded rows"));
+    assert!(has_text(&rt, "1 of 2 rows · 3 columns"));
+    assert!(has_text(&rt, "Excludes staged edits"));
+    assert!(matches!(&rt.state.overlay, OverlayState::Export(m) if m.rows.len() == 1));
+}
+
+#[test]
 fn milestone4_export_modal_switches_formats_and_copies() {
     let mut rt = sample_runtime(false);
     apply_scene(&mut rt, "workspace-export-modal");
@@ -1430,6 +1493,7 @@ fn milestone4_export_modal_switches_formats_and_copies() {
 
     assert!(rt.find("export-modal-dialog").is_some());
     assert!(rt.find("export-table-name").is_some());
+    assert!(!has_text(&rt, "Excludes staged edits"));
 
     let (jx, jy) = rt.find("export-format-switch/segment1").expect("JSON segment");
     rt.pointer_down(jx, jy);

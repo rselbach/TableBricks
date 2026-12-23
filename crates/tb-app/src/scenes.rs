@@ -935,6 +935,8 @@ fn scene_workspace_export_modal(s: &mut AppState) {
     s.overlay = OverlayState::Export(Box::new(ExportModalState {
         engine: DbEngine::Postgres,
         source_label: "public.students".to_owned(),
+        scope: crate::state::ExportScope::Page { offset: page.offset },
+        excludes_staged_edits: false,
         schema: Some("public".to_owned()),
         table_name: rune::TextEdit::new("students"),
         columns: cols,

@@ -1982,8 +1982,7 @@ fn build_table_footer(
             IconButton::new(&icons::DOWNLOAD)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Mini)
-                .label("Export data")
-                .help("Export table page")
+                .help("Export current page")
                 .shortcut("mod+e")
                 .disabled(!can_export)
                 .on_press(|s: &mut AppState, tx: &mut Tx| {

@@ -660,6 +660,8 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Mini)
                     .icon(&icons::DOWNLOAD)
+                    .help("Export loaded rows")
+                    .shortcut("mod+e")
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.open_export_modal_for_active_tab(tx);
                     })

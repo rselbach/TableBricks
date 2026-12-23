@@ -70,6 +70,7 @@ pub const fn show_in_window_menu_bar() -> bool {
 pub struct MenuContext {
     pub appearance: ColorScheme,
     pub in_workspace: bool,
+    pub showing_plan: bool,
     pub can_edit_connection: bool,
     pub sidebar_open: bool,
     pub console_open: bool,
@@ -82,6 +83,7 @@ impl MenuContext {
         Self {
             appearance,
             in_workspace: false,
+            showing_plan: false,
             can_edit_connection: false,
             sidebar_open: false,
             console_open: false,
@@ -104,6 +106,7 @@ impl MenuContext {
         Self {
             appearance: s.appearance,
             in_workspace,
+            showing_plan: active.and_then(|s| s.active_query_tab()).is_some_and(|q| q.show_explain),
             can_edit_connection,
             sidebar_open,
             console_open,
@@ -940,7 +943,8 @@ fn app_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     ]
 }
 
-fn file_menu(platform: KeyPlatform) -> Vec<MenuNode> {
+fn file_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
+    let export = MenuNode::item("File/Export", "Export Loaded Rows…", Action::ExportData).in_menu("File");
     let mut items = vec![
         MenuNode::item("File/NewConnection", "New Connection…", Action::NewConnection)
             .in_menu("File")
@@ -955,9 +959,7 @@ fn file_menu(platform: KeyPlatform) -> Vec<MenuNode> {
         MenuNode::item("File/Save", "Save / Review Changes…", Action::SaveQuery)
             .in_menu("File")
             .with_action_shortcut(platform),
-        MenuNode::item("File/Export", "Export Data…", Action::ExportData)
-            .in_menu("File")
-            .with_action_shortcut(platform),
+        if ctx.showing_plan { export.enabled(false) } else { export.with_action_shortcut(platform) },
     ];
     if platform != KeyPlatform::Mac {
         items.push(MenuNode::sep().in_menu("File"));
@@ -1189,7 +1191,7 @@ fn help_menu(platform: KeyPlatform) -> Vec<MenuNode> {
 fn menu_specs_for(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     [
         app_menu(ctx, platform),
-        file_menu(platform),
+        file_menu(ctx, platform),
         edit_menu(platform),
         view_menu(ctx, platform),
         connection_menu(ctx, platform),
@@ -1205,7 +1207,7 @@ fn menu_specs_for(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
 pub(crate) fn menu_bar_entries(ctx: MenuContext, title: &str) -> Vec<MenuNode> {
     let platform = KeyPlatform::current();
     match title {
-        "File" => file_menu(platform),
+        "File" => file_menu(ctx, platform),
         "Edit" => edit_menu(platform),
         "View" => view_menu(ctx, platform),
         "Connection" => connection_menu(ctx, platform),
@@ -1660,6 +1662,7 @@ mod tests {
             MenuContext {
                 appearance: ColorScheme::Light,
                 in_workspace: false,
+                showing_plan: false,
                 can_edit_connection: false,
                 sidebar_open: false,
                 console_open: false,

@@ -504,10 +504,18 @@ pub struct SafetyConfirmModalState {
     pub pending: PendingProtectedAction,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ExportScope {
+    Page { offset: i64 },
+    Query { total_rows_seen: usize },
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportModalState {
     pub engine: DbEngine,
     pub source_label: String,
+    pub scope: ExportScope,
+    pub excludes_staged_edits: bool,
     pub schema: Option<String>,
     pub table_name: TextEdit,
     pub columns: Vec<ColumnMeta>,
@@ -6083,6 +6091,8 @@ impl AppState {
                 ExportModalState {
                     engine,
                     source_label: format!("{}.{}", t.schema, t.object_name),
+                    scope: ExportScope::Page { offset: page.offset },
+                    excludes_staged_edits: t.staged.has_changes(),
                     schema: Some(t.schema.clone()),
                     table_name: TextEdit::new(&t.object_name),
                     columns: page.columns.clone(),
@@ -6091,8 +6101,13 @@ impl AppState {
                 }
             }
             TabContent::Query(q) => {
-                let Some(res) = q.active_result_state() else {
-                    self.set_notice("Run a query with tabular results before exporting", false);
+                let Some(res) = q.active_result_if_visible() else {
+                    let message = if q.results.is_empty() {
+                        "Run a query with tabular results before exporting"
+                    } else {
+                        "Select a query result to export rows"
+                    };
+                    self.set_notice(message, false);
                     return true;
                 };
                 if !res.statement.is_tabular() {
@@ -6106,6 +6121,8 @@ impl AppState {
                 ExportModalState {
                     engine,
                     source_label: q.title.clone(),
+                    scope: ExportScope::Query { total_rows_seen: res.statement.total_rows_seen },
+                    excludes_staged_edits: res.staged.has_changes(),
                     schema,
                     table_name: TextEdit::new(&table_name),
                     columns: res.statement.columns.clone(),
