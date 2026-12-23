@@ -37,7 +37,11 @@ pub fn build(
     let mut inspector_state = session.inspector_pane;
     let split_width = s.split_width();
     let mut rail_w = window_w - split_width;
-    let inspector_open = session.inspector_visible(split_width);
+    let choosing_database = session.choosing_database();
+    let inspector_open = !choosing_database && session.inspector_visible(split_width);
+    if choosing_database {
+        sidebar_state.set_open(false);
+    }
     if !inspector_open {
         inspector_state.set_open(false);
     }
@@ -57,8 +61,6 @@ pub fn build(
     let split_inset = (cx.titlebar_inset() - rail_w).max(0.0);
     let console_open = session.console_visible(s.workspace_size[1]);
     let toolbar = build_toolbar(session, console_open, inspector_open, k);
-    let sidebar = build_sidebar(s, session, sidebar_state.width(), k, layer);
-    let inspector_pane = inspector::build(session, k);
     let review = match session.active_tab().map(|tab| &tab.content) {
         Some(TabContent::Table(tab)) if tab.diff_drawer_open => Some(staged_diff::build_drawer(s, session, tab, k)),
         Some(TabContent::Query(q)) => q.active_result_if_visible()
@@ -77,22 +79,26 @@ pub fn build(
         main = main.child(build_console_drawer(session, height, k));
     }
 
-    let split = SplitView::new(main)
-        .sidebar(
-            &sidebar_state,
-            move |s: &mut AppState| s.sidebar_pane_mut(sid),
-            sidebar,
-        )
-        .inspector(
-            &inspector_state,
-            move |s: &mut AppState| s.inspector_pane_mut(sid),
-            inspector_pane,
-        )
-        .on_inspector_width_change(move |s: &mut AppState, _| {
-            if let Some(session) = s.sessions.get_mut(&sid) {
-                session.inspector_resized(split_width);
-            }
-        })
+    let mut split = SplitView::new(main);
+    if !choosing_database {
+        split = split
+            .sidebar(
+                &sidebar_state,
+                move |s: &mut AppState| s.sidebar_pane_mut(sid),
+                build_sidebar(s, session, sidebar_state.width(), k, layer),
+            )
+            .inspector(
+                &inspector_state,
+                move |s: &mut AppState| s.inspector_pane_mut(sid),
+                inspector::build(session, k),
+            )
+            .on_inspector_width_change(move |s: &mut AppState, _| {
+                if let Some(session) = s.sessions.get_mut(&sid) {
+                    session.inspector_resized(split_width);
+                }
+            });
+    }
+    let split = split
         .toolbar(toolbar)
         .titlebar_inset(split_inset)
         .flat_main(true)
@@ -138,6 +144,7 @@ pub fn build(
 fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: bool, k: &Kit) -> Toolbar {
     let c = &k.c;
     let has_connected = session.status.as_connected().is_some();
+    let choosing_database = session.choosing_database();
     let supports_multi_db = session.profile.engine.supports_multi_database();
 
     let leading = row()
@@ -153,7 +160,7 @@ fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: boo
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Connection, tx))
                 .build(k),
         )
-        .child(
+        .children((!choosing_database).then(|| {
             IconButton::new(&icons::DATABASE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
@@ -163,9 +170,9 @@ fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: boo
                 .disabled(!has_connected || !supports_multi_db)
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.open_picker(PickerKind::Database, tx))
                 .build(k)
-                .key("toolbar-open-db"),
-        )
-        .child(
+                .key("toolbar-open-db")
+        }))
+        .children((!choosing_database).then(|| {
             Button::new("SQL")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
@@ -173,8 +180,8 @@ fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: boo
                 .shortcut("mod+t")
                 .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_query_tab(tx))
                 .build(k)
-                .key("toolbar-new-sql"),
-        );
+                .key("toolbar-new-sql")
+        }));
 
     let status_pill = build_status_pill(session, k);
 
@@ -229,7 +236,7 @@ fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: boo
                 })
                 .build(k),
         )
-        .child(
+        .children((!choosing_database).then(|| {
             IconButton::new(&icons::INSPECTOR)
                 .variant(if inspector_open {
                     IconButtonVariant::Ghost
@@ -243,8 +250,8 @@ fn build_toolbar(session: &SessionState, console_open: bool, inspector_open: boo
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     platform::dispatch_action(s, Action::ToggleInspector, tx);
                 })
-                .build(k),
-        )
+                .build(k)
+        }))
         .child(
             IconButton::new(&icons::SETTINGS)
                 .variant(IconButtonVariant::GhostMuted)
@@ -333,7 +340,7 @@ fn build_status_pill(session: &SessionState, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .fill(c.layer_02)
                 .border(0.5, c.border_base);
-            if session.profile.engine.supports_multi_database() {
+            if data.active_database.is_some() && session.profile.engine.supports_multi_database() {
                 pill = pill
                     .role("button")
                     .label(format!("{tag} {summary} — Switch database"))
@@ -479,75 +486,64 @@ fn build_sidebar(s: &AppState, session: &SessionState, width: f32, k: &Kit, laye
                 );
             }
             ConnectionState::Connected(data) => {
-                if data.active_database.is_none() {
-                    let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
-                    sb = sb.child(sidebar_message(
-                        &format!("No database selected, press {db_key} to select a database"),
-                        Some(("Open Database…".to_owned(), |s: &mut AppState, tx: &mut Tx| {
-                            s.open_picker(PickerKind::Database, tx);
-                        })),
-                        k,
-                    ));
+                let filtered = session.filtered_objects();
+                if filtered.is_empty() {
+                    sb = sb.child(sidebar_message("No tables or views in this schema", None, k));
                 } else {
-                    let filtered = session.filtered_objects();
-                    if filtered.is_empty() {
-                        sb = sb.child(sidebar_message("No tables or views in this schema", None, k));
-                    } else {
-                        for obj in filtered {
-                            sb = sb.child(build_object_item(session, data, obj, k));
-                        }
+                    for obj in filtered {
+                        sb = sb.child(build_object_item(session, data, obj, k));
                     }
-
-                    let schema_names: Vec<String> = session
-                        .visible_schemas()
-                        .into_iter()
-                        .map(|sc| sc.name.clone())
-                        .collect();
-                    let show_schema_select = session.profile.engine.uses_schemas() || schema_names.len() > 1;
-                    let count = session.filtered_objects().len();
-                    tab_footer = Some(if show_schema_select {
-                        let schema_refs: Vec<&str> = schema_names.iter().map(String::as_str).collect();
-                        let schema_select = Select::new("sidebar-schema", &schema_refs)
-                            .label("Schema")
-                            .appearance(SelectAppearance::Field)
-                            .fill()
-                            .current(data.active_schema.as_deref())
-                            .placeholder("schema")
-                            .open(session.schema_dropdown_open)
-                            .on_toggle(|s: &mut AppState| {
-                                if let Some(sess) = s.active_session_mut() {
-                                    sess.schema_dropdown_open = !sess.schema_dropdown_open;
-                                }
-                            })
-                            .on_close(|s: &mut AppState| {
-                                if let Some(sess) = s.active_session_mut() {
-                                    sess.schema_dropdown_open = false;
-                                }
-                            })
-                            .on_choose(|s: &mut AppState, val: &str, _| {
-                                s.select_schema(val.to_owned());
-                            })
-                            .build(k, layer);
-
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(el().grow(1.0).min_w(0.0).child(schema_select))
-                            .child(text(format!("{count}")).font(k.ty.small).color(c.text_faint))
-                    } else {
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(format!("{count} {}", if count == 1 { "object" } else { "objects" }))
-                                    .font(k.ty.small)
-                                    .color(c.text_faint),
-                            )
-                            .child(spacer())
-                    });
                 }
+
+                let schema_names: Vec<String> = session
+                    .visible_schemas()
+                    .into_iter()
+                    .map(|sc| sc.name.clone())
+                    .collect();
+                let show_schema_select = session.profile.engine.uses_schemas() || schema_names.len() > 1;
+                let count = session.filtered_objects().len();
+                tab_footer = Some(if show_schema_select {
+                    let schema_refs: Vec<&str> = schema_names.iter().map(String::as_str).collect();
+                    let schema_select = Select::new("sidebar-schema", &schema_refs)
+                        .label("Schema")
+                        .appearance(SelectAppearance::Field)
+                        .fill()
+                        .current(data.active_schema.as_deref())
+                        .placeholder("schema")
+                        .open(session.schema_dropdown_open)
+                        .on_toggle(|s: &mut AppState| {
+                            if let Some(sess) = s.active_session_mut() {
+                                sess.schema_dropdown_open = !sess.schema_dropdown_open;
+                            }
+                        })
+                        .on_close(|s: &mut AppState| {
+                            if let Some(sess) = s.active_session_mut() {
+                                sess.schema_dropdown_open = false;
+                            }
+                        })
+                        .on_choose(|s: &mut AppState, val: &str, _| {
+                            s.select_schema(val.to_owned());
+                        })
+                        .build(k, layer);
+
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().grow(1.0).min_w(0.0).child(schema_select))
+                        .child(text(format!("{count}")).font(k.ty.small).color(c.text_faint))
+                } else {
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("{count} {}", if count == 1 { "object" } else { "objects" }))
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        )
+                        .child(spacer())
+                });
             }
         },
         SidebarTab::Queries => {
@@ -1026,19 +1022,6 @@ fn build_stage(
 fn build_no_db_stage(data: &ConnectedData, k: &Kit) -> El {
     let c = &k.c;
     let db_key = platform::shortcut_label(Action::OpenDatabasePicker);
-    let mut quick_dbs = row().gap(8.0).flex_wrap().center();
-    for db in data.databases.iter().take(6) {
-        let name = db.name.clone();
-        quick_dbs = quick_dbs.child(
-            Button::new(&db.name)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::DATABASE)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| s.select_database(name.clone(), tx))
-                .build(k),
-        );
-    }
-
     col()
         .key("stage-no-db")
         .w_full()
@@ -1060,14 +1043,16 @@ fn build_no_db_stage(data: &ConnectedData, k: &Kit) -> El {
                 .color(c.text_base),
         )
         .child(
-            text(format!("Choose a database to inspect schemas and tables ({db_key})."))
+            text("Choose a database to browse tables and run queries.")
                 .font(k.ty.ui)
                 .color(c.text_muted),
         )
-        .child(empty_cta(&format!("Open Database ({db_key})"), k, true, |s, tx| {
-            s.open_picker(PickerKind::Database, tx);
-        }))
-        .child(quick_dbs)
+        .child(
+            empty_cta(&format!("Open Database ({db_key})"), k, true, |s, tx| {
+                s.open_picker(PickerKind::Database, tx);
+            })
+            .key("choose-database"),
+        )
 }
 
 fn build_console_drawer(session: &SessionState, container_h: f32, k: &Kit) -> El {

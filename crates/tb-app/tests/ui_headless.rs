@@ -73,6 +73,61 @@ fn launcher_renders_filters_and_opens_and_dismisses_connection_form() {
 }
 
 #[test]
+fn connected_workspace_focuses_on_one_database_chooser_until_open() {
+    let cluster = MockCluster::new(Duration::ZERO);
+    let mut rt = worker_runtime(&cluster);
+    let id = rt.state.connections[0].id;
+    rt.update(|s, tx| s.start_or_focus_connection(id, None, None, tx));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| rt.find("stage-no-db").is_some());
+    let workspace_controls = [
+        "toolbar-open-db",
+        "toolbar-new-sql",
+        "sidebar-search",
+        "inspector-pane-inner",
+        "workspace-console",
+    ];
+    for size in [(1280.0, 800.0), (860.0, 560.0)] {
+        rt.set_viewport(size, 1.0);
+        rt.frame(0.5);
+        settle_frames(&mut rt);
+        for key in workspace_controls {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        let elements = rt.elements();
+        let button = find_el_by_key(&elements, "choose-database");
+        assert!(button.visible[2] > 0.0 && button.visible[3] > 0.0);
+        assert!(!elements.iter().any(|e| {
+            e.label.as_deref().is_some_and(|label| label.contains("Switch database") || label == "greendale_idp_dev")
+        }));
+    }
+    rt.update(|s, tx| {
+        let menu = MenuContext::from_state(s);
+        assert!(menu.choosing_database && !menu.sidebar_open && !menu.inspector_open);
+        for action in [Action::NewQueryTab, Action::QuickJumpObject, Action::ToggleSidebar, Action::ToggleInspector] {
+            assert!(!dispatch_action(s, action, tx));
+        }
+    });
+    let (x, y) = rt.find("choose-database").expect("Open Database");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.5);
+    assert!(matches!(&rt.state.overlay, OverlayState::Picker(p) if p.kind == PickerKind::Database));
+    rt.key(KeyEvent::from(Key::Text("greendale".into())));
+    settle_frames(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    poll_until(&mut rt, Duration::from_secs(3), |rt| rt.find("stage-ready").is_some());
+    rt.set_viewport((1280.0, 800.0), 1.0);
+    rt.frame(0.5);
+    settle_frames(&mut rt);
+    assert_eq!(rt.state.sessions.len(), 1);
+    assert_eq!(rt.state.active_session().expect("session").current_database_name(), Some("greendale_idp_dev"));
+    assert!(rt.find("choose-database").is_none());
+    for key in workspace_controls {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+}
+
+#[test]
 fn workspace_database_picker_and_pane_toggles_work() {
     let mut rt = sample_runtime(false);
     rt.update(|s, _| {

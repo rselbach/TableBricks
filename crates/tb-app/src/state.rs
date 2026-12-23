@@ -2520,8 +2520,12 @@ impl SessionState {
         self.inspector_resized(split_width);
     }
 
+    pub(crate) fn choosing_database(&self) -> bool {
+        self.status.as_connected().is_some_and(|data| data.active_database.is_none())
+    }
+
     pub(crate) fn console_visible(&self, workspace_height: f32) -> bool {
-        self.console_open.unwrap_or(workspace_height >= 640.0)
+        self.console_open.unwrap_or(workspace_height >= 640.0 && !self.choosing_database())
     }
 
     pub fn console_max_height(container_h: f32) -> f32 {

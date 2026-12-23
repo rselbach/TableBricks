@@ -70,6 +70,7 @@ pub const fn show_in_window_menu_bar() -> bool {
 pub struct MenuContext {
     pub appearance: ColorScheme,
     pub in_workspace: bool,
+    pub choosing_database: bool,
     pub save_label: Option<&'static str>,
     pub showing_plan: bool,
     pub can_edit_connection: bool,
@@ -84,6 +85,7 @@ impl MenuContext {
         Self {
             appearance,
             in_workspace: false,
+            choosing_database: false,
             save_label: None,
             showing_plan: false,
             can_edit_connection: false,
@@ -98,9 +100,10 @@ impl MenuContext {
         let active = s.active_session();
         let in_workspace = active.is_some();
         let can_edit_connection = in_workspace || s.launcher_selected.is_some();
-        let sidebar_open = active.is_some_and(|sess| sess.sidebar_pane.is_open());
+        let choosing_database = active.is_some_and(|sess| sess.choosing_database());
+        let sidebar_open = !choosing_database && active.is_some_and(|sess| sess.sidebar_pane.is_open());
         let console_open = active.is_some_and(|sess| sess.console_visible(s.workspace_size[1]));
-        let inspector_open = active.is_some_and(|sess| sess.inspector_visible(s.split_width()));
+        let inspector_open = !choosing_database && active.is_some_and(|sess| sess.inspector_visible(s.split_width()));
         let can_check_updates = !matches!(
             s.update.snapshot.status,
             UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
@@ -108,6 +111,7 @@ impl MenuContext {
         Self {
             appearance: s.appearance,
             in_workspace,
+            choosing_database,
             save_label: active.and_then(|s| s.active_tab()).map(|tab| {
                 if tab.as_query().is_some() { "Save SQL Query" } else { "Review Changes…" }
             }),
@@ -364,6 +368,8 @@ pub fn menu_bar_mnemonic_for_key(ev: &KeyEvent) -> Option<usize> {
 
 pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     match action {
+        Action::NewQueryTab | Action::ToggleSidebar | Action::ToggleInspector | Action::QuickJumpObject
+            if s.active_session().is_some_and(|sess| sess.choosing_database()) => false,
         Action::DismissOverlay => {
             if s.menu_bar.open_menu.is_some() {
                 s.menu_bar.close_and_restore_focus(tx);
@@ -959,6 +965,7 @@ fn file_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
             .in_menu("File")
             .with_action_shortcut(platform),
         MenuNode::item("File/NewQuery", "New SQL Query", Action::NewQueryTab)
+            .enabled(!ctx.choosing_database)
             .in_menu("File")
             .with_action_shortcut(platform),
         MenuNode::sep().in_menu("File"),
@@ -1041,6 +1048,7 @@ fn edit_menu(platform: KeyPlatform) -> Vec<MenuNode> {
 fn view_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
     vec![
         MenuNode::item("View/ToggleSidebar", "Toggle Sidebar", Action::ToggleSidebar)
+            .enabled(!ctx.choosing_database)
             .in_menu("View")
             .with_action_shortcut(platform)
             .checked(ctx.in_workspace && ctx.sidebar_open),
@@ -1049,6 +1057,7 @@ fn view_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
             .with_action_shortcut(platform)
             .checked(ctx.in_workspace && ctx.console_open),
         MenuNode::item("View/ToggleInspector", "Toggle Inspector", Action::ToggleInspector)
+            .enabled(!ctx.choosing_database)
             .in_menu("View")
             .with_action_shortcut(platform)
             .checked(ctx.in_workspace && ctx.inspector_open),
@@ -1144,6 +1153,7 @@ fn go_menu(ctx: MenuContext, platform: KeyPlatform) -> Vec<MenuNode> {
             .in_menu("Go")
             .with_action_shortcut(platform),
         MenuNode::item("Go/JumpToTable", "Jump to Table…", Action::QuickJumpObject)
+            .enabled(!ctx.choosing_database)
             .in_menu("Go")
             .with_action_shortcut(platform),
         MenuNode::sep().in_menu("Go"),
@@ -1666,6 +1676,7 @@ mod tests {
             MenuContext {
                 appearance: ColorScheme::Light,
                 in_workspace: false,
+                choosing_database: false,
                 save_label: None,
                 showing_plan: false,
                 can_edit_connection: false,
