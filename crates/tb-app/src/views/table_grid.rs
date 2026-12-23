@@ -145,7 +145,7 @@ pub fn build_table_tab(
         TableViewMode::Structure => build_structure_view(s, tab, k, cx),
         TableViewMode::Indexes => build_indexes_view(s, tab, k, cx),
     };
-    let footer = build_table_footer(session, tab, k, layer);
+    let footer = build_table_footer(session, tab, k, cx, layer);
 
     let mut root = col()
         .key("table-tab-root")
@@ -1855,19 +1855,32 @@ fn build_indexes_view(s: &AppState, tab: &TableTabState, k: &Kit, cx: &Cx<AppSta
     attach_table_hscroll_shim(&format!("tb-idx-{}", tab.tab_id.get()), built, cx)
 }
 
-fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn build_table_footer(
+    session: &SessionState,
+    tab: &TableTabState,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
+) -> El {
     let c = &k.c;
 
+    let compact = cx.layout_size("workspace-main-inner").is_none_or(|size| size[0] < 360.0 * k.text_scale());
+    let gap = if compact { 4.0 } else { 8.0 };
     let view_switch = SegmentedControl::new(&["Data", "Structure", "Indexes"], Some(tab.view_mode.index()))
         .label("Table sub-view")
         .as_tabs()
-        .fit()
         .scrolls(false)
         .on_pick(|s: &mut AppState, idx, _| {
             s.set_active_tab_view_mode(TableViewMode::from_index(idx));
-        })
-        .build(k)
-        .key("table-view-switch");
+        });
+    let view_switch = if compact { view_switch.width(None) } else { view_switch.fit() };
+    let view_switch = view_switch.build(k).key("table-view-switch");
+    let views = row().gap(gap).center_y();
+    let mut views = if compact {
+        views.w_full().child(view_switch.grow(1.0).min_w(0.0))
+    } else {
+        views.child(view_switch)
+    };
 
     let readout = match tab.view_mode {
         TableViewMode::Data => format_page_readout(tab),
@@ -1881,18 +1894,9 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
             .map_or_else(|| "Loading indexes…".to_owned(), |st| format!("{} indexes", st.indexes.len())),
     };
 
-    let mut bar = row()
-        .key("table-footer")
-        .scroll_x()
-        .w_full()
-        .h(38.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .fill(c.layer_01)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(view_switch);
-
+    // Wrap the paging controls as one group. Only the readout may truncate.
+    let group_width = if tab.view_mode == TableViewMode::Data { 330.0 } else { 144.0 };
+    let mut bar = row().grow(1.0).flex_basis(group_width * k.text_scale()).min_w(0.0).gap(gap).center_y();
     if tab.view_mode == TableViewMode::Data {
         let can_edit = tab.can_edit_table(session.profile.safety).is_ok() && tab.columns().is_some();
         let can_delete = can_edit
@@ -1905,19 +1909,29 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
             });
         let can_export = tab.page.as_ref().is_some_and(|p| !p.columns.is_empty());
 
-        bar = bar
-            .child(
-                Button::new("Row")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Mini)
-                    .icon(&icons::PLUS)
-                    .disabled(!can_edit)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        s.insert_staged_row(tx);
-                    })
-                    .build(k)
-                    .key("table-insert-row-btn"),
-            )
+        let insert = |s: &mut AppState, tx: &mut Tx| {
+            s.insert_staged_row(tx);
+        };
+        let add_row = if compact {
+            IconButton::new(&icons::PLUS)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .label("Insert row")
+                .help("Insert row")
+                .disabled(!can_edit)
+                .on_press(insert)
+                .build(k)
+        } else {
+            Button::new("Row")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Mini)
+                .icon(&icons::PLUS)
+                .disabled(!can_edit)
+                .on_press(insert)
+                .build(k)
+        };
+        views = views
+            .child(add_row.key("table-insert-row-btn"))
             .child(
                 IconButton::new(&icons::TRASH)
                     .variant(IconButtonVariant::GhostMuted)
@@ -1928,32 +1942,41 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
                     .on_press(|s: &mut AppState| s.toggle_delete_selected_row())
                     .build(k)
                     .key("table-delete-row-btn"),
-            )
-            .child(
-                IconButton::new(&icons::DOWNLOAD)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Mini)
-                    .label("Export data")
-                    .help("Export table page")
-                    .shortcut("mod+e")
-                    .disabled(!can_export)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        s.open_export_modal_for_active_tab(tx);
-                    })
-                    .build(k)
-                    .key("table-export-btn"),
             );
+        bar = bar.child(
+            IconButton::new(&icons::DOWNLOAD)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Mini)
+                .label("Export data")
+                .help("Export table page")
+                .shortcut("mod+e")
+                .disabled(!can_export)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.open_export_modal_for_active_tab(tx);
+                })
+                .build(k)
+                .key("table-export-btn"),
+        );
     }
-
-    bar = bar.child(spacer());
 
     if (tab.view_mode == TableViewMode::Data && tab.page_loading)
         || (tab.view_mode != TableViewMode::Data && tab.structure_loading)
     {
-        bar = bar.child(Spinner::new().size(12.0).color(c.icon_muted).build(k));
+        bar = bar.child(Spinner::new().size(12.0).color(c.icon_muted).build(k).key("table-loading"));
     }
 
-    bar = bar.child(text(readout).font(k.ty.small).color(c.text_muted));
+    bar = bar
+        .child(
+            text(&readout)
+                .key("table-page-readout")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .help(readout),
+        )
+        .child(spacer());
 
     if tab.view_mode == TableViewMode::Data {
         let size_options = ["100 / page", "300 / page", "1000 / page"];
@@ -2003,7 +2026,8 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
                     .help("Previous page")
                     .disabled(!can_prev)
                     .on_press(|s: &mut AppState| s.paginate_active_tab(false))
-                    .build(k),
+                    .build(k)
+                    .key("table-previous-page"),
             )
             .child(
                 IconButton::new(&icons::CHEVRON_RIGHT)
@@ -2013,11 +2037,12 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
                     .help("Next page")
                     .disabled(!can_next)
                     .on_press(|s: &mut AppState| s.paginate_active_tab(true))
-                    .build(k),
+                    .build(k)
+                    .key("table-next-page"),
             );
     }
 
-    bar.child(
+    let bar = bar.child(
         IconButton::new(&icons::REFRESH)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
@@ -2025,8 +2050,22 @@ fn build_table_footer(session: &SessionState, tab: &TableTabState, k: &Kit, laye
             .help("Reload tab")
             .shortcut("mod+alt+r")
             .on_press(|s: &mut AppState| s.reload_active_tab())
-            .build(k),
-    )
+            .build(k)
+            .key("table-reload-btn"),
+    );
+
+    row()
+        .key("table-footer")
+        .w_full()
+        .flex_wrap()
+        .gaps(4.0, gap)
+        .px(if compact { 6.0 } else { 10.0 })
+        .py(5.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+        .child(views)
+        .child(bar)
 }
 
 fn format_page_readout(tab: &TableTabState) -> String {

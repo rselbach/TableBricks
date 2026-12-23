@@ -459,6 +459,81 @@ fn workspace_data_grid_row_selection_populates_typed_inspector() {
 }
 
 #[test]
+fn table_footer_keeps_paging_and_export_reachable_without_scrolling() {
+    for scene in ["workspace-data-grid-dark", "workspace-multi-session-dark"] {
+        for (width, height, reopen) in [
+            (1280.0, 800.0, false),
+            (1152.0, 720.0, false),
+            (860.0, 560.0, false),
+            (860.0, 560.0, true),
+        ] {
+            let mut rt = sample_runtime(true);
+            rt.set_viewport((width, height), 1.0);
+            apply_scene(&mut rt, scene);
+            rt.update(|s, _| {
+                let tab = s.active_session_mut().and_then(SessionState::active_table_tab_mut).expect("table");
+                tab.page_size = 1000;
+                tab.offset = 1000;
+                let page = tab.page.as_mut().expect("page");
+                page.offset = 1000;
+                page.has_more = true;
+                page.total_rows_estimate = Some(12_345_678);
+            });
+            settle_frames(&mut rt);
+            if reopen {
+                click_button_by_label(&mut rt, "Toggle inspector");
+                for _ in 0..36 {
+                    rt.frame(1.0 / 60.0);
+                }
+                rt.update(|_, tx| tx.focus("table-view-switch", true));
+                settle_frames(&mut rt);
+                for (key, mode) in [
+                    (Key::Right, TableViewMode::Structure),
+                    (Key::Right, TableViewMode::Indexes),
+                    (Key::Home, TableViewMode::Data),
+                ] {
+                    rt.key(KeyEvent::from(key));
+                    settle_frames(&mut rt);
+                    let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+                    assert_eq!(tab.view_mode, mode);
+                }
+            }
+            let [left, top, w, h] = element_rect(&rt, "table-footer");
+            assert!(left >= 0.0 && left + w <= width && top + h <= height);
+            for el in rt.elements().iter().filter(|e| !e.exiting && e.path.contains("table-footer") && e.label.is_some()) {
+                let [x, y, ew, eh] = el.rect;
+                assert!(ew > 0.0 && eh > 0.0 && x >= left && y >= top && x + ew <= left + w && y + eh <= top + h,
+                    "{scene} {width} {:?} {:?} outside {left},{top} {w}×{h}", el.label, el.rect);
+            }
+            let offset = |rt: &Runtime<AppState>| rt.state.active_session()
+                .and_then(SessionState::active_table_tab).expect("table").offset;
+            click_button_by_label(&mut rt, "Next page");
+            settle_frames(&mut rt);
+            assert_eq!(offset(&rt), 2000);
+            click_button_by_label(&mut rt, "Previous page");
+            settle_frames(&mut rt);
+            assert_eq!(offset(&rt), 1000);
+            let (x, y) = rt.find("table-page-size-trigger").expect("page size");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle_frames(&mut rt);
+            let option = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("100 / page"))
+                .expect("page size option").rect;
+            let (x, y) = (option[0] + option[2] / 2.0, option[1] + option[3] / 2.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle_frames(&mut rt);
+            let tab = rt.state.active_session().and_then(SessionState::active_table_tab).expect("table");
+            assert_eq!(tab.page_size, 100);
+            assert!(!tab.page_size_open);
+            click_button_by_label(&mut rt, "Export data");
+            settle_frames(&mut rt);
+            assert!(matches!(rt.state.overlay, OverlayState::Export(_)));
+        }
+    }
+}
+
+#[test]
 fn workspace_view_modes_switch_between_data_structure_and_indexes() {
     let mut rt = sample_runtime(false);
     apply_scene(&mut rt, "workspace-data-grid-light");
