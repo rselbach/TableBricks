@@ -97,8 +97,8 @@
             </div>
           </div>
 
-          <button type="button" class="shot-frame" data-zoom-target="hero-img" data-caption="TableBricks — Multi-session workspace" aria-label="Zoom TableBricks workspace screenshot">
-            <img id="hero-img" src="/shots/hero-light.jpg" alt="TableBricks workspace screenshot" width="1400" height="836" />
+          <button type="button" class="shot-frame" data-caption="TableBricks — Multi-session workspace" aria-label="Zoom TableBricks workspace screenshot">
+            <img id="hero-img" src="/shots/hero-light.jpg" alt="The students table with Troy Barnes selected, his row details on the right, and open connections on the left." width="1400" height="836" />
           </button>
         </div>
       </div>
@@ -116,8 +116,8 @@
     <section id="features" class="features">
       <div class="container features-grid">
         <figure class="shot-card">
-          <button type="button" class="shot-frame" data-src="/shots/diff.jpg" data-caption="Staged diffs — Review inline edits before committing" aria-label="Zoom Staged diffs screenshot">
-            <img src="/shots/diff.jpg" alt="TableBricks staged diffs" width="1400" height="875" loading="lazy" />
+          <button type="button" class="shot-frame" data-caption="Staged diffs — Review inline edits before committing" aria-label="Zoom Staged diffs screenshot">
+            <img src="/shots/diff.jpg" alt="The students table with an insertion, an edit, and a deletion staged for review in the diff below." width="1400" height="875" loading="lazy" />
           </button>
           <figcaption class="shot-caption">
             <span class="dot" style="background: var(--orange);"></span>
@@ -129,8 +129,8 @@
         </figure>
 
         <figure class="shot-card">
-          <button type="button" class="shot-frame" data-src="/shots/safety.jpg" data-caption="Production safety — Catch risky queries before they run" aria-label="Zoom Production safety screenshot">
-            <img src="/shots/safety.jpg" alt="TableBricks production safety check" width="1400" height="875" loading="lazy" />
+          <button type="button" class="shot-frame" data-caption="Production safety — Catch risky queries before they run" aria-label="Zoom Production safety screenshot">
+            <img src="/shots/safety.jpg" alt="A production warning asks for confirmation before running DELETE and UPDATE statements without WHERE clauses." width="1400" height="875" loading="lazy" />
           </button>
           <figcaption class="shot-caption">
             <span class="dot" style="background: var(--red);"></span>
@@ -142,8 +142,8 @@
         </figure>
 
         <figure class="shot-card">
-          <button type="button" class="shot-frame" data-src="/shots/sql.jpg" data-caption="SQL editor — Saved queries, history, and instant results" aria-label="Zoom SQL editor screenshot">
-            <img src="/shots/sql.jpg" alt="TableBricks SQL editor" width="1400" height="875" loading="lazy" />
+          <button type="button" class="shot-frame" data-caption="SQL editor — Saved queries, history, and instant results" aria-label="Zoom SQL editor screenshot">
+            <img src="/shots/sql.jpg" alt="A query joining students and study groups runs in the SQL editor, with query history on the left and a console below." width="1400" height="875" loading="lazy" />
           </button>
           <figcaption class="shot-caption">
             <span class="dot" style="background: var(--blue);"></span>
@@ -155,8 +155,8 @@
         </figure>
 
         <figure class="shot-card">
-          <button type="button" class="shot-frame" data-src="/shots/explain.jpg" data-caption="Query plans — Read EXPLAIN output at a glance" aria-label="Zoom Query plans screenshot">
-            <img src="/shots/explain.jpg" alt="TableBricks visual EXPLAIN query plan" width="1400" height="875" loading="lazy" />
+          <button type="button" class="shot-frame" data-caption="Query plans — Read EXPLAIN output at a glance" aria-label="Zoom Query plans screenshot">
+            <img src="/shots/explain.jpg" alt="A query plan tree shows a sort and a hash join, with a slow sequential scan of the students table highlighted." width="1400" height="875" loading="lazy" />
           </button>
           <figcaption class="shot-caption">
             <span class="dot" style="background: var(--yellow);"></span>
@@ -186,15 +186,15 @@
     </div>
   </footer>
 
-  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview" hidden>
+  <dialog id="lightbox" class="lightbox" aria-labelledby="lightbox-caption">
     <div class="lightbox-inner">
       <div class="lightbox-bar">
         <span id="lightbox-caption"></span>
-        <button type="button" id="lightbox-close" class="lightbox-close">Close (Esc)</button>
+        <button type="button" id="lightbox-close" class="lightbox-close" autofocus>Close (Esc)</button>
       </div>
-      <img id="lightbox-img" class="lightbox-img" src="" alt="Zoomed screenshot" />
+      <img id="lightbox-img" class="lightbox-img" alt="" />
     </div>
-  </div>
+  </dialog>
 
   <script src="/app.js" defer></script>
 </body>

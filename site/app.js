@@ -16,38 +16,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const lightboxImg = document.getElementById("lightbox-img");
   const lightboxCaption = document.getElementById("lightbox-caption");
   const lightboxClose = document.getElementById("lightbox-close");
-  let lastTrigger = null;
-
-  function openLightbox(src, caption, trigger) {
-    lastTrigger = trigger || null;
-    lightboxImg.src = src;
-    lightboxCaption.textContent = caption || "TableBricks";
-    lightbox.hidden = false;
-    lightboxClose.focus();
-  }
-
-  function closeLightbox() {
-    if (lightbox.hidden) return;
-    lightbox.hidden = true;
-    lightboxImg.src = "";
-    if (lastTrigger && typeof lastTrigger.focus === "function") {
-      lastTrigger.focus();
-    }
-  }
 
   document.querySelectorAll(".shot-frame").forEach((frame) => {
     frame.addEventListener("click", () => {
-      const targetId = frame.dataset.zoomTarget;
-      const src = targetId ? document.getElementById(targetId).src : frame.dataset.src;
-      openLightbox(src, frame.dataset.caption, frame);
+      const screenshot = frame.querySelector("img");
+      lightboxImg.src = screenshot.src;
+      lightboxImg.alt = screenshot.alt;
+      lightboxCaption.textContent = frame.dataset.caption;
+      // Some browsers don't focus buttons on pointer clicks. Give the dialog a return target.
+      frame.focus({ preventScroll: true });
+      lightbox.showModal();
     });
   });
 
-  lightboxClose.addEventListener("click", closeLightbox);
+  lightboxClose.addEventListener("click", () => lightbox.close());
   lightbox.addEventListener("click", (e) => {
-    if (e.target === lightbox) closeLightbox();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeLightbox();
+    if (e.target === lightbox) lightbox.close();
   });
 });
