@@ -857,6 +857,46 @@ fn sql_workbench_opens_formats_and_saves_query() {
 }
 
 #[test]
+fn query_save_waits_for_the_worker_and_keeps_newer_edits_dirty() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-connected-dark");
+    rt.state.worker = WorkerBridge::spawn_with_connector(MockCluster::new(Duration::ZERO).connector());
+    rt.update(|s, tx| s.open_new_query_tab(tx));
+    settle_frames(&mut rt);
+    for (first_save, sql, next) in [(true, "SELECT 1", "SELECT 2"), (false, "SELECT 2", "SELECT 3")] {
+        rt.poll = None;
+        rt.update(|s, _| s.active_query_editor_mut().text = sql.into());
+        settle_frames(&mut rt);
+        click_button_by_label(&mut rt, "Save •");
+        settle_frames(&mut rt);
+        if first_save {
+            click_button_by_label(&mut rt, "Save Query");
+            settle_frames(&mut rt);
+        }
+        assert!(matches!(rt.state.overlay, OverlayState::None));
+        assert!(rt.state.status_notice.is_none());
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("query-save-btn")
+            && e.label.as_deref() == Some("Saving…") && e.disabled));
+        assert_query_controls_fit(&rt);
+        rt.update(|s, _| s.active_query_editor_mut().text = next.into());
+        rt.poll = Some(AppState::poll);
+        poll_until(&mut rt, Duration::from_secs(3), |rt| {
+            rt.elements().iter().any(|e| e.key.as_deref() == Some("query-save-btn")
+                && e.label.as_deref() == Some("Save •") && !e.disabled)
+        });
+        let session = rt.state.active_session().expect("session");
+        let tab = session.active_query_tab().expect("query");
+        assert_eq!(tab.saved_snapshot, sql);
+        assert_eq!(tab.editor.text, next);
+        assert!(tab.is_dirty());
+        assert_eq!(session.saved_queries.len(), 1);
+        assert_eq!(session.saved_queries[0].sql, sql);
+        assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.message.contains("earlier version")));
+        rt.update(|s, _| s.dismiss_status_notice());
+    }
+}
+
+#[test]
 fn sql_workbench_switches_multi_results_and_populates_inspector() {
     let mut rt = sample_runtime(true);
     apply_scene(&mut rt, "workspace-sql-editor-dark");

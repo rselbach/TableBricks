@@ -658,6 +658,8 @@ fn build_query_overview_body(tab: &QueryTabState, k: &Kit) -> El {
     let (line, col_num) = tab.cursor_line_col();
     let status = if tab.running {
         if tab.cancelling { "Cancelling" } else { "Running" }
+    } else if tab.saving {
+        "Saving…"
     } else if tab.batch_cancelled {
         "Cancelled"
     } else if tab.saved_query_id.is_some() {

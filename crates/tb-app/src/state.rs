@@ -2079,7 +2079,7 @@ impl WorkspaceTab {
         match &self.content {
             TabContent::Table(t) => t.page_loading || t.structure_loading || t.committing,
             TabContent::Query(q) => {
-                q.running || q.explain_loading || q.results.iter().any(|r| r.committing || r.refreshing)
+                q.running || q.saving || q.explain_loading || q.results.iter().any(|r| r.committing || r.refreshing)
             }
         }
     }
@@ -7937,7 +7937,7 @@ impl AppState {
                     return;
                 }
                 let mut origin_conn_id = None;
-                let mut saved_name = None;
+                let mut saved_notice = None;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     origin_conn_id = Some(session.profile.id);
                     session.saved_queries = saved_queries.clone();
@@ -7947,7 +7947,11 @@ impl AppState {
                         tab.saved_query_id = Some(saved_q.id);
                         tab.title = saved_q.name;
                         tab.saved_snapshot = saved_q.sql;
-                        saved_name = Some(tab.title.clone());
+                        saved_notice = Some(if tab.is_dirty() {
+                            format!("Saved an earlier version of \"{}\"", tab.title)
+                        } else {
+                            format!("Saved query \"{}\"", tab.title)
+                        });
                     }
                 }
                 if let Some(conn_id) = origin_conn_id {
@@ -7971,9 +7975,9 @@ impl AppState {
                         }
                     }
                 }
-                if let Some(name) = saved_name {
+                if let Some(message) = saved_notice {
                     self.sync_window_title(tx);
-                    self.set_notice(format!("Saved query \"{name}\""), false);
+                    self.set_notice(message, false);
                     if matching_dialog && let OverlayState::SaveQuery(m) = std::mem::take(&mut self.overlay)
                         && let Some(request) = m.close
                     {

@@ -156,7 +156,7 @@ fn build_action_bar(
     if show_limit {
         bar = bar.child(build_query_limit(tab, k, layer));
     }
-    let save_label = if tab.is_dirty() { "Save •" } else { "Save" };
+    let save_label = if tab.saving { "Saving…" } else if tab.is_dirty() { "Save •" } else { "Save" };
     let mut menu = Menu::new("query-more")
         .label("More query actions")
         .placement(Placement::BottomEnd)
@@ -181,6 +181,7 @@ fn build_action_bar(
             continue;
         }
         let disabled = (tab.running && action != Action::SaveQuery)
+            || (tab.saving && action == Action::SaveQuery)
             || (tab.explain_loading && action == Action::ExplainQuery);
         let dispatch = move |s: &mut AppState, tx: &mut Tx| {
             if action == Action::SaveQuery {
