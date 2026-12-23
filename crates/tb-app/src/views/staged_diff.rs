@@ -64,7 +64,7 @@ pub fn build_drawer_for_query_result(
         })
         .unwrap_or_default();
     let can_commit = res.staged.has_changes()
-        && !res.committing
+        && session.check_grid_ready().is_ok()
         && res.can_edit_target(engine, session.profile.safety).is_ok()
         && session.profile.safety != SafetyPolicy::ReadOnly;
     build_drawer_inner(

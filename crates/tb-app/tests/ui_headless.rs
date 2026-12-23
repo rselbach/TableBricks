@@ -10911,8 +10911,7 @@ fn overlapping_fks_on_same_target_disambiguate_source_columns() {
     assert!(has_text(&rt, "rooms (school, work_room → school, room)"));
 }
 
-#[test]
-fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh() {
+fn editable_students_query() -> Runtime<AppState> {
     let mut profile = ConnectionProfile::new_sqlite("Greendale SQLite", ":memory:");
     profile.safety = SafetyPolicy::Unrestricted;
     let conn_id = profile.id;
@@ -10985,6 +10984,110 @@ fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh
     }
     rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
     settle_frames(&mut rt);
+    rt
+}
+
+#[test]
+fn pending_rerun_keeps_previous_rows_read_only_until_worker_completion() {
+    let mut rt = editable_students_query();
+    // Hold delivery of the real SQLite worker response without relying on a slow query.
+    rt.poll = None;
+    rt.update(|s, _| {
+        s.active_query_editor_mut().text = "SELECT COUNT(*) AS total FROM students".into();
+        assert!(s.run_active_query(true));
+    });
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, "Running · previous results"));
+    assert!(rt.find("inspector/edit/1").is_none());
+    for key in ["query-insert-row-btn", "query-delete-row-btn"] {
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(key) && e.disabled), "{key}");
+    }
+    let nickname = find_el_by_path_suffix(&rt.elements(), "/r-0/c-2").expect("nickname").rect;
+    right_click(&mut rt, nickname[0] + 8.0, nickname[1] + 8.0);
+    for label in ["Edit Cell", "Set Cell to NULL", "Insert New Row", "Delete Row"] {
+        assert!(rt.elements().iter().any(|e| e.label.as_deref() == Some(label) && e.disabled), "{label}");
+    }
+    click_menu_item(&mut rt, "Copy Row as JSON");
+    rt.update(|s, tx| {
+        assert!(!s.begin_cell_edit(RowKey::Existing(0), 1, tx));
+        assert!(!s.insert_staged_row(tx));
+        s.stage_cell_null(RowKey::Existing(0), 2);
+        s.toggle_delete_selected_row();
+        let q = s.active_session().and_then(SessionState::active_query_tab).expect("query");
+        assert!(q.running && !q.has_staged_changes() && !q.is_committing());
+        assert_eq!(q.results[2].statement.rows[0][1], CellValue::Text("Troy Barnes".into()));
+    });
+    rt.poll = Some(AppState::poll);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab).is_some_and(|q| !q.running)
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("query-previous-results").is_none());
+    let q = rt.state.active_session().and_then(SessionState::active_query_tab).expect("query");
+    assert_eq!(q.results.len(), 1);
+    assert_eq!(q.results[0].statement.columns[0].name, "total");
+}
+
+#[test]
+fn rerun_cannot_commit_or_replace_a_late_edit_in_another_result() {
+    let mut rt = editable_students_query();
+    rt.update(|s, _| {
+        s.active_query_editor_mut().text = "SELECT COUNT(*) FROM students".into();
+        assert!(s.run_active_query(true));
+        let q = s.active_session_mut().and_then(SessionState::active_query_tab_mut).expect("query");
+        let res = &mut q.results[2];
+        res.staged.toggle_delete_row(0, &res.statement.rows[0]);
+        s.commit_staged_changes();
+        assert!(!s.active_session().and_then(SessionState::active_query_tab).expect("query").is_committing());
+        s.select_active_query_result_tab(1);
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab).is_some_and(|q| !q.running)
+    });
+    let q = rt.state.active_session().and_then(SessionState::active_query_tab).expect("query");
+    assert!(q.results[2].staged.is_row_deleted(0));
+    assert!(q.batch_error.as_deref().is_some_and(|e| e.contains("preserve edits")));
+}
+
+#[test]
+fn cancelling_a_rerun_restores_editing_on_previous_rows() {
+    let mut rt = editable_students_query();
+    rt.update(|s, _| {
+        s.active_query_editor_mut().text = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000000) SELECT sum(i) FROM n".into();
+        assert!(s.run_active_query(true));
+        assert!(s.cancel_active_query());
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state.active_session().and_then(SessionState::active_query_tab).is_some_and(|q| !q.running)
+    });
+    settle_frames(&mut rt);
+    assert!(has_text(&rt, "Cancelled · previous results"));
+    assert!(rt.find("inspector/edit/1").is_some());
+    rt.update(|s, tx| assert!(s.begin_cell_edit(RowKey::Existing(0), 1, tx)));
+}
+
+#[test]
+fn rerun_preserves_inline_edits_and_reports_failures_above_retained_results() {
+    let mut rt = editable_students_query();
+    rt.update(|s, tx| {
+        assert!(s.begin_cell_edit(RowKey::Existing(0), 1, tx));
+        s.inline_cell_edit_mut().text = "Troy Barnes Jr.".into();
+        s.run_active_query(true);
+        assert_eq!(s.inline_cell_edit_mut().text, "Troy Barnes Jr.");
+        s.cancel_inline_cell_edit();
+        let session = s.active_session_mut().expect("session");
+        session.profile.safety = SafetyPolicy::ReadOnly;
+        s.active_query_editor_mut().text = "DELETE FROM students".into();
+        s.run_active_query(true);
+    });
+    settle_frames(&mut rt);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Previous results · Blocked by"))));
+    assert!(rt.find("r-0").is_some());
+}
+
+#[test]
+fn query_results_pane_supports_inline_edit_insert_delete_diff_commit_and_refresh() {
+    let mut rt = editable_students_query();
     assert!(rt.find("inspector/edit/1").is_some(), "real column should be editable in inspector");
     assert!(
         rt.find("inspector/edit/3").is_none(),

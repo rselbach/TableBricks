@@ -121,8 +121,9 @@ pub fn build(session: &SessionState, k: &Kit) -> El {
                         .unwrap_or_else(|| disp.clone())
                 })
                 .collect();
+            let ready = session.check_grid_ready().is_ok();
             let editable_cols: Vec<bool> = (0..col_len)
-                .map(|ci| res.can_edit_cell(engine, safety, rk, ci).is_ok())
+                .map(|ci| ready && res.can_edit_cell(engine, safety, rk, ci).is_ok())
                 .collect();
             match rk {
                 RowKey::Draft(id) => {

@@ -420,8 +420,29 @@ fn build_results_pane(
         .grow(1.0)
         .min_h(0.0)
         .fill(c.bg_base)
-        .child(header)
-        .child(body);
+        .child(header);
+
+    if !tab.show_explain && !tab.results.is_empty() {
+        let status = if tab.running {
+            let action = if tab.cancelling { "Cancelling" } else { "Running" };
+            Some((format!("{action} · previous results"), c.text_accent, c.layer_01))
+        } else if let Some(error) = &tab.batch_error {
+            if tab.batch_cancelled {
+                Some(("Cancelled · previous results".to_owned(), c.warning.fg, c.warning.bg))
+            } else {
+                Some((format!("Previous results · {error}"), c.danger.fg, c.danger.bg))
+            }
+        } else {
+            None
+        };
+        if let Some((message, fg, bg)) = status {
+            pane = pane.child(
+                row().key("query-previous-results").w_full().px(10.0).py(5.0).fill(bg)
+                    .child(text(&message).font(k.ty.ui_compact).color(fg).shrink().truncate().help(message)),
+            );
+        }
+    }
+    pane = pane.child(body);
 
     if !tab.show_explain
         && let Some(res) = tab.active_result_state()
@@ -554,7 +575,7 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
     }
 
     let mut summary_row = row().gap(8.0).center_y();
-    if tab.batch_cancelled {
+    if tab.batch_cancelled && tab.batch_error.is_none() {
         summary_row = summary_row.child(pill_badge(
             "query/cancelled-badge",
             "Cancelled",
@@ -573,11 +594,11 @@ fn build_results_header(session: &SessionState, tab: &QueryTabState, k: &Kit) ->
         if res.statement.is_tabular() && res.statement.error.is_none() && res.edit_target().is_some() {
             let engine = session.profile.engine;
             let safety = session.profile.safety;
-            let can_insert = !res.committing
+            let can_insert = session.check_grid_ready().is_ok()
                 && res
                     .can_edit_target(engine, safety)
                     .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
-            let can_delete = !res.committing
+            let can_delete = session.check_grid_ready().is_ok()
                 && res.can_edit_target(engine, safety).is_ok()
                 && res.selection.row().is_some_and(|rk| match rk {
                     RowKey::Draft(_) => true,
@@ -744,7 +765,7 @@ fn build_result_grid(
     }
 
     let visible_columns = table.visible_columns(s);
-    let can_insert = !res.committing
+    let can_insert = session.check_grid_ready().is_ok()
         && res
             .can_edit_target(session.profile.engine, session.profile.safety)
             .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
@@ -1088,6 +1109,7 @@ fn build_result_grid(
         context_menu("query-space-ctx", grid_host, Some(press))
             .item(
                 MenuItem::new("Refresh")
+                    .disabled(tab.running)
                     .icon(&icons::REFRESH)
                     .on_select(|s: &mut AppState| s.refresh_active_query_result()),
             )
@@ -1121,10 +1143,11 @@ fn build_query_row_context_menu(
     let engine = session.profile.engine;
     let safety = session.profile.safety;
     let col_count = res.statement.columns.len();
-    let can_insert = res
+    let ready = session.check_grid_ready().is_ok();
+    let can_insert = ready && res
         .can_edit_target(engine, safety)
         .is_ok_and(|t| t.column_sources.iter().any(Option::is_some));
-    let delete_allowed = match row_key {
+    let delete_allowed = ready && match row_key {
         RowKey::Draft(_) => res.can_edit_target(engine, safety).is_ok(),
         RowKey::Existing(idx) => {
             (res.staged.is_row_deleted(idx) && res.can_edit_target(engine, safety).is_ok())
@@ -1141,7 +1164,7 @@ fn build_query_row_context_menu(
     let mut menu = context_menu("query-row-ctx", grid_host, Some(press));
     if let Some(col) = res.selection.column_for(row_key) {
         let nullable = res.edit_target().and_then(|t| t.source_column(col)).is_some_and(|c| c.nullable);
-        let editable = res.can_edit_cell(engine, safety, row_key, col).is_ok();
+        let editable = ready && res.can_edit_cell(engine, safety, row_key, col).is_ok();
         menu = table_grid::cell_menu_items(menu, res, row_key, col, editable, nullable);
     }
 
@@ -1228,6 +1251,7 @@ fn build_query_row_context_menu(
         .separator()
         .item(
             MenuItem::new("Refresh")
+                .disabled(!ready)
                 .icon(&icons::REFRESH)
                 .on_select(|s: &mut AppState| s.refresh_active_query_result()),
         )

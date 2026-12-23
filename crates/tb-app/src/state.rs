@@ -1721,6 +1721,65 @@ impl QueryTabState {
             .position(|r| r.staged.has_changes() || r.committing)
     }
 
+    fn check_rerun(&mut self, engine: DbEngine) -> Result<(), &'static str> {
+        if let Some(idx) = self.results.iter().position(|r| r.editing_cell.is_some()) {
+            self.active_result = idx;
+            self.show_explain = false;
+            return Err("Finish or cancel the cell edit before re-running query");
+        }
+        if let Some(idx) = self.first_dirty_result_idx() {
+            self.active_result = idx;
+            self.show_explain = false;
+            self.results[idx].rebuild_diff_state(engine);
+            self.results[idx].diff_drawer_open = true;
+            return Err("Commit or discard staged changes before re-running query");
+        }
+        Ok(())
+    }
+
+    fn finish_query(&mut self, result: Result<QueryBatchResult, tb_core::DbError>) {
+        self.running = false;
+        self.cancelling = false;
+        self.active_req_id = None;
+        let batch = match result {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.batch_cancelled = matches!(err, tb_core::DbError::Cancelled);
+                // SessionDisconnected owns the recovery UI, including for background tabs.
+                self.batch_error = (!matches!(err, tb_core::DbError::Disconnected)).then(|| err.to_string());
+                return;
+            }
+        };
+        self.elapsed_ms = batch.total_elapsed_ms;
+        self.total_duration_ms = Some(batch.total_elapsed_ms);
+        self.batch_cancelled = batch.cancelled;
+        // A cancelled statement can arrive as an error-only batch. Keep completed statements
+        // from a partial run, but don't replace previous rows with just a cancellation.
+        if batch.cancelled && batch.results.iter().all(|r| r.error.is_some()) {
+            self.batch_error = Some("Query cancelled".to_owned());
+            return;
+        }
+        if self.first_dirty_result_idx().is_some() || self.results.iter().any(|r| r.editing_cell.is_some()) {
+            self.batch_cancelled = false;
+            let message = if batch.cancelled {
+                "Query cancelled. Partial results hidden to preserve edits."
+            } else {
+                "New results hidden to preserve edits."
+            };
+            self.batch_error = Some(message.to_owned());
+            return;
+        }
+        self.batch_error = None;
+        self.replace_results(batch.results);
+        if self.results.len() == 1
+            && let Some(plan) = ExplainPlan::try_extract_from_result(&self.results[0].statement)
+        {
+            self.explain_plan = Some(plan);
+            self.explain_error = None;
+            self.show_explain = true;
+        }
+    }
+
     pub fn replace_results(&mut self, statements: Vec<QueryStatementResult>) {
         self.result_gen = self.result_gen.wrapping_add(1);
         let tab_id = self.tab_id;
@@ -2154,9 +2213,10 @@ impl SessionState {
         self.first_dirty_table_tab_id().is_some()
     }
 
-    fn check_grid_ready(&self) -> Result<(), &'static str> {
+    pub(crate) fn check_grid_ready(&self) -> Result<(), &'static str> {
         let committing = match self.active_tab().map(|tab| &tab.content) {
             Some(TabContent::Table(tab)) => tab.committing,
+            Some(TabContent::Query(q)) if q.running => return Err("Previous results are read-only while the query runs"),
             Some(TabContent::Query(q)) => q.active_result_if_visible().is_some_and(|res| res.committing),
             None => false,
         };
@@ -5538,6 +5598,7 @@ impl AppState {
                         None
                     }
                 }
+                TabContent::Query(q) if q.running => return,
                 TabContent::Query(q) => {
                     let Some(res) = q.active_result_if_visible_mut() else {
                         return;
@@ -5621,6 +5682,7 @@ impl AppState {
                         tab.commit_error = None;
                         Some((tab_id, connect_req_id, batch))
                     }
+                    TabContent::Query(q) if q.running => return,
                     TabContent::Query(q) => {
                         let Some(res) = q.active_result_if_visible_mut() else {
                             return;
@@ -6142,17 +6204,12 @@ impl AppState {
             if tab.running {
                 return true;
             }
-            if let Some(dirty_idx) = tab.first_dirty_result_idx() {
-                tab.active_result = dirty_idx;
-                tab.show_explain = false;
-                if let Some(res) = tab.results.get_mut(dirty_idx) {
-                    res.rebuild_diff_state(engine);
-                    res.diff_drawer_open = true;
-                }
-                self.set_notice("Commit or discard staged changes before re-running query", true);
+            if let Err(reason) = tab.check_rerun(engine) {
+                self.set_notice(reason, true);
                 return true;
             }
             if !is_connected {
+                tab.batch_cancelled = false;
                 tab.batch_error = Some("Database is not connected. Reconnect before running queries.".to_owned());
                 tab.show_explain = false;
                 return true;
@@ -6218,7 +6275,6 @@ impl AppState {
                     tab.show_explain = false;
                     tab.batch_cancelled = false;
                     tab.batch_error = Some(format!("Blocked by {}: {reason}", policy.label()));
-                    tab.results.clear();
                 }
                 self.set_notice(reason, true);
             }
@@ -6495,6 +6551,14 @@ impl AppState {
             let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut) else {
                 return;
             };
+            // A safety confirmation may have deferred dispatch.
+            if tab.running {
+                return;
+            }
+            if let Err(reason) = tab.check_rerun(engine) {
+                self.set_notice(reason, true);
+                return;
+            }
             let record_history = tab.effective_record_history(global_record_history);
             tab.running = true;
             tab.cancelling = false;
@@ -7773,40 +7837,7 @@ impl AppState {
                     if let Some(tab) = session.tab_mut(tab_id).and_then(WorkspaceTab::as_query_mut)
                         && tab.active_req_id == Some(req_id)
                     {
-                        tab.running = false;
-                        tab.cancelling = false;
-                        tab.active_req_id = None;
-                        match result {
-                            Ok(batch) => {
-                                tab.result_gen = tab.result_gen.wrapping_add(1);
-                                let BatchOutcomes {
-                                    results,
-                                    total_duration_ms,
-                                    cancelled,
-                                    error_msg,
-                                } = unpack_batch(tab_id, tab.result_gen, batch);
-                                tab.elapsed_ms = total_duration_ms;
-                                tab.total_duration_ms = Some(total_duration_ms);
-                                tab.batch_cancelled = cancelled;
-                                tab.batch_error = error_msg;
-                                let detected_explain = (results.len() == 1)
-                                    .then(|| ExplainPlan::try_extract_from_result(&results[0].statement))
-                                    .flatten();
-                                tab.results = results;
-                                tab.active_result = 0;
-                                if let Some(plan) = detected_explain {
-                                    tab.explain_plan = Some(plan);
-                                    tab.explain_error = None;
-                                    tab.show_explain = true;
-                                }
-                            }
-                            Err(err) => {
-                                tab.batch_cancelled = matches!(err, tb_core::DbError::Cancelled);
-                                if !matches!(err, tb_core::DbError::Disconnected) {
-                                    tab.batch_error = Some(err.to_string());
-                                }
-                            }
-                        }
+                        tab.finish_query(result);
                     }
                     session.profile.id
                 };
@@ -8858,33 +8889,6 @@ fn append_logs(entries: &mut Vec<ConsoleLogEntry>, logs: Vec<ExecutedSql>) {
     }
 }
 
-struct BatchOutcomes {
-    results: Vec<QueryResultTabState>,
-    total_duration_ms: u64,
-    cancelled: bool,
-    error_msg: Option<String>,
-}
-
-fn unpack_batch(tab_id: TabId, result_gen: u64, batch: QueryBatchResult) -> BatchOutcomes {
-    let results = batch
-        .results
-        .into_iter()
-        .enumerate()
-        .map(|(idx, statement)| QueryResultTabState::new(tab_id, result_gen, idx, statement))
-        .collect();
-    let error_msg = if batch.cancelled {
-        Some("Query cancelled".to_owned())
-    } else {
-        None
-    };
-    BatchOutcomes {
-        results,
-        total_duration_ms: batch.total_elapsed_ms,
-        cancelled: batch.cancelled,
-        error_msg,
-    }
-}
-
 fn statements_for_all(
     text: &str,
     engine: DbEngine,
@@ -8955,6 +8959,44 @@ fn connection_matches_search(c: &ConnectionProfile, query_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rerun_keeps_previous_rows_on_failure_or_cancellation_but_shows_partial_results() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-sql-editor-dark")
+            else { panic!("missing SQL scene") };
+        scene(&mut s);
+        let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) else { panic!("query") };
+        let previous = q.results[0].table_key.clone();
+        let completed = q.results[1].statement.clone();
+        let batch = |results, cancelled| Ok(QueryBatchResult { results, cancelled, total_elapsed_ms: 5 });
+        q.running = true;
+        q.finish_query(Err(tb_core::DbError::InvalidInput("Missing parameter".into())));
+        assert!(q.batch_error.as_deref().is_some_and(|e| e.contains("Missing parameter")));
+        assert_eq!(q.results[0].table_key, previous);
+        assert!(!q.running);
+
+        q.finish_query(Err(tb_core::DbError::Disconnected));
+        assert!(q.batch_error.is_none());
+        assert_eq!(q.results[0].table_key, previous);
+
+        let mut cancelled = completed.clone();
+        cancelled.error = Some("Query cancelled".into());
+        for outcome in [Err(tb_core::DbError::Cancelled), batch(vec![], true), batch(vec![cancelled.clone()], true)] {
+            q.finish_query(outcome);
+            assert!(q.batch_cancelled && q.batch_error.is_some());
+            assert_eq!(q.results[0].table_key, previous);
+        }
+        let first = &mut q.results[0];
+        first.staged.toggle_delete_row(0, &first.statement.rows[0]);
+        q.finish_query(batch(vec![completed.clone(), cancelled.clone()], true));
+        assert!(!q.batch_cancelled && q.batch_error.as_deref().is_some_and(|e| e.contains("preserve edits")));
+        assert!(q.results[0].staged.is_row_deleted(0));
+        q.results[0].clear_staged();
+        q.finish_query(batch(vec![completed.clone(), cancelled], true));
+        assert!(q.batch_cancelled && q.batch_error.is_none());
+        assert_eq!(q.results[0].statement.sql, completed.sql);
+    }
 
     #[test]
     fn failed_saved_query_delete_preserves_the_library_and_open_editor() {
