@@ -3351,9 +3351,28 @@ fn click_button_by_label(rt: &mut Runtime<AppState>, label: &str) {
 #[test]
 fn launcher_creating_first_connection_updates_empty_list_immediately() {
     let mut rt = empty_runtime(true);
-    rt.frame(0.0);
+    rt.set_viewport((860.0, 560.0), 1.0);
+    rt.frame(0.5);
     assert!(rt.find("launcher-empty").is_some());
+    assert!(rt.find("launcher-settings-btn").is_some());
+    let elements = rt.elements();
+    for label in ["New Connection", "Import URL…"] {
+        let count = elements
+            .iter()
+            .filter(|e| e.role == "button" && e.label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(label)))
+            .count();
+        assert_eq!(count, 1, "{label}");
+    }
+    let list_controls = ["launcher-search-wrap", "launcher-sort-trigger", "launcher-env-filters"];
+    for key in list_controls {
+        assert!(rt.find(key).is_none(), "{key}");
+    }
 
+    click_button_by_label(&mut rt, "Import URL…");
+    rt.frame(0.5);
+    assert!(matches!(rt.state.overlay, OverlayState::ImportUrl(_)));
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.5);
     click_button_by_label(&mut rt, "New Connection");
     rt.frame(0.1);
     assert!(matches!(rt.state.overlay, OverlayState::ConnectionForm(_)));
@@ -3369,11 +3388,37 @@ fn launcher_creating_first_connection_updates_empty_list_immediately() {
     assert!(rt.find("launcher-empty").is_none());
     assert!(rt.find(&format!("launcher/conn/{id}")).is_some());
     assert!(has_text(&rt, "greendale_local"));
+    for key in list_controls {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn deleting_the_last_profile_drops_hidden_launcher_filters() {
+    let mut rt = empty_runtime(true);
+    rt.update(|s, _| {
+        let mut profile = ConnectionProfile::new_postgres("Greendale", "localhost", "abed");
+        profile.env = EnvTag::Production;
+        let id = profile.id;
+        s.connections.push(profile);
+        s.env_filter = Some(EnvTag::Production);
+        s.launcher_search = rune::TextEdit::new("Greendale");
+        s.delete_connection(id);
+    });
+    rt.frame(0.5);
+    assert!(rt.state.connections.is_empty());
+    assert!(rt.state.launcher_search.text.is_empty());
+    click_button_by_label(&mut rt, "New Connection");
+    rt.frame(0.5);
+    assert!(matches!(&rt.state.overlay, OverlayState::ConnectionForm(form) if form.env == EnvTag::Local));
 }
 
 #[test]
 fn launcher_new_connection_respects_and_reconciles_filters() {
     let mut rt = empty_runtime(true);
+    rt.update(|s, _| {
+        s.connections.push(ConnectionProfile::new_postgres("Greendale", "localhost", "abed"));
+    });
     rt.frame(0.0);
 
     let (dx, dy) = rt.find("launcher/filter/Development").expect("Development filter");
@@ -9527,6 +9572,14 @@ fn corrupt_connection_store_preserves_file_and_supports_recovery() {
     rt.frame(0.1);
     assert!(rt.find("launcher-store-reset").is_some());
 
+    let (px, py) = rt.find("launcher/filter/Production").expect("Production filter");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    settle_frames(&mut rt);
+    type_in(&mut rt, "launcher-search-wrap", "Greendale");
+    assert_eq!(rt.state.env_filter, Some(EnvTag::Production));
+    assert_eq!(rt.state.launcher_search.text, "Greendale");
+
     let (bx, by) = rt.find("launcher-store-reset").expect("backup & reset button");
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
@@ -9535,6 +9588,8 @@ fn corrupt_connection_store_preserves_file_and_supports_recovery() {
     assert!(rt.state.store_load_error.is_none());
     assert!(rt.find("launcher-store-error").is_none());
     assert!(rt.state.connections.is_empty());
+    assert_eq!(rt.state.env_filter, None);
+    assert!(rt.state.launcher_search.text.is_empty());
 
     let backups: Vec<_> = std::fs::read_dir(dir.path())
         .expect("read tempdir")

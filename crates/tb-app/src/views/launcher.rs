@@ -15,6 +15,29 @@ pub fn build(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> E
     let c = &k.c;
     let top_inset = if cx.titlebar_inset() > 0.0 { 38.0 } else { 14.0 };
 
+    if s.connections.is_empty() && s.sessions.is_empty() && s.store_load_error.is_none() {
+        let mut welcome = col()
+            .key("launcher-screen")
+            .w_full()
+            .h_full()
+            .fill(c.bg_deep)
+            .child(
+                row()
+                    .w_full()
+                    .h(52.0)
+                    .px(18.0)
+                    .center_y()
+                    .window_drag()
+                    .child(spacer())
+                    .child(settings_button(k)),
+            )
+            .child(build_empty_state(s, k));
+        if let Some(card) = update_card::build(s, k) {
+            welcome = welcome.child(row().w_full().center().pb(16.0).child(col().w(320.0).child(card)));
+        }
+        return welcome;
+    }
+
     let rail = build_left_rail(s, k, top_inset);
     let main = build_main_panel(s, k, layer);
 
@@ -26,6 +49,20 @@ pub fn build(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> E
         .fill(c.bg_deep)
         .child(rail)
         .child(main)
+}
+
+fn settings_button(k: &Kit) -> El {
+    IconButton::new(&icons::SETTINGS)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label("Settings")
+        .help("Settings")
+        .shortcut("mod+comma")
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            platform::dispatch_action(s, Action::OpenSettings, tx);
+        })
+        .build(k)
+        .key("launcher-settings-btn")
 }
 
 fn build_left_rail(s: &AppState, k: &Kit, top_inset: f32) -> El {
@@ -271,19 +308,7 @@ fn build_main_panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .on_press(|s: &mut AppState, tx: &mut Tx| s.open_new_connection_form(tx))
                         .build(k),
                 )
-                .child(
-                    IconButton::new(&icons::SETTINGS)
-                        .variant(IconButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Regular)
-                        .label("Settings")
-                        .help("Settings")
-                        .shortcut("mod+comma")
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            platform::dispatch_action(s, Action::OpenSettings, tx);
-                        })
-                        .build(k)
-                        .key("launcher-settings-btn"),
-                ),
+                .child(settings_button(k)),
         );
 
     let filtered = s.filtered_connections();
@@ -418,16 +443,16 @@ fn build_empty_state(s: &AppState, k: &Kit) -> El {
                     .color(c.text_muted),
             );
     }
-    let is_filtered = !s.launcher_search.text.trim().is_empty() || s.env_filter.is_some();
+    let is_filtered = !s.connections.is_empty();
     let title = if is_filtered {
         "No connections match this filter"
     } else {
-        "No connections saved yet"
+        "Welcome to TableBricks"
     };
     let subtitle = if is_filtered {
         "Clear your search or switch environment filter to view saved profiles."
     } else {
-        "Create a connection profile or paste a postgresql://, mysql://, or sqlite:// URL to get started."
+        "Connect to PostgreSQL, MySQL, or SQLite."
     };
 
     col()
@@ -438,7 +463,13 @@ fn build_empty_state(s: &AppState, k: &Kit) -> El {
         .center()
         .gap(12.0)
         .padding(32.0)
-        .child(icon(&icons::DATABASE, 36.0).color(c.icon_faint))
+        .child(if is_filtered {
+            icon(&icons::DATABASE, 36.0).color(c.icon_faint)
+        } else {
+            el().size(64.0, 64.0)
+                .pixels_fit(icons::app_icon(), SurfaceFit::Fit)
+                .a11y_hidden()
+        })
         .child(text(title).font(k.ty.body_medium).color(c.text_base))
         .child(text(subtitle).font(k.ty.ui).color(c.text_muted))
         .child(

@@ -3286,6 +3286,13 @@ impl AppState {
         }
     }
 
+    fn clear_filters_if_no_connections(&mut self) {
+        if self.connections.is_empty() {
+            self.env_filter = None;
+            self.launcher_search.clear();
+        }
+    }
+
     pub fn backup_and_reset_connection_store(&mut self) {
         if !self.persist_enabled {
             return;
@@ -3293,6 +3300,7 @@ impl AppState {
         match ConnectionStore::at(self.store_path.clone()).backup_and_reset() {
             Ok(backup_path) => {
                 self.connections.clear();
+                self.clear_filters_if_no_connections();
                 self.folders.clear();
                 self.launcher_selected = None;
                 self.store_load_error = None;
@@ -3320,6 +3328,7 @@ impl AppState {
             Ok(mut data) => {
                 data.sort(self.sort_order);
                 self.connections = data.connections;
+                self.clear_filters_if_no_connections();
                 self.folders = data.folders;
                 self.launcher_selected = self.connections.first().map(|c| c.id);
                 let had_error = self.store_load_error.take().is_some();
@@ -4001,6 +4010,7 @@ impl AppState {
         let merged_recent = self.merge_recent_timestamps(&mut next_store);
         self.folders = next_store.folders;
         self.connections = next_store.connections;
+        self.clear_filters_if_no_connections();
         if self.launcher_selected == Some(id) {
             self.launcher_selected = self.connections.first().map(|c| c.id);
         }
