@@ -50,12 +50,14 @@ main() {
 
   local prerelease="false"
   local linux_pkg_version="${version}"
+  local arch_pkg_version="${version}"
   if [[ "${version}" == *-* ]]; then
     prerelease="true"
     local base="${version%%-*}"
     local pre="${version#*-}"
     pre="${pre//-/.}"
     linux_pkg_version="${base}~${pre}"
+    arch_pkg_version="${base}_${pre}"
   fi
 
   if [[ "${write_github_output}" == "1" ]]; then
@@ -66,11 +68,13 @@ main() {
     {
       printf 'version=%s\n' "${version}"
       printf 'linux_pkg_version=%s\n' "${linux_pkg_version}"
+      printf 'arch_pkg_version=%s\n' "${arch_pkg_version}"
       printf 'prerelease=%s\n' "${prerelease}"
     } >>"${GITHUB_OUTPUT}"
   else
     printf 'version=%s\n' "${version}"
     printf 'linux_pkg_version=%s\n' "${linux_pkg_version}"
+    printf 'arch_pkg_version=%s\n' "${arch_pkg_version}"
     printf 'prerelease=%s\n' "${prerelease}"
   fi
 }

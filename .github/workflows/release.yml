@@ -34,6 +34,7 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       linux_pkg_version: ${{ steps.resolve.outputs.linux_pkg_version }}
+      arch_pkg_version: ${{ steps.resolve.outputs.arch_pkg_version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
     steps:
       - name: Checkout
@@ -287,7 +288,7 @@ jobs:
           fi
 
   build-linux:
-    name: Build Linux DEB and RPM (${{ matrix.arch }})
+    name: Build Linux DEB, RPM, and Arch (${{ matrix.arch }})
     needs: check
     environment: release
     strategy:
@@ -319,6 +320,7 @@ jobs:
             elfutils \
             file \
             git \
+            libarchive-tools \
             libxkbcommon-dev \
             pkg-config \
             rpm \
@@ -362,7 +364,7 @@ jobs:
           shared-key: linux-release-ubuntu2204-${{ matrix.arch }}-v1
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
-      - name: Build and package DEB and RPM (amd64)
+      - name: Build and package Linux artifacts (amd64)
         if: matrix.arch == 'amd64'
         env:
           TABLEBRICKS_VERSION: ${{ steps.resolve.outputs.version }}
@@ -373,7 +375,7 @@ jobs:
             --release 1 \
             --binary target/release/tb-app
 
-      - name: Build and package DEB and RPM (arm64)
+      - name: Build and package Linux artifacts (arm64)
         if: matrix.arch != 'amd64'
         run: |
           scripts/package-linux.sh \
@@ -409,6 +411,8 @@ jobs:
             build/tablebricks_${{ steps.resolve.outputs.linux_pkg_version }}_${{ matrix.arch }}.deb.sha256
             build/tablebricks-${{ steps.resolve.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm
             build/tablebricks-${{ steps.resolve.outputs.linux_pkg_version }}-1.${{ matrix.rpm_arch }}.rpm.sha256
+            build/tablebricks-${{ steps.resolve.outputs.arch_pkg_version }}-1-${{ matrix.rpm_arch }}.pkg.tar.zst
+            build/tablebricks-${{ steps.resolve.outputs.arch_pkg_version }}-1-${{ matrix.rpm_arch }}.pkg.tar.zst.sha256
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
@@ -466,6 +470,7 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
           LINUX_PKG_VERSION: ${{ needs.check.outputs.linux_pkg_version }}
+          ARCH_PKG_VERSION: ${{ needs.check.outputs.arch_pkg_version }}
         run: |
           (
             cd release
@@ -473,8 +478,10 @@ jobs:
             sha256sum -c "TableBricks-${VERSION}-macos-arm64.dmg.sha256"
             sha256sum -c "tablebricks_${LINUX_PKG_VERSION}_amd64.deb.sha256"
             sha256sum -c "tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm.sha256"
+            sha256sum -c "tablebricks-${ARCH_PKG_VERSION}-1-x86_64.pkg.tar.zst.sha256"
             sha256sum -c "tablebricks_${LINUX_PKG_VERSION}_arm64.deb.sha256"
             sha256sum -c "tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm.sha256"
+            sha256sum -c "tablebricks-${ARCH_PKG_VERSION}-1-aarch64.pkg.tar.zst.sha256"
           )
 
       - name: Verify build advances live update feed
@@ -489,6 +496,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
           LINUX_PKG_VERSION: ${{ needs.check.outputs.linux_pkg_version }}
+          ARCH_PKG_VERSION: ${{ needs.check.outputs.arch_pkg_version }}
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
           assets=(
@@ -500,10 +508,14 @@ jobs:
             "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb.sha256"
             "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm"
             "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm.sha256"
+            "release/tablebricks-${ARCH_PKG_VERSION}-1-x86_64.pkg.tar.zst"
+            "release/tablebricks-${ARCH_PKG_VERSION}-1-x86_64.pkg.tar.zst.sha256"
             "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb"
             "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb.sha256"
             "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm"
             "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm.sha256"
+            "release/tablebricks-${ARCH_PKG_VERSION}-1-aarch64.pkg.tar.zst"
+            "release/tablebricks-${ARCH_PKG_VERSION}-1-aarch64.pkg.tar.zst.sha256"
           )
 
           release_exists=""

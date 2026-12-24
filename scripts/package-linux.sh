@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build and package TableBricks as Linux .deb and .rpm packages with SHA-256 checksums.
+# Build and package TableBricks as Linux .deb, .rpm, and Arch .pkg.tar.zst
+# packages with SHA-256 checksums.
 
 set -euo pipefail
 
@@ -19,7 +20,7 @@ WORK_DIR=""
 
 usage() {
   cat >&2 <<EOF
-usage: $0 [--version X.Y.Z] [--release N] [--binary PATH] [--format all|deb|rpm] [--out-dir DIR]
+usage: $0 [--version X.Y.Z] [--release N] [--binary PATH] [--format all|deb|rpm|arch] [--out-dir DIR]
 EOF
   exit 2
 }
@@ -50,6 +51,9 @@ require_tools() {
   if [[ "${format}" == "all" || "${format}" == "rpm" ]]; then
     tools+=(rpm rpmbuild)
   fi
+  if [[ "${format}" == "all" || "${format}" == "arch" ]]; then
+    tools+=(bsdtar date zstd)
+  fi
 
   local tool
   for tool in "${tools[@]}"; do
@@ -78,6 +82,18 @@ normalize_pkg_version() {
     local pre="${version#*-}"
     pre="${pre//-/.}"
     echo "${base}~${pre}"
+  else
+    echo "${version}"
+  fi
+}
+
+normalize_arch_pkg_version() {
+  local version="$1"
+  if [[ "${version}" == *-* ]]; then
+    local base="${version%%-*}"
+    local pre="${version#*-}"
+    pre="${pre//-/.}"
+    echo "${base}_${pre}"
   else
     echo "${version}"
   fi
@@ -277,6 +293,83 @@ build_rpm() {
   echo "built ${rpm_path}"
 }
 
+build_arch() {
+  local stage_dir="$1"
+  local arch_pkg_version="$2"
+  local pkg_release="$3"
+  local arch_arch="$4"
+  local out_dir="$5"
+
+  local arch_root="${WORK_DIR}/arch-root"
+  cp -a "${stage_dir}" "${arch_root}"
+  find "${arch_root}" -type d -exec chmod 0755 {} +
+
+  local installed_bytes
+  installed_bytes="$(du -sb "${arch_root}" | awk '{ print $1 }')"
+  local build_date
+  build_date="$(date -u +%s)"
+
+  cat >"${arch_root}/.PKGINFO" <<EOF
+pkgname = ${PACKAGE_NAME}
+pkgver = ${arch_pkg_version}-${pkg_release}
+pkgdesc = Native SQL client for PostgreSQL, MySQL, and SQLite
+url = ${HOMEPAGE}
+builddate = ${build_date}
+packager = ${MAINTAINER}
+size = ${installed_bytes}
+arch = ${arch_arch}
+license = MIT
+depend = glibc
+depend = gcc-libs
+depend = libxkbcommon
+optdepend = wayland: Wayland display support
+optdepend = libx11: X11 display support
+optdepend = vulkan-icd-loader: Vulkan hardware rendering
+optdepend = fontconfig: system font discovery
+optdepend = xdg-utils: opening external links
+EOF
+  chmod 0644 "${arch_root}/.PKGINFO"
+
+  local arch_name="${PACKAGE_NAME}-${arch_pkg_version}-${pkg_release}"
+  local arch_path="${out_dir}/${arch_name}-${arch_arch}.pkg.tar.zst"
+  rm -f "${arch_path}" "${arch_path}.sha256"
+
+  local mtree_opts='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link'
+  (
+    cd "${arch_root}"
+    LC_ALL=C bsdtar \
+      --uid 0 \
+      --gid 0 \
+      --uname root \
+      --gname root \
+      -czf .MTREE \
+      --format=mtree \
+      --options="${mtree_opts}" \
+      --exclude=.MTREE \
+      .PKGINFO usr
+    LC_ALL=C bsdtar \
+      --uid 0 \
+      --gid 0 \
+      --uname root \
+      --gname root \
+      -cf - \
+      .MTREE .PKGINFO usr \
+      | zstd -q -z -T0 -9 -o "${arch_path}"
+  )
+
+  zstd -tq "${arch_path}" || die "invalid zstd archive: ${arch_path}"
+  local arch_contents
+  arch_contents="$(bsdtar -tf "${arch_path}")"
+  local first_two
+  first_two="$(head -n 2 <<<"${arch_contents}")"
+  [[ "${first_two}" == $'.MTREE\n.PKGINFO' ]] \
+    || die "unexpected metadata order in ${arch_path}"
+  grep -q "^usr/bin/${PACKAGE_NAME}$" <<<"${arch_contents}" \
+    || die "missing /usr/bin/${PACKAGE_NAME} in ${arch_path}"
+  write_checksum "${arch_path}"
+  echo "built ${arch_path}"
+}
+
 main() {
   local version_arg=""
   local release_arg="1"
@@ -322,9 +415,9 @@ main() {
   done
 
   case "${format}" in
-    all | deb | rpm) ;;
+    all | deb | rpm | arch) ;;
     *)
-      die "unsupported format '${format}' (expected all, deb, or rpm)"
+      die "unsupported format '${format}' (expected all, deb, rpm, or arch)"
       ;;
   esac
 
@@ -342,6 +435,8 @@ main() {
   version="$(resolve_version "${version_arg}")"
   local pkg_version
   pkg_version="$(normalize_pkg_version "${version}")"
+  local arch_pkg_version
+  arch_pkg_version="$(normalize_arch_pkg_version "${version}")"
 
   local arches
   arches="$(detect_arches)"
@@ -374,25 +469,33 @@ main() {
   out_dir="$(cd "${out_dir}" && pwd)"
 
   if [[ "${format}" == "all" ]]; then
-    local deb_pid rpm_pid
-    local deb_status=0 rpm_status=0
+    local deb_pid rpm_pid arch_pid
+    local deb_status=0 rpm_status=0 arch_status=0
     build_deb "${stage_dir}" "${pkg_version}" "${deb_arch}" "${out_dir}" &
     deb_pid=$!
     build_rpm "${stage_dir}" "${pkg_version}" "${release_arg}" "${rpm_arch}" "${out_dir}" &
     rpm_pid=$!
+    build_arch "${stage_dir}" "${arch_pkg_version}" "${release_arg}" "${rpm_arch}" "${out_dir}" &
+    arch_pid=$!
 
     wait "${deb_pid}" || deb_status=$?
     wait "${rpm_pid}" || rpm_status=$?
+    wait "${arch_pid}" || arch_status=$?
     if (( deb_status != 0 )); then
       exit "${deb_status}"
     fi
     if (( rpm_status != 0 )); then
       exit "${rpm_status}"
     fi
+    if (( arch_status != 0 )); then
+      exit "${arch_status}"
+    fi
   elif [[ "${format}" == "deb" ]]; then
     build_deb "${stage_dir}" "${pkg_version}" "${deb_arch}" "${out_dir}"
-  else
+  elif [[ "${format}" == "rpm" ]]; then
     build_rpm "${stage_dir}" "${pkg_version}" "${release_arg}" "${rpm_arch}" "${out_dir}"
+  else
+    build_arch "${stage_dir}" "${arch_pkg_version}" "${release_arg}" "${rpm_arch}" "${out_dir}"
   fi
 }
 
