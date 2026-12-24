@@ -382,7 +382,8 @@ jobs:
 
       - name: Verify glibc baseline
         run: |
-          ldd --version | head -n 1
+          ldd_version="$(ldd --version)"
+          printf '%s\n' "${ldd_version%%$'\n'*}"
           bins=(target/release/tb-app)
           if [[ "${{ matrix.arch }}" == "amd64" ]]; then
             bins+=(target/release/tb-update-tool)
