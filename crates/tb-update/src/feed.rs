@@ -47,6 +47,8 @@ pub struct Release {
     pub build: u64,
     pub published_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub highlights: Vec<String>,
@@ -70,6 +72,30 @@ impl Release {
             .iter()
             .find(|artifact| artifact.os == os && artifact.arch == arch && artifact.kind == kind)
     }
+
+    pub fn is_expired_at(&self, now: std::time::SystemTime) -> bool {
+        let Some(expires_raw) = self.expires_at.as_deref() else {
+            return false;
+        };
+        let Some(expires) = parse_rfc3339_utc(expires_raw) else {
+            return true;
+        };
+        chrono::DateTime::<chrono::Utc>::from(now) >= expires
+    }
+}
+
+pub(crate) fn parse_rfc3339_utc(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if !text.is_ascii()
+        || text.len() < 20
+        || text.trim() != text
+        || !text.bytes().take(4).all(|b| b.is_ascii_digit())
+        || !matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+    {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +263,17 @@ fn check(release: &Release, origins: &Origins) -> Result<(), FeedError> {
     }
     if release.build == 0 {
         return malformed("build 0".to_owned());
+    }
+    let Some(published) = parse_rfc3339_utc(&release.published_at) else {
+        return malformed(format!("published_at {:?}", release.published_at));
+    };
+    if let Some(expires_raw) = &release.expires_at {
+        let Some(expires) = parse_rfc3339_utc(expires_raw) else {
+            return malformed(format!("expires_at {expires_raw:?}"));
+        };
+        if expires < published {
+            return malformed(format!("expires_at {expires_raw:?} precedes published_at"));
+        }
     }
     if let Some(notes) = &release.notes_url
         && !valid_notes_url(notes)
@@ -430,6 +467,7 @@ mod tests {
             version: "0.2.0".to_owned(),
             build: 42,
             published_at: "2026-11-26T12:00:00Z".to_owned(),
+            expires_at: None,
             notes_url: Some("https://github.com/rselbach/TableBricks/releases/tag/v0.2.0".to_owned()),
             highlights: vec!["Faster virtualized grid scrolling for Greendale tables".to_owned()],
             artifacts: vec![artifact(KIND_APP_ZIP, "14.0"), artifact(KIND_DMG, "14.0")],
@@ -652,5 +690,53 @@ mod tests {
     #[test]
     fn the_pinned_key_parses() {
         verifying_key(crate::PUBLIC_KEY).unwrap();
+    }
+
+    #[test]
+    fn published_and_expires_timestamps_are_strict_rfc3339() {
+        let mut omitted = release();
+        omitted.expires_at = None;
+        let json = serde_json::to_string(&omitted).unwrap();
+        assert!(!json.contains("expires_at"));
+        assert!(!omitted.is_expired_at(std::time::SystemTime::now()));
+
+        for bad in [
+            "not-a-date",
+            "2026-11-26 12:00:00Z",
+            "2026-02-29T12:00:00Z",
+            "2026-11-26T12:00:00\u{2212}05:00",
+            " 2026-11-26T12:00:00Z",
+            "2026-11-26T12:00:00Z ",
+        ] {
+            let mut r = release();
+            r.published_at = bad.to_owned();
+            assert!(matches!(open_with(&seal(&r, &key(1)), 1), Err(FeedError::Malformed(_))), "{bad:?}");
+
+            let mut r_exp = release();
+            r_exp.expires_at = Some(bad.to_owned());
+            assert!(
+                matches!(open_with(&seal(&r_exp, &key(1)), 1), Err(FeedError::Malformed(_))),
+                "{bad:?}"
+            );
+        }
+
+        let mut reversed = release();
+        reversed.expires_at = Some("2026-11-26T11:59:59Z".to_owned());
+        assert!(matches!(
+            open_with(&seal(&reversed, &key(1)), 1),
+            Err(FeedError::Malformed(msg)) if msg.contains("precedes published_at")
+        ));
+
+        let mut valid_offset = release();
+        valid_offset.expires_at = Some("2026-11-26T14:00:00+02:00".to_owned());
+        assert_eq!(open_with(&seal(&valid_offset, &key(1)), 1).unwrap(), valid_offset);
+
+        let exact = chrono::DateTime::parse_from_rfc3339("2026-11-26T12:00:00Z").unwrap();
+        let before = std::time::SystemTime::from(exact - chrono::Duration::seconds(1));
+        let at = std::time::SystemTime::from(exact);
+        let after = std::time::SystemTime::from(exact + chrono::Duration::seconds(1));
+        assert!(!valid_offset.is_expired_at(before));
+        assert!(valid_offset.is_expired_at(at));
+        assert!(valid_offset.is_expired_at(after));
     }
 }

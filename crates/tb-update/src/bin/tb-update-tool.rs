@@ -120,7 +120,7 @@ fn extract_highlights(markdown: &str) -> Vec<String> {
     found
 }
 
-fn sign_feed(args: &[String]) -> Result<(), String> {
+fn parse_sign_feed(args: &[String]) -> Result<(Release, PathBuf), String> {
     let args = Args::parse(
         args,
         &[
@@ -129,6 +129,7 @@ fn sign_feed(args: &[String]) -> Result<(), String> {
             "arch",
             "minimum-os",
             "published-at",
+            "expires-at",
             "notes-url",
             "notes",
             "zip",
@@ -167,6 +168,7 @@ fn sign_feed(args: &[String]) -> Result<(), String> {
         version: args.get("version")?.to_owned(),
         build,
         published_at: args.get("published-at")?.to_owned(),
+        expires_at: args.options.get("expires-at").cloned(),
         notes_url: Some(args.get("notes-url")?.to_owned()),
         highlights,
         artifacts: vec![
@@ -186,13 +188,18 @@ fn sign_feed(args: &[String]) -> Result<(), String> {
             )?,
         ],
     };
+    let out = PathBuf::from(args.get("out")?);
+    Ok((release, out))
+}
+
+fn sign_feed(args: &[String]) -> Result<(), String> {
+    let (release, out) = parse_sign_feed(args)?;
     let key = pinned_key_from_reader(std::io::stdin())?;
     let sealed = feed::seal(&release, &key);
     let opened = open_pinned(&sealed)?;
     if opened != release {
         return Err("the sealed feed does not round-trip".to_owned());
     }
-    let out = PathBuf::from(args.get("out")?);
     std::fs::write(&out, &sealed).map_err(|error| format!("could not write {}: {error}", out.display()))?;
     println!("signed {} build {} into {}", release.version, release.build, out.display());
     Ok(())
@@ -212,6 +219,12 @@ fn verify_feed(args: &[String]) -> Result<(), String> {
     };
     let bytes = std::fs::read(file).map_err(|error| format!("could not read {file}: {error}"))?;
     let release = open_pinned(&bytes)?;
+    if release.is_expired_at(std::time::SystemTime::now()) {
+        return Err(format!(
+            "the feed expired at {}",
+            release.expires_at.as_deref().unwrap_or_default()
+        ));
+    }
     if let Some(version) = args.options.get("version")
         && *version != release.version
     {
@@ -321,6 +334,7 @@ mod tests {
             version: "0.2.0".to_owned(),
             build: 42,
             published_at: "2026-11-26T12:00:00Z".to_owned(),
+            expires_at: None,
             notes_url: None,
             highlights: Vec::new(),
             artifacts: vec![artifact(KIND_APP_ZIP), artifact(KIND_DMG)],
@@ -329,5 +343,47 @@ mod tests {
         std::fs::write(&path, feed::seal(&release, &SigningKey::from_bytes(&[4; 32]))).unwrap();
         let err = verify_feed(&[path.to_str().unwrap().to_owned()]).unwrap_err();
         assert!(err.contains("signature"));
+    }
+
+    #[test]
+    fn sign_feed_accepts_expires_at_flag_and_rejects_invalid_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("TableBricks.zip");
+        let dmg = dir.path().join("TableBricks.dmg");
+        std::fs::write(&zip, b"zip").unwrap();
+        std::fs::write(&dmg, b"dmg").unwrap();
+        let out = dir.path().join("update.json");
+        let make_args = |expires_at: &str| {
+            [
+                "--version", "0.2.0",
+                "--build", "42",
+                "--minimum-os", "14.0",
+                "--published-at", "2026-11-26T12:00:00Z",
+                "--expires-at", expires_at,
+                "--notes-url", "https://github.com/rselbach/TableBricks/releases/tag/v0.2.0",
+                "--zip", zip.to_str().unwrap(),
+                "--zip-url", "https://github.com/rselbach/TableBricks/releases/download/v0.2.0/TableBricks-0.2.0-macos-arm64.app-zip",
+                "--dmg", dmg.to_str().unwrap(),
+                "--dmg-url", "https://github.com/rselbach/TableBricks/releases/download/v0.2.0/TableBricks-0.2.0-macos-arm64.dmg",
+                "--out", out.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let (valid_release, valid_out) = parse_sign_feed(&make_args("2027-01-01T00:00:00Z")).unwrap();
+        assert_eq!(valid_out, out);
+        assert_eq!(valid_release.expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        let opened = feed::open(&feed::seal(&valid_release, &key), &key.verifying_key(), &Origins::github()).unwrap();
+        assert_eq!(opened, valid_release);
+
+        let (invalid_release, _) = parse_sign_feed(&make_args("not-a-date")).unwrap();
+        assert_eq!(invalid_release.expires_at.as_deref(), Some("not-a-date"));
+        assert!(matches!(
+            feed::open(&feed::seal(&invalid_release, &key), &key.verifying_key(), &Origins::github()),
+            Err(feed::FeedError::Malformed(_))
+        ));
     }
 }

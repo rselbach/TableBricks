@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::feed::{self, Artifact, Decision, Install, Origins, OsVersion, Release};
 use crate::install::{self, ApplyError, Expected, InstallError, Staged};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, PrefsError};
 use crate::status::{UpdateFailure, UpdateSnapshot, UpdateStatus};
 use crate::transport::{TransferError, Transport};
 
@@ -155,6 +155,16 @@ struct State {
     failed_build: Option<u64>,
 }
 
+impl State {
+    fn is_locked_for_install(&self) -> bool {
+        self.stranded || matches!(self.status, UpdateStatus::Installing { .. })
+    }
+
+    fn is_blocked(&self, allow_installing: bool) -> bool {
+        self.stranded || (!allow_installing && matches!(self.status, UpdateStatus::Installing { .. }))
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     prefs_write: Mutex<()>,
@@ -179,7 +189,21 @@ impl Shared {
         self.host.changed();
     }
 
-    fn update_prefs<E>(&self, change: impl FnOnce(&mut Prefs) -> Result<(), E>) -> Result<(), E> {
+    fn set_status_if_unlocked(&self, status: UpdateStatus) {
+        {
+            let mut state = self.lock();
+            if state.is_locked_for_install() || state.status == status {
+                return;
+            }
+            state.status = status;
+        }
+        self.host.changed();
+    }
+
+    fn update_prefs<E>(
+        &self,
+        change: impl FnOnce(&mut Prefs) -> Result<(), E>,
+    ) -> Result<(), PrefsError<E>> {
         let _write = self.prefs_write.lock().unwrap_or_else(PoisonError::into_inner);
         let in_memory = self.lock().prefs.clone();
         let updated = Prefs::update_locked(&self.prefs_file, &in_memory, change)?;
@@ -206,7 +230,14 @@ impl Updater {
     ) -> Result<Self, String> {
         let transport = Transport::new(config.origins.clone(), &config.user_agent)?;
         let prefs_file = config.state_dir.join("updater.json");
-        let mut prefs = Prefs::load(&prefs_file, config.automatic_default);
+        let mut prefs = match Prefs::load_existing(&prefs_file) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => Prefs::fresh(config.automatic_default),
+            Err(err) => {
+                eprintln!("tb-update: could not read {}: {err}", prefs_file.display());
+                Prefs::fresh(config.automatic_default)
+            }
+        };
         prefs.highest_build_seen = prefs.highest_build_seen.max(config.build);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -255,10 +286,17 @@ impl Updater {
     pub fn set_automatic_checks(&self, enabled: bool) {
         let saved = self.shared.update_prefs(|prefs| {
             prefs.automatic_checks = enabled;
-            Ok::<(), ()>(())
+            Ok::<(), std::convert::Infallible>(())
         });
-        if saved.is_ok() {
-            self.shared.host.changed();
+        match saved {
+            Ok(()) => self.shared.host.changed(),
+            Err(PrefsError::Io(err)) => {
+                eprintln!("tb-update: could not save update preferences: {err}");
+            }
+            Err(PrefsError::Corrupt(err)) => {
+                eprintln!("tb-update: refusing to overwrite corrupt update preferences: {err}");
+            }
+            Err(PrefsError::Rejected(never)) => match never {},
         }
     }
 
@@ -402,10 +440,8 @@ impl Worker {
                     let (relaunching, replacement) = self.restart().await;
                     let _receiver_closed = reply.send(relaunching);
                     if let Some(release) = replacement {
-                        let outcome = self.act(&release).await;
-                        let (status, dropped) = self.settle(outcome);
-                        self.discard_staged(dropped).await;
-                        self.shared.set_status(status);
+                        let outcome = self.act(&release, false).await;
+                        self.settle_and_commit(outcome, false).await;
                     }
                 }
             }
@@ -416,19 +452,17 @@ impl Worker {
     async fn check(&self) {
         {
             let mut state = self.shared.lock();
-            if state.stranded || matches!(state.status, UpdateStatus::Installing { .. }) {
+            if state.is_locked_for_install() {
                 return;
             }
             state.status = UpdateStatus::Checking;
         }
         self.shared.host.changed();
         let outcome = match self.fetch().await {
-            Ok(release) => self.act(&release).await,
+            Ok(release) => self.act(&release, false).await,
             Err(failure) => Err(failure),
         };
-        let (status, dropped) = self.settle(outcome);
-        self.discard_staged(dropped).await;
-        self.shared.set_status(status);
+        self.settle_and_commit(outcome, false).await;
     }
 
     async fn discard_staged(&self, staged: Option<StagedEntry>) {
@@ -438,17 +472,45 @@ impl Worker {
         }
     }
 
-    fn settle(&self, outcome: Result<UpdateStatus, UpdateFailure>) -> (UpdateStatus, Option<StagedEntry>) {
-        let mut state = self.shared.lock();
-        let Some(ready_status) = state.staged.as_ref().map(StagedEntry::ready_status) else {
-            return (outcome.unwrap_or_else(UpdateStatus::Failed), None);
+    async fn settle_and_commit(
+        &self,
+        outcome: Result<Option<UpdateStatus>, UpdateFailure>,
+        allow_installing: bool,
+    ) {
+        let outcome = match outcome {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => return,
+            Err(failure) => Err(failure),
         };
-        match outcome {
-            Ok(status @ (UpdateStatus::UpToDate | UpdateStatus::Available { .. })) => {
-                (status, state.staged.take())
+        let (changed, dropped) = {
+            let mut state = self.shared.lock();
+            if state.is_blocked(allow_installing) {
+                return;
             }
-            Ok(status @ UpdateStatus::Ready { .. }) => (status, None),
-            Ok(_) | Err(_) => (ready_status, None),
+            let (next_status, dropped) = match state.staged.as_ref().map(StagedEntry::ready_status) {
+                None => {
+                    if matches!(outcome, Ok(UpdateStatus::Ready { .. })) {
+                        return;
+                    }
+                    (outcome.unwrap_or_else(UpdateStatus::Failed), None)
+                }
+                Some(ready_status) => match outcome {
+                    Ok(status @ (UpdateStatus::UpToDate | UpdateStatus::Available { .. })) => {
+                        (status, state.staged.take())
+                    }
+                    Ok(UpdateStatus::Ready { .. }) => (ready_status, None),
+                    Ok(_) | Err(_) => (ready_status, None),
+                },
+            };
+            let changed = state.status != next_status;
+            if changed {
+                state.status = next_status;
+            }
+            (changed, dropped)
+        };
+        self.discard_staged(dropped).await;
+        if changed {
+            self.shared.host.changed();
         }
     }
 
@@ -460,6 +522,9 @@ impl Worker {
             .map_err(|_| UpdateFailure::Check)?;
         let release = feed::open(&bytes, &self.config.public_key, &self.config.origins)
             .map_err(|_| UpdateFailure::Untrusted)?;
+        if release.is_expired_at(SystemTime::now()) {
+            return Err(UpdateFailure::Untrusted);
+        }
         let shared = self.shared.clone();
         let build = release.build;
         let min_build = self.config.build;
@@ -475,7 +540,18 @@ impl Worker {
             })
         })
         .await
-        .unwrap_or(Err(UpdateFailure::Check))?;
+        .map_err(|_| UpdateFailure::Check)?
+        .map_err(|err| match err {
+            PrefsError::Rejected(failure) => failure,
+            PrefsError::Corrupt(err) => {
+                eprintln!("tb-update: corrupt update preferences: {err}");
+                UpdateFailure::Untrusted
+            }
+            PrefsError::Io(err) => {
+                eprintln!("tb-update: could not update preferences: {err}");
+                UpdateFailure::Check
+            }
+        })?;
         Ok(release)
     }
 
@@ -487,13 +563,20 @@ impl Worker {
         }
     }
 
-    async fn act(&self, release: &Release) -> Result<UpdateStatus, UpdateFailure> {
+    async fn act(
+        &self,
+        release: &Release,
+        allow_installing: bool,
+    ) -> Result<Option<UpdateStatus>, UpdateFailure> {
         let install = self.install();
         match feed::decide(release, &install) {
             Decision::UpToDate => {
+                if self.shared.lock().is_blocked(allow_installing) {
+                    return Ok(None);
+                }
                 let downloads = self.config.state_dir.join("downloads");
                 drop(tokio::task::spawn_blocking(move || prune(&downloads, None)).await);
-                Ok(UpdateStatus::UpToDate)
+                Ok(Some(UpdateStatus::UpToDate))
             }
             Decision::RequiresNewerOs { minimum_os } => Err(UpdateFailure::RequiresNewerOs {
                 version: release.version.clone(),
@@ -502,38 +585,52 @@ impl Worker {
             Decision::DownloadOnly(artifact) => {
                 {
                     let mut state = self.shared.lock();
+                    if state.is_blocked(allow_installing) {
+                        return Ok(None);
+                    }
                     state.download_url = Some(artifact.url.clone());
                     state.notes_url = release.notes_url.clone();
                 }
-                Ok(UpdateStatus::Available {
+                Ok(Some(UpdateStatus::Available {
                     version: release.version.clone(),
                     download_url: artifact.url,
                     notes_url: release.notes_url.clone(),
                     highlights: release.highlights.clone(),
-                })
+                }))
             }
             Decision::Install(artifact) => {
                 let result = self.download_and_stage(release, &artifact).await;
-                self.shared.lock().failed_build = result.is_err().then_some(release.build);
+                let mut state = self.shared.lock();
+                if !state.is_locked_for_install() {
+                    state.failed_build = result.is_err().then_some(release.build);
+                }
                 result
             }
         }
     }
 
-    async fn download_and_stage(&self, release: &Release, artifact: &Artifact) -> Result<UpdateStatus, UpdateFailure> {
+    async fn download_and_stage(
+        &self,
+        release: &Release,
+        artifact: &Artifact,
+    ) -> Result<Option<UpdateStatus>, UpdateFailure> {
         let ready = UpdateStatus::Ready {
             version: release.version.clone(),
             notes_url: release.notes_url.clone(),
             highlights: release.highlights.clone(),
         };
-        let already = self
-            .shared
-            .lock()
-            .staged
-            .as_ref()
-            .is_some_and(|entry| entry.staged.build() == release.build);
-        if already {
-            return Ok(ready);
+        {
+            let state = self.shared.lock();
+            if state.is_locked_for_install() {
+                return Ok(None);
+            }
+            let already = state
+                .staged
+                .as_ref()
+                .is_some_and(|entry| entry.staged.build() == release.build);
+            if already {
+                return Ok(Some(ready));
+            }
         }
         let downloads = self.config.state_dir.join("downloads");
         let prune_dir = downloads.clone();
@@ -547,7 +644,7 @@ impl Worker {
         let progress = move |written: u64| {
             let percent = u8::try_from(written.saturating_mul(100) / size).unwrap_or(100);
             if shown.swap(percent, Ordering::Relaxed) != percent {
-                shared.set_status(UpdateStatus::Downloading {
+                shared.set_status_if_unlocked(UpdateStatus::Downloading {
                     version: version.clone(),
                     percent,
                 });
@@ -564,6 +661,9 @@ impl Worker {
                     UpdateFailure::Download
                 }
             })?;
+        if self.shared.lock().is_locked_for_install() {
+            return Ok(None);
+        }
         let installer = self.installer.clone();
         let archive = zip.clone();
         let owned = release.clone();
@@ -577,17 +677,26 @@ impl Worker {
             InstallError::Rejected(_) => UpdateFailure::Verify,
             InstallError::Failed(_) => UpdateFailure::Install,
         })?;
-        let earlier = {
-            let mut state = self.shared.lock();
-            state.notes_url = release.notes_url.clone();
-            state.staged.replace(StagedEntry {
-                staged,
-                notes_url: release.notes_url.clone(),
-                highlights: release.highlights.clone(),
-            })
+        let new_entry = StagedEntry {
+            staged,
+            notes_url: release.notes_url.clone(),
+            highlights: release.highlights.clone(),
         };
-        self.discard_staged(earlier).await;
-        Ok(ready)
+        let (discard, locked_out) = {
+            let mut state = self.shared.lock();
+            if state.is_locked_for_install() {
+                (Some(new_entry), true)
+            } else {
+                state.notes_url = release.notes_url.clone();
+                (state.staged.replace(new_entry), false)
+            }
+        };
+        self.discard_staged(discard).await;
+        if locked_out {
+            Ok(None)
+        } else {
+            Ok(Some(ready))
+        }
     }
 
     fn replaces(&self, release: &Release, staged: &Staged) -> bool {
@@ -609,10 +718,8 @@ impl Worker {
                 feed::decide(&release, &self.install()),
                 Decision::UpToDate | Decision::DownloadOnly(_)
             ) {
-                let outcome = self.act(&release).await;
-                let (status, dropped) = self.settle(outcome);
-                self.discard_staged(dropped).await;
-                self.shared.set_status(status);
+                let outcome = self.act(&release, true).await;
+                self.settle_and_commit(outcome, true).await;
                 return (false, None);
             }
             if self.replaces(&release, &staged) {
@@ -717,11 +824,18 @@ mod tests {
         }
     }
 
+    struct StageGate {
+        entered: std_mpsc::Sender<()>,
+        release: std_mpsc::Receiver<()>,
+    }
+
     struct FakeInstaller {
         replaceable: bool,
         bundle_path: Option<PathBuf>,
         stage_error: Mutex<Option<InstallError>>,
         apply_error: Mutex<Option<ApplyError>>,
+        stage_gate: Mutex<Option<StageGate>>,
+        discard_gate: Mutex<Option<StageGate>>,
         log: Mutex<Vec<String>>,
     }
 
@@ -732,6 +846,8 @@ mod tests {
                 bundle_path: Some(PathBuf::from("/Applications/TableBricks.app")),
                 stage_error: Mutex::new(None),
                 apply_error: Mutex::new(None),
+                stage_gate: Mutex::new(None),
+                discard_gate: Mutex::new(None),
                 log: Mutex::new(Vec::new()),
             }
         }
@@ -760,6 +876,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("stage {} {}", release.build, bytes.len()));
+            if let Some(gate) = self.stage_gate.lock().unwrap().take() {
+                gate.entered.send(()).unwrap();
+                gate.release.recv().unwrap();
+            }
             if let Some(error) = self.stage_error.lock().unwrap().take() {
                 return Err(error);
             }
@@ -783,6 +903,11 @@ mod tests {
 
         fn discard(&self, staged: &Staged) {
             self.log.lock().unwrap().push(format!("discard {}", staged.build()));
+            let gate = self.discard_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).unwrap();
+                gate.release.recv().unwrap();
+            }
         }
     }
 
@@ -856,10 +981,18 @@ mod tests {
         }
 
         fn publish(&self, build: u64) {
-            self.publish_signed(build, &signing_key());
+            self.publish_signed_with_expiry(build, &signing_key(), None);
         }
 
         fn publish_signed(&self, build: u64, key: &SigningKey) {
+            self.publish_signed_with_expiry(build, key, None);
+        }
+
+        fn publish_with_expiry(&self, build: u64, expires_at: Option<&str>) {
+            self.publish_signed_with_expiry(build, &signing_key(), expires_at);
+        }
+
+        fn publish_signed_with_expiry(&self, build: u64, key: &SigningKey, expires_at: Option<&str>) {
             self.server.replace_body(ZIP_PATH, zip_body(build));
             let mut zip = artifact_for(&self.server, ZIP_PATH, &zip_body(build));
             zip.kind = KIND_APP_ZIP.to_owned();
@@ -872,6 +1005,7 @@ mod tests {
                 version: format!("0.2.{build}"),
                 build,
                 published_at: "2026-11-26T12:00:00Z".to_owned(),
+                expires_at: expires_at.map(str::to_owned),
                 notes_url: Some("https://github.com/rselbach/TableBricks/releases/tag/v0.2.0".to_owned()),
                 highlights: vec!["Faster Greendale grid scrolling".to_owned()],
                 artifacts: vec![zip, dmg],
@@ -1239,5 +1373,215 @@ mod tests {
         }
         assert_eq!(new_fixture.logged("clean"), ["clean"]);
         assert!(!marker_path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expired_feed_corrupt_prefs_and_lock_errors_fail_closed() {
+        let fixture = Fixture::new(41, true).await;
+        fixture.publish_with_expiry(42, Some("2026-11-26T12:00:01Z"));
+        assert_eq!(fixture.check().await, UpdateStatus::Failed(UpdateFailure::Untrusted));
+        assert_eq!(fixture.updater.snapshot().last_check, None);
+        assert_eq!(fixture.updater.shared.lock().prefs.highest_build_seen, 41);
+
+        let prefs_path = fixture.config.state_dir.join("updater.json");
+        std::fs::write(&prefs_path, b"corrupt greendale json").unwrap();
+        fixture.publish(42);
+        assert_eq!(fixture.check().await, UpdateStatus::Failed(UpdateFailure::Untrusted));
+        assert_eq!(std::fs::read(&prefs_path).unwrap(), b"corrupt greendale json");
+
+        #[cfg(unix)]
+        {
+            let sym_fixture = Fixture::new(41, true).await;
+            let lock_path = sym_fixture.config.state_dir.join("updater.json.lock");
+            let target = sym_fixture.config.state_dir.join("decoy.lock");
+            std::fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+            sym_fixture.publish(42);
+            assert_eq!(sym_fixture.check().await, UpdateStatus::Failed(UpdateFailure::Check));
+
+            let changes_before = sym_fixture.host.changes.load(Ordering::SeqCst);
+            sym_fixture.updater.set_automatic_checks(false);
+            assert!(sym_fixture.updater.snapshot().automatic);
+            assert_eq!(sym_fixture.host.changes.load(Ordering::SeqCst), changes_before);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn install_on_quit_and_stranded_win_against_in_flight_staging() {
+        // 1. Successful install_on_quit while build 43 is paused in stage().
+        let fixture = Fixture::new(41, true).await;
+        fixture.publish(42);
+        assert!(matches!(fixture.check().await, UpdateStatus::Ready { .. }));
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        *fixture.installer.stage_gate.lock().unwrap() = Some(StageGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        fixture.publish(43);
+        let before = fixture.updater.shared.finished.load(Ordering::SeqCst);
+        fixture.updater.check_now();
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        assert!(fixture.updater.install_on_quit());
+        assert_eq!(
+            fixture.updater.snapshot().status,
+            UpdateStatus::Installing {
+                version: "0.2.42".to_owned()
+            }
+        );
+        fixture
+            .updater
+            .shared
+            .set_status_if_unlocked(UpdateStatus::Downloading {
+                version: "0.2.43".to_owned(),
+                percent: 99,
+            });
+        assert_eq!(
+            fixture.updater.snapshot().status,
+            UpdateStatus::Installing {
+                version: "0.2.42".to_owned()
+            }
+        );
+
+        release_tx.send(()).unwrap();
+        let mut finished = false;
+        for _ in 0..500 {
+            if fixture.updater.shared.finished.load(Ordering::SeqCst) > before {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(finished, "case 1 worker never finished");
+        assert_eq!(
+            fixture.updater.snapshot().status,
+            UpdateStatus::Installing {
+                version: "0.2.42".to_owned()
+            }
+        );
+        assert_eq!(fixture.logged("discard"), ["discard 43"]);
+
+        // 2. Stranded install_on_quit while build 43 is paused in stage().
+        let stranded_fixture = Fixture::new(41, true).await;
+        stranded_fixture.publish(42);
+        assert!(matches!(stranded_fixture.check().await, UpdateStatus::Ready { .. }));
+
+        let (entered_tx2, entered_rx2) = std_mpsc::channel();
+        let (release_tx2, release_rx2) = std_mpsc::channel();
+        *stranded_fixture.installer.stage_gate.lock().unwrap() = Some(StageGate {
+            entered: entered_tx2,
+            release: release_rx2,
+        });
+        *stranded_fixture.installer.apply_error.lock().unwrap() = Some(ApplyError::Stranded {
+            previous: PathBuf::from("/Applications/.tablebricks-update-42/TableBricks.app"),
+            why: "no launcher".to_owned(),
+        });
+        stranded_fixture.publish(43);
+        let before2 = stranded_fixture.updater.shared.finished.load(Ordering::SeqCst);
+        stranded_fixture.updater.check_now();
+        tokio::task::spawn_blocking(move || entered_rx2.recv().unwrap())
+            .await
+            .unwrap();
+
+        assert!(!stranded_fixture.updater.install_on_quit());
+        release_tx2.send(()).unwrap();
+        let mut finished2 = false;
+        for _ in 0..500 {
+            if stranded_fixture.updater.shared.finished.load(Ordering::SeqCst) > before2 {
+                finished2 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(finished2, "case 2 worker never finished");
+        {
+            let state = stranded_fixture.updater.shared.lock();
+            assert!(state.stranded);
+            assert_eq!(state.staged.as_ref().map(|e| e.staged.build()), Some(42));
+            assert_eq!(
+                state.status,
+                UpdateStatus::Installing {
+                    version: "0.2.42".to_owned()
+                }
+            );
+        }
+        assert_eq!(stranded_fixture.logged("discard"), ["discard 43"]);
+
+        // 3. Direct download_and_stage guard refuses to stage when Installing is active.
+        let guard_fixture = Fixture::new(41, true).await;
+        guard_fixture.publish(42);
+        guard_fixture
+            .updater
+            .shared
+            .set_status(UpdateStatus::Installing {
+                version: "0.2.41".to_owned(),
+            });
+        let worker = Worker {
+            shared: guard_fixture.updater.shared.clone(),
+            config: guard_fixture.config.clone(),
+            transport: Transport::new(guard_fixture.config.origins.clone(), "TableBricks/test").unwrap(),
+            installer: guard_fixture.installer.clone(),
+        };
+        let mut zip = artifact_for(&guard_fixture.server, ZIP_PATH, &zip_body(42));
+        zip.kind = KIND_APP_ZIP.to_owned();
+        let release = Release {
+            schema: SCHEMA,
+            app: crate::BUNDLE_ID.to_owned(),
+            channel: CHANNEL.to_owned(),
+            version: "0.2.42".to_owned(),
+            build: 42,
+            published_at: "2026-11-26T12:00:00Z".to_owned(),
+            expires_at: None,
+            notes_url: None,
+            highlights: Vec::new(),
+            artifacts: vec![zip.clone()],
+        };
+        assert_eq!(worker.download_and_stage(&release, &zip).await, Ok(None));
+        assert!(guard_fixture.logged("stage").is_empty());
+
+        // 4. Failed install_on_quit during disposal of the prior bundle is not overwritten by stale Ready.
+        let discard_fixture = Fixture::new(41, true).await;
+        discard_fixture.publish(42);
+        assert!(matches!(discard_fixture.check().await, UpdateStatus::Ready { .. }));
+
+        let (entered_tx3, entered_rx3) = std_mpsc::channel();
+        let (release_tx3, release_rx3) = std_mpsc::channel();
+        *discard_fixture.installer.discard_gate.lock().unwrap() = Some(StageGate {
+            entered: entered_tx3,
+            release: release_rx3,
+        });
+        *discard_fixture.installer.apply_error.lock().unwrap() =
+            Some(ApplyError::NotApplied(InstallError::Failed("swap failed".to_owned())));
+        discard_fixture.publish(43);
+        let before3 = discard_fixture.updater.shared.finished.load(Ordering::SeqCst);
+        discard_fixture.updater.check_now();
+        tokio::task::spawn_blocking(move || entered_rx3.recv().unwrap())
+            .await
+            .unwrap();
+
+        assert!(!discard_fixture.updater.install_on_quit());
+        assert_eq!(
+            discard_fixture.updater.snapshot().status,
+            UpdateStatus::Failed(UpdateFailure::Install)
+        );
+        release_tx3.send(()).unwrap();
+        let mut finished3 = false;
+        for _ in 0..500 {
+            if discard_fixture.updater.shared.finished.load(Ordering::SeqCst) > before3 {
+                finished3 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(finished3, "case 4 worker never finished");
+        assert_eq!(
+            discard_fixture.updater.snapshot().status,
+            UpdateStatus::Failed(UpdateFailure::Install)
+        );
+        assert!(discard_fixture.updater.shared.lock().staged.is_none());
     }
 }

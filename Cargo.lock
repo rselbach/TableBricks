@@ -2945,6 +2945,7 @@ name = "tb-update"
 version = "0.6.8"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "ed25519-dalek",
  "flate2",
  "reqwest",
