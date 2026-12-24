@@ -177,24 +177,43 @@ pub fn build_table_tab(
         && tab.row_menu.is_none()
         && let Some(press) = tab.space_menu
     {
-        context_menu("table-space-ctx", root, Some(press))
-            .item(
-                MenuItem::new("Refresh")
-                    .icon(&icons::REFRESH)
-                    .on_select(|s: &mut AppState| s.reload_active_tab()),
-            )
-            .on_close(|s: &mut AppState| {
+        let mut menu = context_menu("table-space-ctx", root, Some(press)).item(
+            MenuItem::new("Refresh")
+                .icon(&icons::REFRESH)
+                .on_select(|s: &mut AppState| s.reload_active_tab()),
+        );
+        if tab.view_mode == TableViewMode::Data
+            && has_hidden_columns(tab)
+            && let Some(ref page) = tab.page
+        {
+            let all_cols: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
+            menu = menu.item(MenuItem::new("Show All Hidden Columns").on_select(move |s: &mut AppState| {
                 if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                    for name in &all_cols {
+                        t.data_table.show_column(name);
+                    }
                     t.space_menu = None;
                 }
-            })
-            .build(k, layer)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
+            }));
+        }
+        menu.on_close(|s: &mut AppState| {
+            if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                t.space_menu = None;
+            }
+        })
+        .build(k, layer)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
     } else {
         root
     }
+}
+
+fn has_hidden_columns(tab: &TableTabState) -> bool {
+    tab.page
+        .as_ref()
+        .is_some_and(|p| p.columns.iter().any(|c| tab.data_table.is_column_hidden(&c.name)))
 }
 
 fn open_table_space_menu(s: &mut AppState, press: PointerPress) {
@@ -766,11 +785,11 @@ fn build_data_grid(
         .on_select(|s: &mut AppState, row_id, _| s.select_active_tab_row(row_id))
         .on_reorder(|_, _, _, _| {})
         .on_header_secondary_press(|s: &mut AppState, col_id, press, _| {
-            if col_id != "#" {
-                s.clear_active_session_menus();
-                if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-                    t.header_menu = Some((col_id.to_owned(), press));
-                }
+            s.clear_active_session_menus();
+            if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut)
+                && (col_id != "#" || has_hidden_columns(t) || t.sort.is_some())
+            {
+                t.header_menu = Some((col_id.to_owned(), press));
             }
         })
         .build(s, k)
@@ -882,41 +901,48 @@ fn build_data_grid(
     }
 
     if let Some((col_id, press)) = &tab.header_menu {
-        let sort_asc_col = col_id.clone();
-        let sort_desc_col = col_id.clone();
-        let hide_col = col_id.clone();
-        let reset_col = col_id.clone();
         let all_cols: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
         let any_hidden = all_cols.iter().any(|name| tab.data_table.is_column_hidden(name));
 
-        let mut menu = context_menu("table-col-ctx", grid_host, Some(*press))
-            .item(MenuItem::new("Sort Ascending").on_select(move |s: &mut AppState| {
-                s.sort_active_tab(sort_asc_col.clone(), true);
-            }))
-            .item(MenuItem::new("Sort Descending").on_select(move |s: &mut AppState| {
-                s.sort_active_tab(sort_desc_col.clone(), false);
-            }));
+        let mut menu = context_menu("table-col-ctx", grid_host, Some(*press));
+        if col_id != "#" {
+            let sort_asc_col = col_id.clone();
+            let sort_desc_col = col_id.clone();
+            let hide_col = col_id.clone();
+            let reset_col = col_id.clone();
+            menu = menu
+                .item(MenuItem::new("Sort Ascending").on_select(move |s: &mut AppState| {
+                    s.sort_active_tab(sort_asc_col.clone(), true);
+                }))
+                .item(MenuItem::new("Sort Descending").on_select(move |s: &mut AppState| {
+                    s.sort_active_tab(sort_desc_col.clone(), false);
+                }));
 
-        if tab.sort.is_some() {
+            if tab.sort.is_some() {
+                menu = menu.item(MenuItem::new("Clear Sort").on_select(|s: &mut AppState| {
+                    s.clear_active_tab_sort();
+                }));
+            }
+
+            menu = menu
+                .separator()
+                .item(MenuItem::new("Hide Column").on_select(move |s: &mut AppState| {
+                    if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                        t.data_table.hide_column(hide_col.clone());
+                        t.header_menu = None;
+                    }
+                }))
+                .item(MenuItem::new("Reset Width").on_select(move |s: &mut AppState| {
+                    if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
+                        t.data_table.reset_column_width(&reset_col);
+                        t.header_menu = None;
+                    }
+                }));
+        } else if tab.sort.is_some() {
             menu = menu.item(MenuItem::new("Clear Sort").on_select(|s: &mut AppState| {
                 s.clear_active_tab_sort();
             }));
         }
-
-        menu = menu
-            .separator()
-            .item(MenuItem::new("Hide Column").on_select(move |s: &mut AppState| {
-                if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-                    t.data_table.hide_column(hide_col.clone());
-                    t.header_menu = None;
-                }
-            }))
-            .item(MenuItem::new("Reset Width").on_select(move |s: &mut AppState| {
-                if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
-                    t.data_table.reset_column_width(&reset_col);
-                    t.header_menu = None;
-                }
-            }));
 
         if any_hidden {
             menu = menu.item(MenuItem::new("Show All Hidden Columns").on_select(move |s: &mut AppState| {

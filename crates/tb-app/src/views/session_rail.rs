@@ -139,9 +139,7 @@ pub fn build(
         })
         .on_set_value(move |s: &mut AppState, value, _| {
             s.set_session_rail_width(value as f32, window_w);
-            if s.settings_save_error.is_none() {
-                s.persist_settings();
-            }
+            s.persist_layout_settings();
         });
 
     if s.session_rail_drag_saved_width.is_some() {

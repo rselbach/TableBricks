@@ -1143,6 +1143,7 @@ impl TableTabState {
 
     pub fn apply_page(&mut self, page: TablePage, clear_staged: bool) {
         let row_count = page.rows.len();
+        let col_count = page.columns.len();
         let auto_select = self.auto_select_first_row;
         self.auto_select_first_row = false;
         self.accept_page_request();
@@ -1156,14 +1157,24 @@ impl TableTabState {
             self.editing_cell = None;
             self.clear_staged();
             self.rebuild_diff_state();
+        } else if self.editing_cell.as_ref().is_some_and(|e| e.col_idx >= col_count) {
+            self.editing_cell = None;
         }
         if auto_select && row_count > 0 {
-            self.selection = GridSelection::Cell(RowKey::Existing(0), 0);
+            self.selection = if col_count > 0 {
+                GridSelection::Cell(RowKey::Existing(0), 0)
+            } else {
+                GridSelection::Row(RowKey::Existing(0))
+            };
             self.data_table.select("r-0".to_owned());
         } else if let Some(RowKey::Existing(sel)) = self.selection.row()
             && sel >= row_count
         {
             self.clear_selection();
+        } else if let GridSelection::Cell(row_key, col_idx) = self.selection
+            && col_idx >= col_count
+        {
+            self.selection = GridSelection::Row(row_key);
         }
     }
 
@@ -1545,17 +1556,24 @@ impl QueryResultTabState {
         clear_staged: bool,
     ) {
         let row_count = statement.rows.len();
+        let col_count = statement.columns.len();
         self.statement = statement;
         self.pending_statement = None;
         if clear_staged {
             self.editing_cell = None;
             self.clear_staged();
             self.rebuild_diff_state(engine);
+        } else if self.editing_cell.as_ref().is_some_and(|e| e.col_idx >= col_count) {
+            self.editing_cell = None;
         }
         if let Some(RowKey::Existing(sel)) = self.selection.row()
             && sel >= row_count
         {
             self.clear_selection();
+        } else if let GridSelection::Cell(row_key, col_idx) = self.selection
+            && col_idx >= col_count
+        {
+            self.selection = GridSelection::Row(row_key);
         }
     }
 
@@ -2746,6 +2764,7 @@ pub struct AppState {
     pub appearance: ColorScheme,
     pub record_query_history: bool,
     pub settings_save_error: Option<String>,
+    pub settings_load_failed: bool,
     pub status_notice: Option<StatusNotice>,
     pub worker: Option<WorkerBridge>,
     pub update: UpdateUiState,
@@ -2860,6 +2879,7 @@ impl AppState {
             appearance: ColorScheme::System,
             record_query_history: true,
             settings_save_error: None,
+            settings_load_failed: false,
             status_notice: None,
             worker: None,
             update: UpdateUiState::default(),
@@ -3226,10 +3246,8 @@ impl AppState {
 
     pub fn finish_session_rail_drag(&mut self) {
         let saved = self.session_rail_drag_saved_width.take();
-        if saved.is_none_or(|prev| (prev - self.session_rail_width).abs() > f32::EPSILON)
-            && self.settings_save_error.is_none()
-        {
-            self.persist_settings();
+        if saved.is_none_or(|prev| (prev - self.session_rail_width).abs() > f32::EPSILON) {
+            self.persist_layout_settings();
         }
     }
 
@@ -3244,18 +3262,14 @@ impl AppState {
         if delta.is_finite() {
             let next = self.clamped_session_rail_width(window_w) + delta;
             self.set_session_rail_width(next, window_w);
-            if self.settings_save_error.is_none() {
-                self.persist_settings();
-            }
+            self.persist_layout_settings();
         }
     }
 
     pub fn reset_session_rail_width(&mut self) {
         self.session_rail_width = SESSION_RAIL_DEFAULT_WIDTH;
         self.session_rail_drag_saved_width = None;
-        if self.settings_save_error.is_none() {
-            self.persist_settings();
-        }
+        self.persist_layout_settings();
     }
 
     pub fn alloc_session_id(&mut self) -> SessionId {
@@ -3612,7 +3626,6 @@ impl AppState {
                 session.workspace_dirty = false;
                 return None;
             };
-            session.workspace_dirty = false;
             Some((
                 scope,
                 session.profile.id,
@@ -3630,6 +3643,9 @@ impl AppState {
         }
         let mut next_state = self.workspace_states.get(&conn_id).cloned().unwrap_or_default();
         if !next_state.set_database(scope, snapshot) {
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.workspace_dirty = false;
+            }
             return;
         }
         let store = (!self.workspace_load_errors.contains(&conn_id))
@@ -3641,6 +3657,9 @@ impl AppState {
             } else {
                 self.workspace_states.insert(conn_id, next_state);
             }
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.workspace_dirty = false;
+            }
             return;
         };
         match store.save(conn_id, &next_state) {
@@ -3650,8 +3669,14 @@ impl AppState {
                 } else {
                     self.workspace_states.insert(conn_id, next_state);
                 }
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.workspace_dirty = false;
+                }
             }
             Err(err) => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.workspace_dirty = true;
+                }
                 self.set_notice(
                     format!("Failed to autosave queries for \"{conn_name}\": {err}"),
                     true,
@@ -9126,6 +9151,7 @@ impl AppState {
                         f32::from(width).clamp(SESSION_RAIL_MIN_WIDTH, SESSION_RAIL_MAX_WIDTH);
                 }
                 self.settings_save_error = None;
+                self.settings_load_failed = false;
             }
             Err(err) => {
                 let defaults = AppSettings {
@@ -9134,6 +9160,7 @@ impl AppState {
                 };
                 self.appearance = appearance_from_pref(defaults.appearance);
                 self.record_query_history = defaults.record_query_history;
+                self.settings_load_failed = true;
                 self.settings_save_error = Some(format!(
                     "Failed to load settings from disk ({err}). Query history recording has been paused until settings are saved or fixed."
                 ));
@@ -9143,6 +9170,13 @@ impl AppState {
                 );
             }
         }
+    }
+
+    pub fn persist_layout_settings(&mut self) {
+        if self.settings_save_error.is_some() {
+            return;
+        }
+        self.persist_settings();
     }
 
     pub fn persist_settings(&mut self) {
@@ -9160,8 +9194,14 @@ impl AppState {
             ),
             ..AppSettings::default()
         };
-        match store.save(&settings) {
+        let result = if self.settings_load_failed {
+            store.backup_and_save(&settings).map(|_| ())
+        } else {
+            store.save(&settings)
+        };
+        match result {
             Ok(()) => {
+                self.settings_load_failed = false;
                 let had_error = self.settings_save_error.take().is_some();
                 if had_error
                     && self.status_notice.as_ref().is_some_and(|n| {
@@ -10400,5 +10440,192 @@ mod tests {
                 .as_ref()
                 .is_some_and(|n| n.is_error && n.message.contains("Couldn't restart"))
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn corrupt_settings_backed_up_on_explicit_save_and_skipped_for_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let corrupt = b"{greendale corrupt";
+        std::fs::write(&path, corrupt).expect("write corrupt settings");
+
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        s.persist_enabled = true;
+        s.load_settings_from(path.clone());
+        assert!(s.settings_load_failed);
+        assert!(s.settings_save_error.is_some());
+
+        s.finish_session_rail_drag();
+        s.reset_session_rail_width();
+        assert_eq!(std::fs::read(&path).expect("still corrupt"), corrupt);
+
+        s.set_record_query_history(false);
+        assert!(!s.settings_load_failed);
+        assert!(s.settings_save_error.is_none());
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings.json.backup-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).expect("read backup"), corrupt);
+        assert!(
+            !SettingsStore::at(path)
+                .load()
+                .expect("reloaded settings")
+                .record_query_history
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn flush_session_workspace_state_keeps_dirty_flag_on_save_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        s.persist_enabled = true;
+        s.workspace_state_dir = Some(dir.path().to_path_buf());
+
+        let profile = ConnectionProfile::new_sqlite("Greendale", ":memory:");
+        let conn_id = profile.id;
+        let sid = s.alloc_session_id();
+        let tid = s.alloc_tab_id();
+        let mut session = SessionState::new(sid, profile, RequestId::new(1));
+        session.workspace_scope = Some("sqlite".to_owned());
+        session.tabs.push(WorkspaceTab::new_query(
+            tid,
+            "Q".to_owned(),
+            "SELECT 'troy'".to_owned(),
+            None,
+        ));
+        session.workspace_dirty = false;
+        s.sessions.insert(sid, session);
+        s.workspace_states.insert(conn_id, ConnectionWorkspaceState::default());
+
+        let blocked_path = dir.path().join(format!("{conn_id}.json"));
+        std::fs::create_dir(&blocked_path).expect("block workspace file with dir");
+        s.flush_session_workspace_state(sid);
+        assert!(s.sessions[&sid].workspace_dirty);
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| n.is_error && n.message.contains("Failed to autosave"))
+        );
+
+        std::fs::remove_dir(&blocked_path).expect("unblock workspace file");
+        s.flush_dirty_workspace_states();
+        assert!(!s.sessions[&sid].workspace_dirty);
+        assert!(blocked_path.is_file());
+    }
+
+    #[test]
+    fn shrinking_columns_downgrades_cell_selection_and_clears_oob_editor() {
+        let cols_3 = [
+            ColumnMeta {
+                name: "id".to_owned(),
+                data_type: "int4".to_owned(),
+                udt_name: "int4".to_owned(),
+                nullable: false,
+                default_expr: None,
+                is_primary_key: true,
+                is_unique: false,
+                comment: None,
+                foreign_key: None,
+            },
+            ColumnMeta {
+                name: "name".to_owned(),
+                data_type: "text".to_owned(),
+                udt_name: "text".to_owned(),
+                nullable: true,
+                default_expr: None,
+                is_primary_key: false,
+                is_unique: false,
+                comment: None,
+                foreign_key: None,
+            },
+            ColumnMeta {
+                name: "note".to_owned(),
+                data_type: "text".to_owned(),
+                udt_name: "text".to_owned(),
+                nullable: true,
+                default_expr: None,
+                is_primary_key: false,
+                is_unique: false,
+                comment: None,
+                foreign_key: None,
+            },
+        ];
+        let cols_2 = cols_3[..2].to_vec();
+        let row_2 = vec![CellValue::Int(1), CellValue::Text("Abed".to_owned())];
+
+        let mut tab = TableTabState::new(
+            TabId::new(1),
+            DbEngine::Postgres,
+            "public".to_owned(),
+            "students".to_owned(),
+            DbObjectKind::Table,
+            None,
+            None,
+        );
+        tab.staged
+            .stage_cell_edit_with_raw(0, &row_2, None, 1, StagedCellValue::Literal("Troy".to_owned()));
+        tab.selection = GridSelection::Cell(RowKey::Existing(0), 2);
+        tab.editing_cell = Some(ActiveCellEdit {
+            row_key: RowKey::Existing(0),
+            col_idx: 2,
+            edit: TextEdit::new("study"),
+            origin: EditOrigin::Literal,
+        });
+        tab.apply_page(
+            TablePage {
+                columns: cols_2.clone(),
+                rows: vec![row_2.clone()],
+                raw_rows: Vec::new(),
+                offset: 0,
+                limit: 100,
+                has_more: false,
+                foreign_keys: Vec::new(),
+                total_rows_estimate: Some(1),
+                total_is_exact: true,
+                elapsed_ms: 1,
+                transaction_support: TableTransactionSupport::Supported,
+            },
+            false,
+        );
+        assert_eq!(tab.selection, GridSelection::Row(RowKey::Existing(0)));
+        assert!(tab.editing_cell.is_none());
+        assert!(tab.staged.has_changes());
+
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-sql-editor-dark")
+            else { panic!("missing SQL scene") };
+        scene(&mut s);
+        let Some(res) = s
+            .active_session_mut()
+            .and_then(SessionState::active_query_tab_mut)
+            .and_then(|q| q.results.get_mut(0))
+            else { panic!("missing query result") };
+        res.staged
+            .stage_cell_edit_with_raw(0, &row_2, None, 1, StagedCellValue::Literal("Troy".to_owned()));
+        res.selection = GridSelection::Cell(RowKey::Existing(0), 2);
+        res.editing_cell = Some(ActiveCellEdit {
+            row_key: RowKey::Existing(0),
+            col_idx: 2,
+            edit: TextEdit::new("room"),
+            origin: EditOrigin::Literal,
+        });
+        let mut stmt = res.statement.clone();
+        stmt.columns = cols_2;
+        stmt.rows = vec![row_2];
+        stmt.raw_rows.clear();
+        res.apply_refreshed_statement(DbEngine::Postgres, stmt, false);
+        assert_eq!(res.selection, GridSelection::Row(RowKey::Existing(0)));
+        assert!(res.editing_cell.is_none());
+        assert!(res.staged.has_changes());
     }
 }

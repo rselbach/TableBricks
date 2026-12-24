@@ -364,7 +364,9 @@ pub fn build_form(s: &AppState, form: &ConnectionFormState, k: &Kit, layer: &mut
             .child(Field::new().label("SSL Mode").control(ssl_select).build(k));
 
         if matches!(form.ssl_mode, SslMode::VerifyCa | SslMode::VerifyFull | SslMode::Require)
-            || !form.cert.text.is_empty() || !form.key.text.is_empty()
+            || !form.ca_cert.text.is_empty()
+            || !form.cert.text.is_empty()
+            || !form.key.text.is_empty()
         {
             card = card.child(
                 row()

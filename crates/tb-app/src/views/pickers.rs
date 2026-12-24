@@ -388,11 +388,23 @@ fn handle_picker_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx) -> bool
 }
 
 fn activate_highlighted(s: &mut AppState, tx: &mut Tx) {
-    let idx = match &s.overlay {
-        OverlayState::Picker(p) => p.highlighted,
+    let entries = match &s.overlay {
+        OverlayState::Picker(picker) => collect_entries(s, picker, false),
         _ => return,
     };
-    activate_index(s, idx, tx);
+    if entries.is_empty() {
+        return;
+    }
+    let idx = match &mut s.overlay {
+        OverlayState::Picker(picker) => {
+            let clamped = picker.highlighted.min(entries.len() - 1);
+            picker.highlighted = clamped;
+            clamped
+        }
+        _ => return,
+    };
+    let mut entries = entries;
+    activate_entry(s, entries.swap_remove(idx), tx);
 }
 
 fn activate_index(s: &mut AppState, idx: usize, tx: &mut Tx) {
@@ -403,6 +415,10 @@ fn activate_index(s: &mut AppState, idx: usize, tx: &mut Tx) {
     let Some(entry) = entries.into_iter().nth(idx) else {
         return;
     };
+    activate_entry(s, entry, tx);
+}
+
+fn activate_entry(s: &mut AppState, entry: PickerEntry, tx: &mut Tx) {
     match entry {
         PickerEntry::Database { name, .. } => {
             s.open_database_session(name, tx);

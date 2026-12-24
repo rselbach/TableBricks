@@ -373,62 +373,70 @@ impl ConnectionStore {
     /// Moves an existing corrupt or unreadable store out of the way to a unique sibling backup path
     /// and initializes an empty store in its place.
     pub fn backup_and_reset(&self) -> Result<Option<PathBuf>, StorageError> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(_) => {
-                let parent = self
-                    .path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let file_name = self
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("connections.json");
-                let stamp = Utc::now().timestamp_millis();
-                let mut backup_path = None;
-                for attempt in 0u32..1000 {
-                    let suffix = if attempt == 0 {
-                        format!("{file_name}.backup-{stamp}")
-                    } else {
-                        format!("{file_name}.backup-{stamp}-{attempt}")
-                    };
-                    let candidate = parent.join(suffix);
-                    match fs::symlink_metadata(&candidate) {
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            backup_path = Some(candidate);
-                            break;
-                        }
-                        Ok(_) => continue,
-                        Err(err) => return Err(StorageError::Io(err.to_string())),
-                    }
-                }
-                let backup_path = backup_path.ok_or_else(|| {
-                    StorageError::Io("unable to allocate unique backup path for connections file".to_owned())
-                })?;
-                fs::rename(&self.path, &backup_path).map_err(|e| StorageError::Io(e.to_string()))?;
-                if let Err(save_err) = self.save(&StoreData::default()) {
-                    if let Err(restore_err) = fs::rename(&backup_path, &self.path) {
-                        return Err(StorageError::Io(format!(
-                            "{save_err}; also failed to restore backup from {}: {restore_err}",
-                            backup_path.display()
-                        )));
-                    }
-                    return Err(save_err);
-                }
-                Ok(Some(backup_path))
+        let backup_path = backup_existing_file(&self.path, "connections.json")?;
+        if let Err(save_err) = self.save(&StoreData::default()) {
+            if let Some(ref bp) = backup_path
+                && let Err(restore_err) = fs::rename(bp, &self.path)
+            {
+                return Err(StorageError::Io(format!(
+                    "{save_err}; also failed to restore backup from {}: {restore_err}",
+                    bp.display()
+                )));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.save(&StoreData::default())?;
-                Ok(None)
-            }
-            Err(err) => Err(StorageError::Io(err.to_string())),
+            return Err(save_err);
         }
+        Ok(backup_path)
     }
 
     /// Atomically writes connection data via a temporary sibling file and rename.
     pub fn save(&self, data: &StoreData) -> Result<(), StorageError> {
         atomic_write_json(&self.path, data)
+    }
+}
+
+fn backup_existing_file(path: &Path, default_name: &str) -> Result<Option<PathBuf>, StorageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                return Err(StorageError::Io(format!(
+                    "refusing to back up directory {}",
+                    path.display()
+                )));
+            }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(default_name);
+            let stamp = Utc::now().timestamp_millis();
+            let mut backup_path = None;
+            for attempt in 0u32..1000 {
+                let suffix = if attempt == 0 {
+                    format!("{file_name}.backup-{stamp}")
+                } else {
+                    format!("{file_name}.backup-{stamp}-{attempt}")
+                };
+                let candidate = parent.join(suffix);
+                match fs::symlink_metadata(&candidate) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        backup_path = Some(candidate);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(err) => return Err(StorageError::Io(err.to_string())),
+                }
+            }
+            let backup_path = backup_path.ok_or_else(|| {
+                StorageError::Io(format!("unable to allocate unique backup path for {file_name}"))
+            })?;
+            fs::rename(path, &backup_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            Ok(Some(backup_path))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(StorageError::Io(err.to_string())),
     }
 }
 
@@ -473,6 +481,24 @@ impl SettingsStore {
     /// Atomically writes settings via a temporary sibling file and rename.
     pub fn save(&self, settings: &AppSettings) -> Result<(), StorageError> {
         atomic_write_json(&self.path, settings)
+    }
+
+    /// Moves an existing unreadable or corrupt settings file to a unique sibling backup path
+    /// before saving `settings`, restoring the backup if saving fails.
+    pub fn backup_and_save(&self, settings: &AppSettings) -> Result<Option<PathBuf>, StorageError> {
+        let backup_path = backup_existing_file(&self.path, "settings.json")?;
+        if let Err(save_err) = self.save(settings) {
+            if let Some(ref bp) = backup_path
+                && let Err(restore_err) = fs::rename(bp, &self.path)
+            {
+                return Err(StorageError::Io(format!(
+                    "{save_err}; also failed to restore backup from {}: {restore_err}",
+                    bp.display()
+                )));
+            }
+            return Err(save_err);
+        }
+        Ok(backup_path)
     }
 }
 
@@ -1043,5 +1069,43 @@ mod tests {
         let target = root.path().join("unused-target");
         migrate_legacy_dir(&missing, &target);
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn settings_store_backup_and_save_preserves_corrupt_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("settings.json");
+        let corrupt = b"{greendale broken";
+        fs::write(&path, corrupt).expect("write corrupt settings");
+
+        let store = SettingsStore::at(path.clone());
+        let next = AppSettings {
+            record_query_history: false,
+            ..AppSettings::default()
+        };
+        let backup = store
+            .backup_and_save(&next)
+            .expect("backup_and_save")
+            .expect("backup path");
+        assert_eq!(fs::read(&backup).expect("read backup"), corrupt);
+        assert_eq!(store.load().expect("reload settings"), next);
+
+        let dir_path = root.path().join("settings-dir.json");
+        fs::create_dir(&dir_path).expect("create settings directory");
+        let dir_err = SettingsStore::at(dir_path.clone())
+            .backup_and_save(&next)
+            .expect_err("directory must not be backed up");
+        assert!(matches!(dir_err, StorageError::Io(_)));
+        assert!(dir_path.is_dir());
+        assert!(
+            !fs::read_dir(root.path())
+                .expect("read root dir")
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("settings-dir.json.backup-")
+                })
+        );
     }
 }

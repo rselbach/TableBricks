@@ -15407,3 +15407,106 @@ fn inline_editor_stays_open_when_validation_fails_on_navigation() {
     assert!(res.row_menu.is_none());
     assert!(res.editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == 1));
 }
+
+#[test]
+fn m7_ca_cert_visibility_hidden_column_recovery_and_picker_clamp() {
+    // Medium #24: non-empty ca_cert remains visible even when ssl_mode is Disable.
+    let mut rt = sample_runtime(true);
+    rt.update(|s, tx| {
+        s.open_new_connection_form(tx);
+        if let OverlayState::ConnectionForm(ref mut form) = s.overlay {
+            form.ssl_mode = tb_core::SslMode::Disable;
+            form.ca_cert.text = "/certs/greendale.pem".to_owned();
+        }
+    });
+    settle_frames(&mut rt);
+    assert!(rt.find("form-ca-cert").is_some(), "expected form-ca-cert to stay visible when non-empty");
+
+    // Medium #25: hiding all data columns remains recoverable from "#" header and space menus.
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+    let col_names: Vec<String> = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .and_then(|t| t.page.as_ref())
+        .expect("table page")
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(!col_names.is_empty());
+
+    rt.update(|s, _| {
+        let t = s
+            .active_session_mut()
+            .and_then(SessionState::active_table_tab_mut)
+            .expect("table tab");
+        for name in &col_names {
+            t.data_table.hide_column(name.clone());
+        }
+    });
+    settle_frames(&mut rt);
+    let gutter_hdr = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.role == "columnheader" && el.label.as_deref() == Some("#"))
+        .expect("gutter header")
+        .rect;
+    right_click(&mut rt, gutter_hdr[0] + 6.0, gutter_hdr[1] + 6.0);
+    click_menu_item(&mut rt, "Show All Hidden Columns");
+    let any_still_hidden = &rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .expect("table tab")
+        .data_table;
+    assert!(
+        col_names.iter().all(|name| !any_still_hidden.is_column_hidden(name)),
+        "expected '#' header menu to restore all hidden columns"
+    );
+
+    rt.update(|s, _| {
+        let t = s
+            .active_session_mut()
+            .and_then(SessionState::active_table_tab_mut)
+            .expect("table tab");
+        for name in &col_names {
+            t.data_table.hide_column(name.clone());
+        }
+    });
+    settle_frames(&mut rt);
+    let space_anchor = element_rect(&rt, "data-grid-clip");
+    right_click(&mut rt, space_anchor[0] + space_anchor[2] - 20.0, space_anchor[1] + space_anchor[3] - 20.0);
+    click_menu_item(&mut rt, "Show All Hidden Columns");
+    let t = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_table_tab)
+        .expect("table tab");
+    assert!(
+        col_names.iter().all(|name| !t.data_table.is_column_hidden(name)),
+        "expected table space menu to restore all hidden columns"
+    );
+
+    // Medium #26: picker Enter clamps highlighted index after backing list shrinks.
+    rt.update(|s, tx| {
+        if let Some(connected) = s.active_session_mut().and_then(|sess| sess.status.as_connected_mut()) {
+            connected.objects.truncate(3);
+        }
+        s.open_picker(PickerKind::QuickJump, tx);
+        if let OverlayState::Picker(ref mut p) = s.overlay {
+            p.highlighted = 2;
+        }
+        if let Some(connected) = s.active_session_mut().and_then(|sess| sess.status.as_connected_mut()) {
+            connected.objects.truncate(1);
+        }
+    });
+    settle_frames(&mut rt);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt);
+    assert!(
+        matches!(rt.state.overlay, OverlayState::None),
+        "expected picker Enter to clamp and activate the remaining object"
+    );
+}
