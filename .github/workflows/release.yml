@@ -301,8 +301,29 @@ jobs:
             arch: arm64
             rpm_arch: aarch64
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     steps:
+      - name: Install build and packaging dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            dpkg-dev \
+            elfutils \
+            file \
+            git \
+            libxkbcommon-dev \
+            pkg-config \
+            rpm \
+            zstd
+
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -317,23 +338,20 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: scripts/resolve-release-version.sh --github-output
 
-      - name: Install packaging dependencies
-        run: |
-          missing=()
-          for pkg in rpm dpkg-dev libxkbcommon-dev; do
-            if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -qx 'install ok installed'; then
-              missing+=("${pkg}")
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            if ! NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"; then
-              sudo apt-get update
-              NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"
-            fi
-          fi
-
       - name: Install Rust toolchain
         run: |
+          export RUSTUP_HOME="${HOME}/.rustup"
+          export CARGO_HOME="${HOME}/.cargo"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          fi
+          {
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_HOME=${CARGO_HOME}"
+          } >>"${GITHUB_ENV}"
+          echo "${CARGO_HOME}/bin" >>"${GITHUB_PATH}"
+          export PATH="${CARGO_HOME}/bin:${PATH}"
           rustup show active-toolchain
           rustc --version
           cargo --version
@@ -341,7 +359,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: linux-release-${{ matrix.arch }}-v2
+          shared-key: linux-release-ubuntu2204-${{ matrix.arch }}-v1
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
       - name: Build and package DEB and RPM (amd64)
@@ -361,6 +379,25 @@ jobs:
           scripts/package-linux.sh \
             --version "${{ steps.resolve.outputs.version }}" \
             --release 1
+
+      - name: Verify glibc baseline
+        run: |
+          ldd --version | head -n 1
+          bins=(target/release/tb-app)
+          if [[ "${{ matrix.arch }}" == "amd64" ]]; then
+            bins+=(target/release/tb-update-tool)
+          fi
+          for bin in "${bins[@]}"; do
+            ver_info="$(readelf --version-info --wide "${bin}")"
+            glibc_syms="$(printf '%s\n' "${ver_info}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true)"
+            bad_syms="$(printf '%s\n' "${glibc_syms}" \
+              | sort -u \
+              | awk -F'[_.]' 'NF >= 3 && ($2 + 0 > 2 || ($2 + 0 == 2 && $3 + 0 > 35))')"
+            if [[ -n "${bad_syms}" ]]; then
+              echo "::error::${bin} requires glibc newer than 2.35: ${bad_syms}" >&2
+              exit 1
+            fi
+          done
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -66,30 +66,44 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     steps:
+      - name: Install Linux build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            libxkbcommon-dev \
+            pkg-config \
+            zstd
+
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
-      - name: Install Linux build dependencies
-        run: |
-          missing=()
-          for pkg in libxkbcommon-dev; do
-            if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -qx 'install ok installed'; then
-              missing+=("${pkg}")
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            if ! NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"; then
-              sudo apt-get update
-              NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y --no-install-recommends "${missing[@]}"
-            fi
-          fi
-
       - name: Install Rust toolchain
         run: |
+          export RUSTUP_HOME="${HOME}/.rustup"
+          export CARGO_HOME="${HOME}/.cargo"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain none --profile minimal --no-modify-path
+          fi
+          {
+            echo "RUSTUP_HOME=${RUSTUP_HOME}"
+            echo "CARGO_HOME=${CARGO_HOME}"
+          } >>"${GITHUB_ENV}"
+          echo "${CARGO_HOME}/bin" >>"${GITHUB_PATH}"
+          export PATH="${CARGO_HOME}/bin:${PATH}"
           rustup show active-toolchain
           rustc --version
           cargo --version
@@ -97,7 +111,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: linux-release-${{ matrix.arch }}-v2
+          shared-key: linux-release-ubuntu2204-${{ matrix.arch }}-v1
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
       - name: Warm release dependencies (amd64)
