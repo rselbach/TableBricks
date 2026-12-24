@@ -317,9 +317,34 @@ impl Updater {
         self.shared.host.changed();
         let (reply, answer) = std_mpsc::channel();
         if self.commands.send(Command::Restart(reply)).is_err() {
+            self.restore_after_restart_channel_failure();
             return false;
         }
-        answer.recv().unwrap_or(false)
+        match answer.recv() {
+            Ok(relaunching) => relaunching,
+            Err(_) => {
+                self.restore_after_restart_channel_failure();
+                false
+            }
+        }
+    }
+
+    fn restore_after_restart_channel_failure(&self) {
+        let restored = {
+            let mut state = self.shared.lock();
+            if matches!(state.status, UpdateStatus::Installing { .. }) {
+                state.status = match state.staged.as_ref() {
+                    Some(entry) => entry.ready_status(),
+                    None => UpdateStatus::Failed(UpdateFailure::Install),
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if restored {
+            self.shared.host.changed();
+        }
     }
 
     /// Swaps a staged update into place without relaunching during normal app shutdown.
@@ -1583,5 +1608,80 @@ mod tests {
             UpdateStatus::Failed(UpdateFailure::Install)
         );
         assert!(discard_fixture.updater.shared.lock().staged.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_to_update_restores_ready_when_worker_channel_fails() {
+        let make_updater = || {
+            let host = Arc::new(FakeHost::default());
+            let installer = Arc::new(FakeInstaller::new(true));
+            let dir = tempfile::tempdir().unwrap();
+            let release = Release {
+                schema: SCHEMA,
+                app: crate::BUNDLE_ID.to_owned(),
+                channel: CHANNEL.to_owned(),
+                version: "0.2.42".to_owned(),
+                build: 42,
+                published_at: "2026-11-26T12:00:00Z".to_owned(),
+                expires_at: None,
+                notes_url: Some("https://github.com/rselbach/TableBricks/releases/tag/v0.2.42".to_owned()),
+                highlights: vec!["Greendale restart recovery".to_owned()],
+                artifacts: Vec::new(),
+            };
+            let entry = StagedEntry {
+                staged: Staged::detached(
+                    PathBuf::from("/Applications/.tablebricks-update-42"),
+                    PathBuf::from("/Applications/TableBricks.app"),
+                    Expected::for_release(&release, OsVersion::parse("14.0").unwrap(), "anything"),
+                ),
+                notes_url: release.notes_url.clone(),
+                highlights: release.highlights.clone(),
+            };
+            let ready = entry.ready_status();
+            let shared = Arc::new(Shared {
+                state: Mutex::new(State {
+                    status: ready.clone(),
+                    prefs: Prefs::fresh(true),
+                    staged: Some(entry),
+                    download_url: None,
+                    notes_url: release.notes_url.clone(),
+                    stranded: false,
+                    failed_build: None,
+                }),
+                prefs_write: Mutex::new(()),
+                prefs_file: dir.path().join("updater.json"),
+                host: host.clone(),
+                finished: AtomicUsize::new(0),
+            });
+            let (commands, receiver) = mpsc::unbounded_channel();
+            let updater = Updater {
+                shared,
+                installer,
+                commands,
+            };
+            (updater, receiver, host, ready, dir)
+        };
+
+        // 1. Command receiver dropped (commands.send fails).
+        let (updater, receiver, host, ready, _dir) = make_updater();
+        drop(receiver);
+        assert!(!updater.restart_to_update());
+        assert_eq!(updater.snapshot().status, ready);
+        assert_eq!(host.changes.load(Ordering::SeqCst), 2);
+
+        // 2. Worker receives Command::Restart and drops reply without sending (answer.recv fails).
+        let (updater2, mut receiver2, host2, ready2, _dir2) = make_updater();
+        let drop_task = tokio::spawn(async move {
+            if let Some(Command::Restart(reply)) = receiver2.recv().await {
+                drop(reply);
+            }
+        });
+        let returned = tokio::task::spawn_blocking(move || (updater2.restart_to_update(), updater2))
+            .await
+            .unwrap();
+        drop_task.await.unwrap();
+        assert!(!returned.0);
+        assert_eq!(returned.1.snapshot().status, ready2);
+        assert_eq!(host2.changes.load(Ordering::SeqCst), 2);
     }
 }

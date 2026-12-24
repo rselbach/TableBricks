@@ -1246,6 +1246,28 @@ async fn worker_loop(
         let worker = Arc::clone(&worker);
         let credentials = &worker.credentials;
         let active_cancels = &worker.active_cancels;
+        // Register ownership in command order, before any asynchronous connection work.
+        let mut select_db_existing = None;
+        match &cmd {
+            WorkerCmd::Connect { session_id, req_id, .. } => {
+                worker.sessions.lock().await.entry(*session_id).or_default().opening = Some(*req_id);
+            }
+            WorkerCmd::SelectDatabase { session_id, req_id, .. } => {
+                let mut map = worker.sessions.lock().await;
+                let slot = map.entry(*session_id).or_default();
+                slot.opening = Some(*req_id);
+                select_db_existing = slot
+                    .active
+                    .as_ref()
+                    .map(|e| (e.profile.clone(), e.password.clone()));
+            }
+            WorkerCmd::Disconnect { session_id } => {
+                worker.sessions.lock().await.remove(session_id);
+                continue;
+            }
+            _ => {}
+        }
+
         let cred_rx = match &cmd {
             WorkerCmd::SaveCredential {
                 service,
@@ -1267,21 +1289,13 @@ async fn worker_loop(
             | WorkerCmd::TestConnection { profile, password_override: prompt_password, .. } => {
                 credentials.password_read(profile, prompt_password)
             }
+            WorkerCmd::SelectDatabase { profile, prompt_password, .. }
+                if select_db_existing.is_none() =>
+            {
+                credentials.password_read(profile, prompt_password)
+            }
             _ => None,
         };
-
-        // Register ownership in command order, before any asynchronous connection work.
-        match &cmd {
-            WorkerCmd::Connect { session_id, req_id, .. }
-            | WorkerCmd::SelectDatabase { session_id, req_id, .. } => {
-                worker.sessions.lock().await.entry(*session_id).or_default().opening = Some(*req_id);
-            }
-            WorkerCmd::Disconnect { session_id } => {
-                worker.sessions.lock().await.remove(session_id);
-                continue;
-            }
-            _ => {}
-        }
 
         let (cancel_handle, cancel_target_session) = match &cmd {
             WorkerCmd::ExecuteSql { req_id, .. } => {
@@ -1322,7 +1336,7 @@ async fn worker_loop(
             if let Some(previous) = previous {
                 drop(previous.await);
             }
-            handle_cmd(&worker, cmd, cancel_handle, cancel_target_session, cred_rx).await;
+            handle_cmd(&worker, cmd, cancel_handle, cancel_target_session, cred_rx, select_db_existing).await;
         });
         if library {
             library_task = Some(task);
@@ -1336,8 +1350,9 @@ async fn handle_cmd(
     cancel_handle: Option<QueryCancelHandle>,
     cancel_target_session: Option<Arc<dyn DbSession>>,
     cred_rx: Option<PendingCredentialRx>,
+    select_db_existing: Option<(ConnectionProfile, Option<String>)>,
 ) {
-    let Worker { sessions, connector, event_tx, waker, active_cancels, query_store, history_events, credentials } = worker_ctx;
+    let Worker { sessions, connector, event_tx, waker, active_cancels, query_store, history_events, .. } = worker_ctx;
     match cmd {
         WorkerCmd::Connect { session_id, req_id, profile, prompt_password, database, preferred_schema } => {
             let password = resolve_password_with_rx(&profile, prompt_password, cred_rx).await;
@@ -1367,20 +1382,14 @@ async fn handle_cmd(
             prompt_password,
             database,
         } => {
-            let existing_session = {
-                let map = sessions.lock().await;
-                map.get(&session_id).and_then(|slot| slot.active.as_ref())
-                    .map(|e| (e.profile.clone(), e.password.clone()))
-            };
-            let (target_profile, pw) = if let Some((bound_profile, bound_pw)) = existing_session {
+            let (target_profile, pw) = if let Some((bound_profile, bound_pw)) = select_db_existing {
                 let resolved_pw = match prompt_password {
                     Some(pw) => (!pw.is_empty()).then_some(pw),
                     None => bound_pw,
                 };
                 (bound_profile, Ok(resolved_pw))
             } else {
-                let fallback_rx = credentials.password_read(&profile, &prompt_password);
-                let resolved = resolve_password_with_rx(&profile, prompt_password, fallback_rx).await;
+                let resolved = resolve_password_with_rx(&profile, prompt_password, cred_rx).await;
                 (profile, resolved)
             };
             worker_ctx.open_session(session_id, req_id, target_profile, pw, OpenTarget::Switch(database)).await;
@@ -2615,5 +2624,199 @@ async fn handle_cmd(
                 ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    struct GatedCredBackend {
+        ops: Mutex<Vec<(&'static str, String)>>,
+        secrets: Mutex<HashMap<String, String>>,
+        write_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    impl GatedCredBackend {
+        fn new(gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>) -> Self {
+            Self {
+                ops: Mutex::new(Vec::new()),
+                secrets: Mutex::new(HashMap::new()),
+                write_gate: Mutex::new(gate),
+            }
+        }
+
+        fn ops_for(&self, service: &str) -> Vec<&'static str> {
+            self.ops
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| s == service)
+                .map(|(op, _)| *op)
+                .collect()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.ops.lock().unwrap().is_empty()
+        }
+    }
+
+    impl CredentialBackend for GatedCredBackend {
+        fn read(&self, service: &str) -> Result<Option<String>, String> {
+            self.ops.lock().unwrap().push(("read", service.to_owned()));
+            Ok(self.secrets.lock().unwrap().get(service).cloned())
+        }
+
+        fn write(&self, service: &str, _account: &str, secret: &str) -> Result<(), String> {
+            self.ops.lock().unwrap().push(("write", service.to_owned()));
+            let gate = self.write_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            self.secrets.lock().unwrap().insert(service.to_owned(), secret.to_owned());
+            Ok(())
+        }
+
+        fn delete(&self, service: &str) -> Result<(), String> {
+            self.ops.lock().unwrap().push(("delete", service.to_owned()));
+            self.secrets.lock().unwrap().remove(service);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn select_database_preserves_keychain_order_and_reuses_active_password() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(GatedCredBackend::new(Some((entered_tx, release_rx))));
+        let captured = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let captured_ref = Arc::clone(&captured);
+        let connector: SessionConnector = Arc::new(move |_profile, password, _database| {
+            let captured_ref = Arc::clone(&captured_ref);
+            Box::pin(async move {
+                captured_ref.lock().unwrap().push(password);
+                Err(DbError::ConnectionFailed("captured".to_owned()))
+            })
+        });
+        let bridge = WorkerBridge::spawn_with_connector_and_credentials(connector, backend.clone()).unwrap();
+
+        let mut profile = ConnectionProfile::new_postgres("Greendale", "db.greendale.edu", "troy");
+        profile.database = Some("campus".to_owned());
+        profile.password_mode = PasswordMode::Keychain;
+        let service = profile.credential_service();
+
+        bridge.send(WorkerCmd::SaveCredential {
+            req_id: RequestId::new(1),
+            connection_id: profile.id,
+            service: service.clone(),
+            account: profile.user.clone(),
+            secret: "troy_old".to_owned(),
+        });
+        entered_rx.recv().unwrap();
+
+        bridge.send(WorkerCmd::SelectDatabase {
+            session_id: SessionId::new(1),
+            req_id: RequestId::new(2),
+            profile: profile.clone(),
+            prompt_password: None,
+            database: "study".to_owned(),
+        });
+        bridge.send(WorkerCmd::DeleteCredential {
+            req_id: RequestId::new(3),
+            connection_id: profile.id,
+            service: service.clone(),
+        });
+        // Give the worker loop a moment to enqueue SelectDatabase and DeleteCredential behind the gated write.
+        std::thread::sleep(Duration::from_millis(50));
+        release_tx.send(()).unwrap();
+
+        let mut saw_failed = false;
+        let mut saw_deleted = false;
+        for _ in 0..400 {
+            for ev in bridge.drain_events() {
+                match ev {
+                    WorkerEvent::OperationFailed { req_id, .. } if req_id == RequestId::new(2) => {
+                        saw_failed = true;
+                    }
+                    WorkerEvent::CredentialDeleted { req_id, .. } if req_id == RequestId::new(3) => {
+                        saw_deleted = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_failed && saw_deleted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_failed && saw_deleted);
+        assert_eq!(backend.ops_for(&service), ["write", "read", "delete"]);
+        assert_eq!(*captured.lock().unwrap(), [Some("troy_old".to_owned())]);
+
+        // Active session SelectDatabase reuses cached password with zero keychain reads.
+        let active_backend = Arc::new(GatedCredBackend::new(None));
+        let active_captured = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let active_captured_ref = Arc::clone(&active_captured);
+        let sqlite_profile = ConnectionProfile::new_sqlite("Local", ":memory:");
+        let active_connector: SessionConnector = Arc::new(move |_profile, password, _database| {
+            let active_captured_ref = Arc::clone(&active_captured_ref);
+            let sqlite_profile = sqlite_profile.clone();
+            Box::pin(async move {
+                active_captured_ref.lock().unwrap().push(password);
+                connect_session(&sqlite_profile, None, None).await
+            })
+        });
+        let active_bridge =
+            WorkerBridge::spawn_with_connector_and_credentials(active_connector, active_backend.clone()).unwrap();
+        active_bridge.send(WorkerCmd::Connect {
+            session_id: SessionId::new(2),
+            req_id: RequestId::new(10),
+            profile: profile.clone(),
+            prompt_password: Some("cached_abed".to_owned()),
+            database: None,
+            preferred_schema: None,
+        });
+        let mut connected = false;
+        for _ in 0..400 {
+            if active_bridge
+                .drain_events()
+                .iter()
+                .any(|ev| matches!(ev, WorkerEvent::Connected { req_id, .. } if *req_id == RequestId::new(10)))
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected);
+        active_bridge.send(WorkerCmd::SelectDatabase {
+            session_id: SessionId::new(2),
+            req_id: RequestId::new(11),
+            profile,
+            prompt_password: None,
+            database: "study".to_owned(),
+        });
+        let mut switched = false;
+        for _ in 0..400 {
+            if active_bridge
+                .drain_events()
+                .iter()
+                .any(|ev| matches!(ev, WorkerEvent::SchemasAndObjectsLoaded { req_id, .. } if *req_id == RequestId::new(11)))
+            {
+                switched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(switched);
+        assert!(active_backend.is_empty());
+        assert_eq!(
+            *active_captured.lock().unwrap(),
+            [Some("cached_abed".to_owned()), Some("cached_abed".to_owned())]
+        );
     }
 }

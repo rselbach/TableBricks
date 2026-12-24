@@ -4931,6 +4931,18 @@ impl AppState {
     }
 
     fn can_close(&mut self, request: &CloseRequest, tx: &mut Tx) -> bool {
+        if matches!(request.target, CloseTarget::App | CloseTarget::Restart)
+            && (self.pending_profile_save.is_some() || self.pending_profile_delete.is_some())
+        {
+            let message = if self.pending_profile_save.is_some() {
+                "Wait for the connection save to finish before closing."
+            } else {
+                "Wait for the connection deletion to finish before closing."
+            };
+            self.set_notice(message, true);
+            return false;
+        }
+
         loop {
             let blocker = self.sessions.iter().find_map(|(&sid, session)| {
                 session.tabs.iter().find_map(|tab| {
@@ -7901,6 +7913,9 @@ impl AppState {
             UpdateHostEvent::Quit => {
                 tx.request_quit_with_reason(QuitReason::Update);
             }
+            UpdateHostEvent::RestartFailed(message) => {
+                self.set_notice(message, true);
+            }
         }
     }
 
@@ -10303,5 +10318,87 @@ mod tests {
         let Some(other_tab) = s.sessions[&sid_b].tabs.iter().find(|t| t.id == tab_b).and_then(WorkspaceTab::as_query) else { panic!("tab_b") };
         assert_eq!(other_tab.saved_query_id, None);
         assert!(other_tab.saved_snapshot.is_empty());
+    }
+
+    #[test]
+    fn can_close_blocks_app_and_restart_during_pending_profile_mutations() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let mut tx = Tx::default();
+        let profile = ConnectionProfile::new_sqlite("Greendale", "/tmp/greendale.db");
+        let sid = s.alloc_session_id();
+        let tid = s.alloc_tab_id();
+        let mut session = SessionState::new(sid, profile.clone(), RequestId::new(1));
+        session.tabs.push(WorkspaceTab::new_query(tid, "Q".to_owned(), String::new(), None));
+        s.sessions.insert(sid, session);
+
+        s.pending_profile_save = Some(PendingProfileSave {
+            req_id: RequestId::new(2),
+            profile: profile.clone(),
+            previous_profile: None,
+            previous_folders: Vec::new(),
+            next_store: StoreData::default(),
+            connect_after: false,
+            password_mutated: true,
+            deleting_credential: false,
+            cancelled: false,
+        });
+        assert_eq!(s.handle_close_request(&mut tx), rune::CloseResponse::Defer);
+        assert_eq!(s.handle_quit_request(QuitReason::User, &mut tx), QuitResponse::Defer);
+        s.status_notice = None;
+        assert!(!s.can_close(&CloseRequest::new(CloseTarget::Restart), &mut tx));
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| n.is_error && n.message.contains("connection save"))
+        );
+        assert!(s.can_close(&CloseRequest::new(CloseTarget::Tab(sid, tid)), &mut tx));
+
+        s.pending_profile_save = None;
+        s.pending_profile_delete = Some(PendingProfileDelete {
+            req_id: RequestId::new(3),
+            connection_id: profile.id,
+            connection_name: profile.name.clone(),
+            previous_profile: profile,
+            previous_folders: Vec::new(),
+            next_store: StoreData::default(),
+        });
+        assert_eq!(s.handle_close_request(&mut tx), rune::CloseResponse::Defer);
+        assert_eq!(s.handle_quit_request(QuitReason::User, &mut tx), QuitResponse::Defer);
+        s.status_notice = None;
+        assert!(!s.can_close(&CloseRequest::new(CloseTarget::Restart), &mut tx));
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| n.is_error && n.message.contains("connection deletion"))
+        );
+    }
+
+    #[test]
+    fn handle_update_event_recovers_from_restart_failure() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let mut tx = Tx::default();
+        s.update.snapshot.status = UpdateStatus::Installing {
+            version: "0.6.9".to_owned(),
+        };
+        let ready = tb_update::UpdateSnapshot {
+            status: UpdateStatus::Ready {
+                version: "0.6.9".to_owned(),
+                notes_url: None,
+                highlights: Vec::new(),
+            },
+            automatic: true,
+            last_check: None,
+        };
+        s.handle_update_event(UpdateHostEvent::Changed(ready.clone()), &mut tx);
+        s.handle_update_event(
+            UpdateHostEvent::RestartFailed("Couldn't restart to install the update. Try again.".to_owned()),
+            &mut tx,
+        );
+        assert_eq!(s.update.snapshot, ready);
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| n.is_error && n.message.contains("Couldn't restart"))
+        );
     }
 }
