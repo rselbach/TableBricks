@@ -574,9 +574,13 @@ impl ConnectionProfile {
         }
 
         let host = query_host
-            .or_else(|| parsed.host_str().map(str::to_owned))
+            .as_deref()
+            .or_else(|| parsed.host_str())
+            .map(str::trim)
+            .map(strip_ipv6_brackets)
             .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| "127.0.0.1".to_owned());
+            .unwrap_or("127.0.0.1")
+            .to_owned();
         let port = parsed.port().unwrap_or(5432);
 
         let user = if parsed.username().is_empty() {
@@ -605,7 +609,7 @@ impl ConnectionProfile {
             None => host.clone(),
         };
 
-        let env = if host == "127.0.0.1" || host == "localhost" || host.starts_with('/') {
+        let env = if host == "127.0.0.1" || host == "::1" || host == "localhost" || host.starts_with('/') {
             EnvTag::Local
         } else {
             EnvTag::Development
@@ -655,9 +659,13 @@ impl ConnectionProfile {
         }
 
         let host = query_host
-            .or_else(|| parsed.host_str().map(str::to_owned))
+            .as_deref()
+            .or_else(|| parsed.host_str())
+            .map(str::trim)
+            .map(strip_ipv6_brackets)
             .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| "127.0.0.1".to_owned());
+            .unwrap_or("127.0.0.1")
+            .to_owned();
         let port = parsed.port().unwrap_or(3306);
 
         let user = if parsed.username().is_empty() {
@@ -686,7 +694,7 @@ impl ConnectionProfile {
             None => host.clone(),
         };
 
-        let env = if host == "127.0.0.1" || host == "localhost" || host.starts_with('/') {
+        let env = if host == "127.0.0.1" || host == "::1" || host == "localhost" || host.starts_with('/') {
             EnvTag::Local
         } else {
             EnvTag::Development
@@ -875,6 +883,13 @@ impl ConnectionProfile {
             _ => base,
         }
     }
+}
+
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.contains(':'))
+        .unwrap_or(host)
 }
 
 fn strip_scheme_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {

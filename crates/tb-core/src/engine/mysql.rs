@@ -2939,7 +2939,7 @@ pub fn build_mysql_opts(
     target_db: Option<&str>,
     ssl_opts: Option<SslOpts>,
 ) -> Opts {
-    let host = profile.host.trim();
+    let host = crate::connection::strip_ipv6_brackets(profile.host.trim());
     let mut builder = OptsBuilder::default();
     if host.starts_with('/') {
         builder = builder.socket(Some(host));

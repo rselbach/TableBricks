@@ -3014,7 +3014,7 @@ fn build_pg_config(
     database: &str,
 ) -> (Config, bool) {
     let mut cfg = Config::new();
-    let host = profile.host.trim();
+    let host = crate::connection::strip_ipv6_brackets(profile.host.trim());
     cfg.host(host);
     if profile.port > 0 {
         cfg.port(profile.port);
@@ -4511,5 +4511,16 @@ mod tests {
         let sys_order = vec![StableOrderKey::System("tableoid"), StableOrderKey::System("ctid")];
         let sys_sql = build_table_page_sql("public", "students", &cols, &default_req, &sys_order, 50, 0);
         assert!(sys_sql.ends_with(" ORDER BY \"public\".\"students\".tableoid ASC, \"public\".\"students\".ctid ASC LIMIT 51 OFFSET 0"));
+    }
+
+    #[test]
+    fn build_pg_config_strips_ipv6_brackets_for_legacy_profiles() {
+        let profile = ConnectionProfile::new_postgres(
+            "Greendale IPv6".to_owned(),
+            "[::1]".to_owned(),
+            "troy".to_owned(),
+        );
+        let (cfg, _) = build_pg_config(&profile, None, "greendale");
+        assert_eq!(cfg.get_hosts(), &[tokio_postgres::config::Host::Tcp("::1".to_owned())]);
     }
 }

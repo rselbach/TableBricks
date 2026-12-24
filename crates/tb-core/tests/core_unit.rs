@@ -7748,3 +7748,26 @@ fn safety_classifies_copy_explain_analyze_and_nested_modifying_ctes() {
         assert_eq!(inspect_statement(sql).risk, StatementRisk::Destructive, "{sql}");
     }
 }
+
+#[test]
+fn ipv6_literal_urls_strip_brackets_and_round_trip() {
+    let (pg, _) = ConnectionProfile::from_postgres_url("postgresql://troy@[::1]:5432/greendale").expect("pg url");
+    assert_eq!(pg.host, "::1");
+    assert_eq!(pg.env, EnvTag::Local);
+    assert!(pg.to_postgres_url(false).starts_with("postgresql://troy@[::1]:5432/greendale"));
+
+    let (pg_remote, _) =
+        ConnectionProfile::from_postgres_url("postgresql://abed@[2001:db8::42]:5433/studyroom").expect("pg remote");
+    assert_eq!(pg_remote.host, "2001:db8::42");
+    assert_eq!(pg_remote.env, EnvTag::Development);
+    assert!(pg_remote.to_postgres_url(false).starts_with("postgresql://abed@[2001:db8::42]:5433/studyroom"));
+
+    let (my, _) = ConnectionProfile::from_mysql_url("mysql://troy@[::1]:3306/greendale").expect("mysql url");
+    assert_eq!(my.host, "::1");
+    assert_eq!(my.env, EnvTag::Local);
+    assert!(my.to_mysql_url(false).starts_with("mysql://troy@[::1]:3306/greendale"));
+
+    let legacy_my = ConnectionProfile::new_mysql("Greendale IPv6".to_owned(), "[::1]".to_owned(), "troy".to_owned());
+    let opts = tb_core::engine::mysql::build_mysql_opts(&legacy_my, None, Some("greendale"), None);
+    assert_eq!(opts.ip_or_hostname(), "::1");
+}
