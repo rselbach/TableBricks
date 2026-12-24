@@ -2555,6 +2555,93 @@ fn status_notice_auto_dismisses_unless_hovered_or_clicked() {
     assert!(rt.state.status_notice.is_none(), "replacement notice must auto-dismiss");
 }
 
+#[test]
+fn status_notice_wraps_long_messages_and_clamps_to_narrow_viewports() {
+    let mut rt = sample_runtime(true);
+    apply_scene(&mut rt, "workspace-data-grid-dark");
+    settle_frames(&mut rt);
+
+    let path_rect = |rt: &Runtime<AppState>, suffix: &str| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing element with path ending in {suffix}"))
+            .rect
+    };
+
+    let short_msg = "Copied row as JSON";
+    rt.update(|s, _| s.set_notice(short_msg, false));
+    settle_frames(&mut rt);
+
+    let short_title = path_rect(&rt, "tb-notice/top/content/title");
+    let short_card = element_rect(&rt, "tb-notice");
+    assert!((short_card[2] - 400.0).abs() < 0.5, "preferred toast width should be 400 pt: {short_card:?}");
+    assert!(
+        (short_title[3] - 20.0).abs() < 0.5,
+        "short notice should stay single-line: {short_title:?}"
+    );
+    let tree = rt.accessibility_tree();
+    let notice_node = &tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(short_msg))
+        .expect("status notice a11y node")
+        .1;
+    assert_eq!(notice_node.role(), rune::a11y::Role::Status);
+
+    let long_err = "Query results can only be edited when selecting from a single base table";
+    rt.update(|s, _| s.set_notice(long_err, true));
+    settle_frames(&mut rt);
+
+    let card = element_rect(&rt, "tb-notice");
+    let title = path_rect(&rt, "tb-notice/top/content/title");
+    let close = path_rect(&rt, "tb-notice/top/close");
+    assert!((card[2] - 400.0).abs() < 0.5, "error toast width on 1280px viewport: {card:?}");
+    assert!(
+        title[3] > 24.0,
+        "long error notice must wrap across multiple lines instead of truncating: title={title:?}"
+    );
+    assert!(
+        card[3] > short_card[3],
+        "wrapped error toast must grow vertically to fit its full message: card={card:?} short={short_card:?}"
+    );
+    assert!(
+        title[0] + title[2] <= close[0] + 0.5,
+        "wrapped notice must not overlap close button: title={title:?} close={close:?}"
+    );
+    let err_tree = rt.accessibility_tree();
+    let err_node = &err_tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(long_err))
+        .expect("error notice a11y node")
+        .1;
+    assert_eq!(err_node.role(), rune::a11y::Role::Alert);
+
+    // Narrow viewport: toast shrinks to fit within symmetric 32 pt horizontal margins.
+    rt.set_viewport((360.0, 600.0), 1.0);
+    settle_frames(&mut rt);
+    let narrow_card = element_rect(&rt, "tb-notice");
+    let narrow_title = path_rect(&rt, "tb-notice/top/content/title");
+    let narrow_close = path_rect(&rt, "tb-notice/top/close");
+    assert!(
+        (narrow_card[2] - 296.0).abs() < 0.5,
+        "narrow viewport toast width should clamp to 360 - 64 = 296 pt: {narrow_card:?}"
+    );
+    assert!(
+        narrow_card[0] >= 31.5 && narrow_card[0] + narrow_card[2] <= 360.0 - 31.5,
+        "narrow toast should remain inside horizontal margins: {narrow_card:?}"
+    );
+    assert!(
+        narrow_title[3] > title[3],
+        "narrower toast should wrap onto additional lines: narrow={narrow_title:?} wide={title:?}"
+    );
+    assert!(
+        narrow_title[0] + narrow_title[2] <= narrow_close[0] + 0.5,
+        "narrow wrapped notice must not overlap close button: title={narrow_title:?} close={narrow_close:?}"
+    );
+}
+
 fn form_viewport(rt: &Runtime<AppState>) -> [f32; 4] {
     rt.elements()
         .into_iter()

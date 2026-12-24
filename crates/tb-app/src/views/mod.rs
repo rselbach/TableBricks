@@ -38,6 +38,17 @@ fn clearable_input(
     })
 }
 
+fn notice_toast_width(workspace_w: f32) -> f32 {
+    const PREFERRED_WIDTH: f32 = 400.0;
+    const MIN_WIDTH: f32 = 160.0;
+    // Match ToastRegion's default 32 pt right inset on both sides so narrow windows stay symmetric.
+    const HORIZONTAL_MARGIN: f32 = 64.0;
+    if !workspace_w.is_finite() || workspace_w <= HORIZONTAL_MARGIN {
+        return PREFERRED_WIDTH;
+    }
+    (workspace_w - HORIZONTAL_MARGIN).clamp(MIN_WIDTH, PREFERRED_WIDTH)
+}
+
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = match s.appearance {
         ColorScheme::Dark => true,
@@ -136,9 +147,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     if let Some(notice) = &s.status_notice {
         let dot_color = if notice.is_error { k.c.danger.fg } else { k.c.success.fg };
+        let role = if notice.is_error { "alert" } else { "status" };
         let mut toast = Toast::new("tb-notice", &notice.message)
+            .wrap_title(true)
+            .width(notice_toast_width(s.workspace_size[0]))
+            .role(role)
             .lead(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
-            .on_close(AppState::dismiss_status_notice);
+            .on_close(AppState::dismiss_status_notice)
+            .on_hover_change(AppState::hover_status_notice);
         if let Some(path) = &notice.reveal_path {
             let reveal_path = path.clone();
             toast = toast.action(&k, "Reveal", false, move |s: &mut AppState, tx: &mut Tx| {
@@ -148,10 +164,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 }
             });
         }
-        let toast = toast
-            .build(&k)
-            .on_hover_change(AppState::hover_status_notice)
-            .on_background_press(AppState::pin_status_notice);
+        let toast = toast.build(&k).on_background_press(AppState::pin_status_notice);
         layer.push(ToastRegion::new().toast(toast).build(&k));
     }
 
