@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flate2::read::DeflateDecoder;
 use rustix::fs::{Access, CWD, FlockOperation, RenameFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -714,7 +716,9 @@ fn unpack(zip: &Path, folder: &Path) -> Result<(), InstallError> {
 }
 
 const MAX_UNCOMPRESSED_ZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_CENTRAL_DIR_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: u64 = 100_000;
+const MAX_SYMLINK_HOPS: usize = 32;
 
 fn validate_zip(zip: &Path) -> Result<(), InstallError> {
     use std::io::{Seek, SeekFrom};
@@ -761,6 +765,9 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
     if entries > MAX_ZIP_ENTRIES {
         return Err(reject("too many archive entries"));
     }
+    if cd_size > MAX_CENTRAL_DIR_BYTES {
+        return Err(reject("central directory too large"));
+    }
     if cd_offset.checked_add(cd_size).is_none_or(|end| end > file_len) {
         return Err(reject("central directory exceeds archive size"));
     }
@@ -770,12 +777,24 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
     file.read_exact(&mut cd).map_err(|e| failed("read", zip, &e))?;
 
     let mut pos = 0usize;
-    let mut total_uncompressed = 0u64;
+    let mut actual_uncompressed = 0u64;
+    let mut seen_paths = HashSet::new();
+    let mut entry_paths = Vec::new();
+    let mut symlinks = HashMap::new();
+    let mut inflate_buf = [0u8; 16 * 1024];
+
     for _ in 0..entries {
         if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             return Err(reject("malformed central directory header"));
         }
+        let flags = u16::from_le_bytes([cd[pos + 8], cd[pos + 9]]);
+        if flags & 0x0001 != 0 {
+            return Err(reject("encrypted entry"));
+        }
         let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        if method != 0 && method != 8 {
+            return Err(reject("unsupported compression method"));
+        }
         let mut comp_size = u64::from(u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]));
         let mut uncomp_size = u64::from(u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]));
         let name_len = usize::from(u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]));
@@ -822,30 +841,85 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
             }
         }
 
-        total_uncompressed = total_uncompressed
-            .checked_add(uncomp_size)
-            .filter(|&total| total <= MAX_UNCOMPRESSED_ZIP_BYTES)
-            .ok_or_else(|| reject("uncompressed size exceeds limit"))?;
-
         validate_zip_entry_path(name).map_err(reject)?;
+        let norm = name.trim_end_matches('/');
+        let norm_lower = norm.to_ascii_lowercase();
+        if !seen_paths.insert(norm_lower.clone()) {
+            return Err(reject("duplicate entry path"));
+        }
+        entry_paths.push(norm.to_owned());
+
+        let data_offset = local_data_offset(&mut file, file_len, local_offset, method, comp_size)
+            .map_err(reject)?;
 
         let unix_mode = (ext_attrs >> 16) & 0o170000;
         if unix_mode == 0o120000 {
-            if method != 0 || uncomp_size > 4096 {
+            if norm == crate::APP_NAME {
+                return Err(reject("root bundle cannot be a symlink"));
+            }
+            if method != 0 || uncomp_size > 4096 || comp_size != uncomp_size {
                 return Err(reject("unsupported symlink entry"));
             }
-            let target = read_stored_entry(&mut file, local_offset, comp_size as usize)
-                .map_err(|_| reject("unreadable symlink entry"))?;
+            let target_len = usize::try_from(comp_size).map_err(|_| reject("unsupported symlink entry"))?;
+            file.seek(SeekFrom::Start(data_offset)).map_err(|_| reject("unreadable symlink entry"))?;
+            let mut target = vec![0u8; target_len];
+            file.read_exact(&mut target).map_err(|_| reject("unreadable symlink entry"))?;
             let target_str = std::str::from_utf8(&target).map_err(|_| reject("non-UTF-8 symlink target"))?;
-            validate_zip_symlink_target(name, target_str).map_err(reject)?;
+            if !target_str.is_ascii() {
+                return Err(reject("non-ASCII symlink target"));
+            }
+            if target_str.is_empty() || target_str.starts_with('/') || target_str.contains('\0') {
+                return Err(reject("symlink escapes TableBricks.app/"));
+            }
+            actual_uncompressed = actual_uncompressed
+                .checked_add(uncomp_size)
+                .filter(|&total| total <= MAX_UNCOMPRESSED_ZIP_BYTES)
+                .ok_or_else(|| reject("uncompressed size exceeds limit"))?;
+            symlinks.insert(norm_lower, (norm.to_owned(), target_str.to_owned()));
+        } else if method == 0 {
+            if comp_size != uncomp_size {
+                return Err(reject("stored entry size mismatch"));
+            }
+            actual_uncompressed = actual_uncompressed
+                .checked_add(uncomp_size)
+                .filter(|&total| total <= MAX_UNCOMPRESSED_ZIP_BYTES)
+                .ok_or_else(|| reject("uncompressed size exceeds limit"))?;
+        } else {
+            file.seek(SeekFrom::Start(data_offset)).map_err(|_| reject("unreadable archive entry"))?;
+            let mut decoder = DeflateDecoder::new((&mut file).take(comp_size));
+            let mut entry_actual = 0u64;
+            loop {
+                let n = decoder
+                    .read(&mut inflate_buf)
+                    .map_err(|_| reject("corrupt deflate stream"))?;
+                if n == 0 {
+                    break;
+                }
+                entry_actual = entry_actual
+                    .checked_add(n as u64)
+                    .filter(|&total| total <= uncomp_size)
+                    .ok_or_else(|| reject("deflated entry exceeds declared size"))?;
+                actual_uncompressed = actual_uncompressed
+                    .checked_add(n as u64)
+                    .filter(|&total| total <= MAX_UNCOMPRESSED_ZIP_BYTES)
+                    .ok_or_else(|| reject("uncompressed size exceeds limit"))?;
+            }
+            if entry_actual != uncomp_size {
+                return Err(reject("deflated entry size mismatch"));
+            }
         }
 
         pos = next_pos;
     }
+
+    validate_zip_symlinks(&entry_paths, &symlinks).map_err(reject)?;
     Ok(())
 }
 
 fn validate_zip_entry_path(name: &str) -> Result<(), &'static str> {
+    if !name.is_ascii() {
+        return Err("non-ASCII entry path");
+    }
     if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') {
         return Err("unsafe entry path");
     }
@@ -861,40 +935,94 @@ fn validate_zip_entry_path(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_zip_symlink_target(entry_name: &str, target: &str) -> Result<(), &'static str> {
-    if target.is_empty() || target.starts_with('/') || target.contains('\0') {
-        return Err("symlink escapes TableBricks.app/");
-    }
-    let mut depth = entry_name.trim_end_matches('/').split('/').count().saturating_sub(1);
-    for segment in target.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                if depth <= 1 {
-                    return Err("symlink escapes TableBricks.app/");
-                }
-                depth -= 1;
-            }
-            _ => depth += 1,
-        }
-    }
-    Ok(())
-}
+fn local_data_offset(
+    file: &mut fs::File,
+    file_len: u64,
+    local_offset: u64,
+    expected_method: u16,
+    comp_size: u64,
+) -> Result<u64, &'static str> {
+    use std::io::{Seek, SeekFrom};
 
-fn read_stored_entry(file: &mut fs::File, local_offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(local_offset))?;
+    if local_offset.checked_add(30).is_none_or(|end| end > file_len) {
+        return Err("local header offset out of bounds");
+    }
+    file.seek(SeekFrom::Start(local_offset)).map_err(|_| "unreadable local header")?;
     let mut header = [0u8; 30];
-    file.read_exact(&mut header)?;
+    file.read_exact(&mut header).map_err(|_| "unreadable local header")?;
     if header[0..4] != [0x50, 0x4b, 0x03, 0x04] {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad local header"));
+        return Err("bad local header");
+    }
+    let local_flags = u16::from_le_bytes([header[6], header[7]]);
+    if local_flags & 0x0001 != 0 {
+        return Err("encrypted entry");
+    }
+    let local_method = u16::from_le_bytes([header[8], header[9]]);
+    if local_method != expected_method {
+        return Err("local header compression method mismatch");
     }
     let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
     let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
-    file.seek(std::io::SeekFrom::Start(local_offset + 30 + name_len + extra_len))?;
-    let mut data = vec![0u8; size];
-    file.read_exact(&mut data)?;
-    Ok(data)
+    let data_offset = local_offset
+        .checked_add(30)
+        .and_then(|n| n.checked_add(name_len))
+        .and_then(|n| n.checked_add(extra_len))
+        .ok_or("local header offset overflow")?;
+    if data_offset.checked_add(comp_size).is_none_or(|end| end > file_len) {
+        return Err("entry data exceeds archive size");
+    }
+    Ok(data_offset)
+}
+
+fn validate_zip_symlinks(
+    entry_paths: &[String],
+    symlinks: &HashMap<String, (String, String)>,
+) -> Result<(), &'static str> {
+    if symlinks.is_empty() {
+        return Ok(());
+    }
+    for entry in entry_paths {
+        for (idx, b) in entry.bytes().enumerate() {
+            if b == b'/' && symlinks.contains_key(&entry[..idx].to_ascii_lowercase()) {
+                return Err("entry traverses symlink");
+            }
+        }
+    }
+    for (entry_norm, target) in symlinks.values() {
+        let mut resolved: Vec<String> = entry_norm
+            .split('/')
+            .map(str::to_owned)
+            .collect();
+        resolved.pop();
+        let mut queue: VecDeque<String> = target.split('/').map(str::to_owned).collect();
+        let mut hops = 0usize;
+        while let Some(seg) = queue.pop_front() {
+            match seg.as_str() {
+                "" | "." => {}
+                ".." => {
+                    if resolved.len() <= 1 {
+                        return Err("symlink escapes TableBricks.app/");
+                    }
+                    resolved.pop();
+                }
+                _ => {
+                    resolved.push(seg);
+                    let candidate = resolved.join("/").to_ascii_lowercase();
+                    if let Some((_, next_target)) = symlinks.get(&candidate) {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err("symlink chain too deep");
+                        }
+                        resolved.pop();
+                        for part in next_target.split('/').rev() {
+                            queue.push_front(part.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn verify_bundle(app: &Path, expected: &Expected) -> Result<(), InstallError> {
@@ -1586,5 +1714,305 @@ pub(crate) mod tests {
         assert_eq!(latest.build, 43);
         let newer_log = fs::read_to_string(&newer.log_path).unwrap_or_default();
         assert!(!newer_log.contains("relaunch timed out"), "{newer_log}");
+    }
+
+    #[test]
+    fn ditto_bundle_with_intra_bundle_symlink_chain_passes_validate_zip() {
+        let root = scratch();
+        let app = bundle(&root.path().join("src"), TEST_ID, "0.6.8", 42);
+        let versions = app.join("Contents/Versions");
+        fs::create_dir_all(versions.join("A")).unwrap();
+        fs::write(versions.join("A/Greendale"), b"troy").unwrap();
+        std::os::unix::fs::symlink("A", versions.join("Current")).unwrap();
+        std::os::unix::fs::symlink("Versions/Current/Greendale", app.join("Contents/Greendale")).unwrap();
+        let archive = root.path().join("bundle.zip");
+        zip(&app, &archive);
+        validate_zip(&archive).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod zip_validation_tests {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+
+    use super::*;
+
+    struct ZipEntrySpec<'a> {
+        name: &'a str,
+        method: u16,
+        comp_data: Vec<u8>,
+        comp_size_override: Option<u64>,
+        uncomp_size: u64,
+        ext_attrs: u32,
+        local_offset_override: Option<u64>,
+    }
+
+    fn write_zip(path: &Path, entries: &[ZipEntrySpec<'_>]) {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for entry in entries {
+            let local_off = entry.local_offset_override.unwrap_or(out.len() as u64);
+            let comp_size = entry.comp_size_override.unwrap_or(entry.comp_data.len() as u64);
+            let use_z64_sizes = comp_size >= u64::from(u32::MAX) || entry.uncomp_size >= u64::from(u32::MAX);
+            let use_z64_off = local_off >= u64::from(u32::MAX);
+
+            if entry.local_offset_override.is_none() {
+                out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&entry.method.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(comp_size.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+                out.extend_from_slice(&(entry.uncomp_size.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+                out.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(entry.name.as_bytes());
+                out.extend_from_slice(&entry.comp_data);
+            }
+
+            let mut extra = Vec::new();
+            if use_z64_sizes || use_z64_off {
+                let mut payload = Vec::new();
+                if use_z64_sizes {
+                    payload.extend_from_slice(&entry.uncomp_size.to_le_bytes());
+                    payload.extend_from_slice(&comp_size.to_le_bytes());
+                }
+                if use_z64_off {
+                    payload.extend_from_slice(&local_off.to_le_bytes());
+                }
+                extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                extra.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                extra.extend_from_slice(&payload);
+            }
+
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&0x031eu16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&entry.method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            let cd_comp = if use_z64_sizes { u32::MAX } else { comp_size as u32 };
+            let cd_uncomp = if use_z64_sizes { u32::MAX } else { entry.uncomp_size as u32 };
+            let cd_off = if use_z64_off { u32::MAX } else { local_off as u32 };
+            cd.extend_from_slice(&cd_comp.to_le_bytes());
+            cd.extend_from_slice(&cd_uncomp.to_le_bytes());
+            cd.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&entry.ext_attrs.to_le_bytes());
+            cd.extend_from_slice(&cd_off.to_le_bytes());
+            cd.extend_from_slice(entry.name.as_bytes());
+            cd.extend_from_slice(&extra);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(path, out).unwrap();
+    }
+
+    fn symlink_entry<'a>(name: &'a str, target: &str) -> ZipEntrySpec<'a> {
+        let bytes = target.as_bytes().to_vec();
+        let len = bytes.len() as u64;
+        ZipEntrySpec {
+            name,
+            method: 0,
+            comp_data: bytes,
+            comp_size_override: None,
+            uncomp_size: len,
+            ext_attrs: 0o120_755u32 << 16,
+            local_offset_override: None,
+        }
+    }
+
+    #[test]
+    fn validate_zip_accepts_intra_bundle_symlink_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("valid.zip");
+        write_zip(
+            &zip,
+            &[
+                symlink_entry("TableBricks.app/Contents/Versions/Current", "A"),
+                symlink_entry("TableBricks.app/Contents/Greendale", "Versions/Current/Greendale"),
+            ],
+        );
+        validate_zip(&zip).unwrap();
+    }
+
+    #[test]
+    fn validate_zip_rejects_symlink_escapes_cycles_and_root_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let cases = [
+            (
+                "chained dir escape",
+                vec![
+                    symlink_entry("TableBricks.app/Contents/A", ".."),
+                    symlink_entry("TableBricks.app/Contents/A/B", ".."),
+                ],
+            ),
+            (
+                "target references earlier symlink",
+                vec![
+                    symlink_entry("TableBricks.app/Contents/A", ".."),
+                    symlink_entry("TableBricks.app/Contents/MacOS/Sub/B", "../../A/../../escape"),
+                ],
+            ),
+            (
+                "ascii case alias traverses symlink",
+                vec![
+                    symlink_entry("TableBricks.app/Contents/A", ".."),
+                    symlink_entry("TableBricks.app/Contents/a/B", ".."),
+                ],
+            ),
+            (
+                "symlink cycle",
+                vec![
+                    symlink_entry("TableBricks.app/Contents/A", "B"),
+                    symlink_entry("TableBricks.app/Contents/B", "A"),
+                ],
+            ),
+            (
+                "root bundle symlink",
+                vec![symlink_entry("TableBricks.app", "Other.app")],
+            ),
+        ];
+
+        for (label, entries) in cases {
+            let zip = dir.path().join(format!("{}.zip", label.replace(' ', "-")));
+            write_zip(&zip, &entries);
+            let err = validate_zip(&zip).expect_err(label);
+            assert!(matches!(err, InstallError::Rejected(_)), "{label}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn validate_zip_rejects_oversized_symlink_offset_overflow_and_large_cd() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut bad_sym = symlink_entry("TableBricks.app/Contents/Link", "hello");
+        bad_sym.comp_data = vec![b'x'; 5000];
+        let bad_sym_zip = dir.path().join("bad-sym.zip");
+        write_zip(&bad_sym_zip, &[bad_sym]);
+        assert!(matches!(
+            validate_zip(&bad_sym_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("unsupported symlink entry")
+        ));
+
+        let overflow_zip = dir.path().join("overflow.zip");
+        write_zip(
+            &overflow_zip,
+            &[ZipEntrySpec {
+                name: "TableBricks.app/Contents/MacOS/TableBricks",
+                method: 0,
+                comp_data: Vec::new(),
+                comp_size_override: Some(0),
+                uncomp_size: 0,
+                ext_attrs: 0o100_644u32 << 16,
+                local_offset_override: Some(u64::MAX - 10),
+            }],
+        );
+        assert!(matches!(validate_zip(&overflow_zip), Err(InstallError::Rejected(_))));
+
+        // Craft a minimal ZIP64 EOCD declaring cd_size > MAX_CENTRAL_DIR_BYTES without allocating it.
+        let mut huge_cd = Vec::new();
+        huge_cd.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        huge_cd.extend_from_slice(&44u64.to_le_bytes());
+        huge_cd.extend_from_slice(&0u16.to_le_bytes());
+        huge_cd.extend_from_slice(&0u16.to_le_bytes());
+        huge_cd.extend_from_slice(&0u32.to_le_bytes());
+        huge_cd.extend_from_slice(&0u32.to_le_bytes());
+        huge_cd.extend_from_slice(&0u64.to_le_bytes());
+        huge_cd.extend_from_slice(&0u64.to_le_bytes());
+        huge_cd.extend_from_slice(&(MAX_CENTRAL_DIR_BYTES + 1).to_le_bytes());
+        huge_cd.extend_from_slice(&0u64.to_le_bytes());
+        huge_cd.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        huge_cd.extend_from_slice(&0u32.to_le_bytes());
+        huge_cd.extend_from_slice(&0u64.to_le_bytes());
+        huge_cd.extend_from_slice(&1u32.to_le_bytes());
+        huge_cd.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        huge_cd.extend_from_slice(&0u16.to_le_bytes());
+        huge_cd.extend_from_slice(&0u16.to_le_bytes());
+        huge_cd.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        huge_cd.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        huge_cd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        huge_cd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        huge_cd.extend_from_slice(&0u16.to_le_bytes());
+        let huge_cd_zip = dir.path().join("huge-cd.zip");
+        fs::write(&huge_cd_zip, huge_cd).unwrap();
+        assert!(matches!(
+            validate_zip(&huge_cd_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("central directory too large")
+        ));
+    }
+
+    #[test]
+    fn validate_zip_rejects_non_ascii_entry_and_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let non_ascii_entry = dir.path().join("non-ascii-entry.zip");
+        write_zip(
+            &non_ascii_entry,
+            &[ZipEntrySpec {
+                name: "TableBricks.app/Contents/caf\u{00e9}",
+                method: 0,
+                comp_data: Vec::new(),
+                comp_size_override: None,
+                uncomp_size: 0,
+                ext_attrs: 0o100_644u32 << 16,
+                local_offset_override: None,
+            }],
+        );
+        assert!(matches!(
+            validate_zip(&non_ascii_entry),
+            Err(InstallError::Rejected(msg)) if msg.contains("non-ASCII entry path")
+        ));
+
+        let non_ascii_target = dir.path().join("non-ascii-target.zip");
+        write_zip(
+            &non_ascii_target,
+            &[symlink_entry("TableBricks.app/Contents/Link", "caf\u{00e9}")],
+        );
+        assert!(matches!(
+            validate_zip(&non_ascii_target),
+            Err(InstallError::Rejected(msg)) if msg.contains("non-ASCII symlink target")
+        ));
+    }
+
+    #[test]
+    fn validate_zip_rejects_deflated_size_lie() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![b'A'; 1024]).unwrap();
+        let compressed = enc.finish().unwrap();
+        let zip = dir.path().join("bomb.zip");
+        write_zip(
+            &zip,
+            &[ZipEntrySpec {
+                name: "TableBricks.app/Contents/Resources/bomb.bin",
+                method: 8,
+                comp_data: compressed,
+                comp_size_override: None,
+                uncomp_size: 10,
+                ext_attrs: 0o100_644u32 << 16,
+                local_offset_override: None,
+            }],
+        );
+        assert!(matches!(validate_zip(&zip), Err(InstallError::Rejected(_))));
     }
 }

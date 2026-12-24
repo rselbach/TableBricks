@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
 reqwest.workspace = true
 rustix.workspace = true
 rustls.workspace = true
