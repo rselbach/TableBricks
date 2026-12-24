@@ -118,9 +118,7 @@ impl Origins {
             && parsed.password().is_none()
             && parsed.query().is_none()
             && parsed.fragment().is_none()
-            && !url[prefix.len()..]
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+            && has_safe_url_path_tail(&url[prefix.len()..])
     }
 
     pub fn allows_redirect(&self, url: &Url) -> bool {
@@ -273,6 +271,25 @@ fn check(release: &Release, origins: &Origins) -> Result<(), FeedError> {
     Ok(())
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn has_safe_url_path_tail(tail: &str) -> bool {
+    !tail.is_empty()
+        && !tail.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || contains_ascii_ci(seg, "%2e")
+                || contains_ascii_ci(seg, "%2f")
+                || contains_ascii_ci(seg, "%5c")
+        })
+}
+
 fn valid_notes_url(notes: &str) -> bool {
     let Ok(parsed) = Url::parse(notes) else {
         return false;
@@ -282,16 +299,14 @@ fn valid_notes_url(notes: &str) -> bool {
         .strip_prefix("/rselbach/TableBricks/")
         .or_else(|| parsed.path().strip_prefix("/rselbach/tablebricks/"));
     parsed.scheme() == "https"
+        && parsed.as_str() == notes
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.port().is_none()
         && parsed.query().is_none()
         && parsed.fragment().is_none()
         && parsed.host_str() == Some("github.com")
-        && rest.is_some_and(|tail| !tail.is_empty())
-        && !notes
-            .split(['/', '?', '#'])
-            .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+        && rest.is_some_and(has_safe_url_path_tail)
 }
 
 fn is_version(text: &str) -> bool {
@@ -559,6 +574,15 @@ mod tests {
             "https://github.com/rselbach/tablebricks/releases/download/",
             "https://github.com/rselbach/TableBricks/releases/download/../../evil/x.zip",
             "https://github.com/rselbach/TableBricks/releases/download/v2/%2e%2e/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/.%2e/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/%2e./x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/%2E/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/a%2fb/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/a%2Fb/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/a%5cb/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/a%5Cb/x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2//x.zip",
+            "https://github.com/rselbach/TableBricks/releases/download/v2/./x.zip",
             "https://github.com/rselbach/TableBricks/releases/download/v2/x.zip?token=1",
             "https://github.com/rselbach/TableBricks-evil/releases/download/v2/x.zip",
             "https://github.com/rselbach/TABLEBRICKS/releases/download/v0.2.0/x.zip",
@@ -571,13 +595,27 @@ mod tests {
         ] {
             assert!(valid_notes_url(good_notes), "{good_notes}");
         }
-        assert!(!valid_notes_url(
-            "https://github.com/rselbach/TableBricks/releases/tag/v0.2.0?foo=bar"
-        ));
-        assert!(!valid_notes_url(
-            "https://github.com/rselbach/TABLEBRICKS/releases/tag/v0.2.0"
-        ));
-        assert!(!valid_notes_url("https://greendale.edu/notes"));
+        for bad_notes in [
+            "https://github.com/rselbach/TableBricks/releases/tag/v0.2.0?foo=bar",
+            "https://github.com/rselbach/TABLEBRICKS/releases/tag/v0.2.0",
+            "https://greendale.edu/notes",
+            "https://github.com/rselbach/TableBricks/releases/\r\ntag/v0.2.0",
+            "https://github.com/rselbach/TableBricks/releases/\ttag/v0.2.0",
+            " https://github.com/rselbach/TableBricks/releases/tag/v0.2.0",
+            "https://github.com/rselbach/TableBricks/releases/tag/v0.2.0 ",
+            "https://github.com/rselbach/TableBricks/releases\\tag/v0.2.0",
+            "https://github.com/rselbach/TableBricks/releases/tag/.%2e/evil",
+            "https://github.com/rselbach/TableBricks/releases/tag/%2e./evil",
+            "https://github.com/rselbach/TableBricks/releases/tag/%2E/evil",
+            "https://github.com/rselbach/TableBricks/releases/tag/a%2fb",
+            "https://github.com/rselbach/TableBricks/releases/tag/a%2Fb",
+            "https://github.com/rselbach/TableBricks/releases/tag/a%5cb",
+            "https://github.com/rselbach/TableBricks/releases/tag/a%5Cb",
+            "https://github.com/rselbach/TableBricks/releases//tag/v0.2.0",
+            "https://github.com/rselbach/TableBricks/releases/./tag/v0.2.0",
+        ] {
+            assert!(!valid_notes_url(bad_notes), "{bad_notes:?}");
+        }
     }
 
     #[test]

@@ -730,7 +730,7 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
         return Err(reject("truncated ZIP archive"));
     }
 
-    let tail_len = file_len.min(65_557) as usize;
+    let tail_len = file_len.min(65_577) as usize;
     let tail_start = file_len - tail_len as u64;
     file.seek(SeekFrom::Start(tail_start)).map_err(|e| failed("seek", zip, &e))?;
     let mut tail = vec![0u8; tail_len];
@@ -738,28 +738,97 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
 
     let eocd_pos = (0..=tail_len - 22)
         .rev()
-        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .find(|&i| {
+            tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]
+                && usize::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]])) == tail_len - i - 22
+        })
         .ok_or_else(|| reject("missing ZIP end-of-central-directory"))?;
     let eocd = &tail[eocd_pos..];
-    let mut entries = u64::from(u16::from_le_bytes([eocd[10], eocd[11]]));
-    let mut cd_size = u64::from(u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]));
-    let mut cd_offset = u64::from(u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]));
+    let eocd_abs = tail_start + eocd_pos as u64;
+    let disk_number = u16::from_le_bytes([eocd[4], eocd[5]]);
+    let cd_disk = u16::from_le_bytes([eocd[6], eocd[7]]);
+    let entries_on_disk = u16::from_le_bytes([eocd[8], eocd[9]]);
+    let entries_total = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size_32 = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
+    let cd_offset_32 = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
+    let mut entries = u64::from(entries_total);
+    let mut cd_size = u64::from(cd_size_32);
+    let mut cd_offset = u64::from(cd_offset_32);
+    let cd_end_limit;
 
-    if entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
-        if eocd_pos < 20 || tail[eocd_pos - 20..eocd_pos - 16] != [0x50, 0x4b, 0x06, 0x07] {
+    let has_z64_locator = eocd_pos >= 20 && tail[eocd_pos - 20..eocd_pos - 16] == [0x50, 0x4b, 0x06, 0x07];
+    let is_zip64 = has_z64_locator
+        || disk_number == 0xFFFF
+        || cd_disk == 0xFFFF
+        || entries_on_disk == 0xFFFF
+        || entries_total == 0xFFFF
+        || cd_size_32 == 0xFFFF_FFFF
+        || cd_offset_32 == 0xFFFF_FFFF;
+
+    if is_zip64 {
+        if (disk_number != 0 && disk_number != 0xFFFF) || (cd_disk != 0 && cd_disk != 0xFFFF) {
+            return Err(reject("multi-disk ZIP archive"));
+        }
+        if !has_z64_locator {
             return Err(reject("missing ZIP64 locator"));
         }
         let loc = &tail[eocd_pos - 20..eocd_pos];
+        let loc_cd_disk = u32::from_le_bytes([loc[4], loc[5], loc[6], loc[7]]);
         let z64_offset = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
+        let loc_total_disks = u32::from_le_bytes([loc[16], loc[17], loc[18], loc[19]]);
+        if loc_cd_disk != 0 || loc_total_disks != 1 {
+            return Err(reject("multi-disk ZIP archive"));
+        }
+        let loc_abs = tail_start + (eocd_pos - 20) as u64;
+        if z64_offset.checked_add(56).is_none_or(|end| end > loc_abs) {
+            return Err(reject("invalid ZIP64 end-of-central-directory"));
+        }
         file.seek(SeekFrom::Start(z64_offset)).map_err(|e| failed("seek", zip, &e))?;
         let mut z64 = [0u8; 56];
         file.read_exact(&mut z64).map_err(|e| failed("read", zip, &e))?;
         if z64[0..4] != [0x50, 0x4b, 0x06, 0x06] {
             return Err(reject("invalid ZIP64 end-of-central-directory"));
         }
-        entries = u64::from_le_bytes(z64[32..40].try_into().unwrap_or([0; 8]));
-        cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
-        cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+        let z64_rec_size = u64::from_le_bytes(z64[4..12].try_into().unwrap_or([0; 8]));
+        if z64_rec_size < 44
+            || z64_offset
+                .checked_add(12)
+                .and_then(|n| n.checked_add(z64_rec_size))
+                .is_none_or(|end| end > loc_abs)
+        {
+            return Err(reject("invalid ZIP64 end-of-central-directory"));
+        }
+        let z64_disk = u32::from_le_bytes([z64[16], z64[17], z64[18], z64[19]]);
+        let z64_cd_disk = u32::from_le_bytes([z64[20], z64[21], z64[22], z64[23]]);
+        if z64_disk != 0 || z64_cd_disk != 0 {
+            return Err(reject("multi-disk ZIP archive"));
+        }
+        let z64_entries_on_disk = u64::from_le_bytes(z64[24..32].try_into().unwrap_or([0; 8]));
+        let z64_entries = u64::from_le_bytes(z64[32..40].try_into().unwrap_or([0; 8]));
+        if z64_entries_on_disk != z64_entries {
+            return Err(reject("central directory entry count mismatch"));
+        }
+        let z64_cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
+        let z64_cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+        if (entries_on_disk != 0xFFFF && u64::from(entries_on_disk) != z64_entries_on_disk)
+            || (entries_total != 0xFFFF && u64::from(entries_total) != z64_entries)
+            || (cd_size_32 != 0xFFFF_FFFF && u64::from(cd_size_32) != z64_cd_size)
+            || (cd_offset_32 != 0xFFFF_FFFF && u64::from(cd_offset_32) != z64_cd_offset)
+        {
+            return Err(reject("ZIP64 end-of-central-directory mismatch"));
+        }
+        entries = z64_entries;
+        cd_size = z64_cd_size;
+        cd_offset = z64_cd_offset;
+        cd_end_limit = z64_offset;
+    } else {
+        if disk_number != 0 || cd_disk != 0 {
+            return Err(reject("multi-disk ZIP archive"));
+        }
+        if entries_on_disk != entries_total {
+            return Err(reject("central directory entry count mismatch"));
+        }
+        cd_end_limit = eocd_abs;
     }
 
     if entries > MAX_ZIP_ENTRIES {
@@ -768,7 +837,7 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
     if cd_size > MAX_CENTRAL_DIR_BYTES {
         return Err(reject("central directory too large"));
     }
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > file_len) {
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > cd_end_limit) {
         return Err(reject("central directory exceeds archive size"));
     }
     let cd_len = usize::try_from(cd_size).map_err(|_| reject("central directory too large"))?;
@@ -795,11 +864,14 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
         if method != 0 && method != 8 {
             return Err(reject("unsupported compression method"));
         }
+        let crc32 = u32::from_le_bytes([cd[pos + 16], cd[pos + 17], cd[pos + 18], cd[pos + 19]]);
         let mut comp_size = u64::from(u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]));
         let mut uncomp_size = u64::from(u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]));
         let name_len = usize::from(u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]));
         let extra_len = usize::from(u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]));
         let comment_len = usize::from(u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]));
+        let disk_start_16 = u16::from_le_bytes([cd[pos + 34], cd[pos + 35]]);
+        let mut disk_start = u32::from(disk_start_16);
         let ext_attrs = u32::from_le_bytes([cd[pos + 38], cd[pos + 39], cd[pos + 40], cd[pos + 41]]);
         let mut local_offset = u64::from(u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]));
 
@@ -812,33 +884,61 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
         let name = std::str::from_utf8(&cd[name_start..extra_start])
             .map_err(|_| reject("non-UTF-8 entry name"))?;
 
-        if uncomp_size == 0xFFFF_FFFF || comp_size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
+        let need_uncomp = uncomp_size == 0xFFFF_FFFF;
+        let need_comp = comp_size == 0xFFFF_FFFF;
+        let need_offset = local_offset == 0xFFFF_FFFF;
+        let need_disk = disk_start_16 == 0xFFFF;
+        if need_uncomp || need_comp || need_offset || need_disk {
             let extra = &cd[extra_start..extra_start + extra_len];
             let mut ep = 0;
+            let mut found = false;
             while ep + 4 <= extra.len() {
                 let id = u16::from_le_bytes([extra[ep], extra[ep + 1]]);
                 let sz = usize::from(u16::from_le_bytes([extra[ep + 2], extra[ep + 3]]));
                 ep += 4;
                 if ep + sz > extra.len() {
-                    break;
+                    return Err(reject("missing ZIP64 extra field"));
                 }
                 if id == 0x0001 {
                     let mut p = ep;
-                    if uncomp_size == 0xFFFF_FFFF && p + 8 <= ep + sz {
+                    if need_uncomp {
+                        if p + 8 > ep + sz {
+                            return Err(reject("missing ZIP64 extra field"));
+                        }
                         uncomp_size = u64::from_le_bytes(extra[p..p + 8].try_into().unwrap_or([0; 8]));
                         p += 8;
                     }
-                    if comp_size == 0xFFFF_FFFF && p + 8 <= ep + sz {
+                    if need_comp {
+                        if p + 8 > ep + sz {
+                            return Err(reject("missing ZIP64 extra field"));
+                        }
                         comp_size = u64::from_le_bytes(extra[p..p + 8].try_into().unwrap_or([0; 8]));
                         p += 8;
                     }
-                    if local_offset == 0xFFFF_FFFF && p + 8 <= ep + sz {
+                    if need_offset {
+                        if p + 8 > ep + sz {
+                            return Err(reject("missing ZIP64 extra field"));
+                        }
                         local_offset = u64::from_le_bytes(extra[p..p + 8].try_into().unwrap_or([0; 8]));
+                        p += 8;
                     }
+                    if need_disk {
+                        if p + 4 > ep + sz {
+                            return Err(reject("missing ZIP64 extra field"));
+                        }
+                        disk_start = u32::from_le_bytes(extra[p..p + 4].try_into().unwrap_or([0; 4]));
+                    }
+                    found = true;
                     break;
                 }
                 ep += sz;
             }
+            if !found {
+                return Err(reject("missing ZIP64 extra field"));
+            }
+        }
+        if disk_start != 0 {
+            return Err(reject("multi-disk ZIP archive"));
         }
 
         validate_zip_entry_path(name).map_err(reject)?;
@@ -849,15 +949,24 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
         }
         entry_paths.push(norm.to_owned());
 
-        let data_offset = local_data_offset(&mut file, file_len, local_offset, method, comp_size)
-            .map_err(reject)?;
+        let expected_hdr = ZipEntryHeader {
+            cd_offset,
+            local_offset,
+            name,
+            flags,
+            method,
+            crc32,
+            comp_size,
+            uncomp_size,
+        };
+        let data_offset = local_data_offset(&mut file, &expected_hdr).map_err(reject)?;
 
         let unix_mode = (ext_attrs >> 16) & 0o170000;
         if unix_mode == 0o120000 {
             if norm == crate::APP_NAME {
                 return Err(reject("root bundle cannot be a symlink"));
             }
-            if method != 0 || uncomp_size > 4096 || comp_size != uncomp_size {
+            if method != 0 || (flags & 0x0008) != 0 || uncomp_size > 4096 || comp_size != uncomp_size {
                 return Err(reject("unsupported symlink entry"));
             }
             let target_len = usize::try_from(comp_size).map_err(|_| reject("unsupported symlink entry"))?;
@@ -912,8 +1021,23 @@ fn validate_zip(zip: &Path) -> Result<(), InstallError> {
         pos = next_pos;
     }
 
+    if pos != cd.len() {
+        return Err(reject("trailing data in central directory"));
+    }
+
     validate_zip_symlinks(&entry_paths, &symlinks).map_err(reject)?;
     Ok(())
+}
+
+struct ZipEntryHeader<'a> {
+    cd_offset: u64,
+    local_offset: u64,
+    name: &'a str,
+    flags: u16,
+    method: u16,
+    crc32: u32,
+    comp_size: u64,
+    uncomp_size: u64,
 }
 
 fn validate_zip_entry_path(name: &str) -> Result<(), &'static str> {
@@ -935,19 +1059,14 @@ fn validate_zip_entry_path(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn local_data_offset(
-    file: &mut fs::File,
-    file_len: u64,
-    local_offset: u64,
-    expected_method: u16,
-    comp_size: u64,
-) -> Result<u64, &'static str> {
+fn local_data_offset(file: &mut fs::File, expected: &ZipEntryHeader<'_>) -> Result<u64, &'static str> {
     use std::io::{Seek, SeekFrom};
 
-    if local_offset.checked_add(30).is_none_or(|end| end > file_len) {
+    if expected.local_offset.checked_add(30).is_none_or(|end| end > expected.cd_offset) {
         return Err("local header offset out of bounds");
     }
-    file.seek(SeekFrom::Start(local_offset)).map_err(|_| "unreadable local header")?;
+    file.seek(SeekFrom::Start(expected.local_offset))
+        .map_err(|_| "unreadable local header")?;
     let mut header = [0u8; 30];
     file.read_exact(&mut header).map_err(|_| "unreadable local header")?;
     if header[0..4] != [0x50, 0x4b, 0x03, 0x04] {
@@ -957,20 +1076,88 @@ fn local_data_offset(
     if local_flags & 0x0001 != 0 {
         return Err("encrypted entry");
     }
+    if local_flags != expected.flags {
+        return Err("local header flags mismatch");
+    }
     let local_method = u16::from_le_bytes([header[8], header[9]]);
-    if local_method != expected_method {
+    if local_method != expected.method {
         return Err("local header compression method mismatch");
     }
-    let name_len = u64::from(u16::from_le_bytes([header[26], header[27]]));
-    let extra_len = u64::from(u16::from_le_bytes([header[28], header[29]]));
-    let data_offset = local_offset
+    let local_crc32 = u32::from_le_bytes([header[14], header[15], header[16], header[17]]);
+    let local_comp_32 = u32::from_le_bytes([header[18], header[19], header[20], header[21]]);
+    let local_uncomp_32 = u32::from_le_bytes([header[22], header[23], header[24], header[25]]);
+    let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+    let extra_len = usize::from(u16::from_le_bytes([header[28], header[29]]));
+    if name_len != expected.name.len() {
+        return Err("local header name mismatch");
+    }
+    let data_offset = expected
+        .local_offset
         .checked_add(30)
-        .and_then(|n| n.checked_add(name_len))
-        .and_then(|n| n.checked_add(extra_len))
+        .and_then(|n| n.checked_add(name_len as u64))
+        .and_then(|n| n.checked_add(extra_len as u64))
         .ok_or("local header offset overflow")?;
-    if data_offset.checked_add(comp_size).is_none_or(|end| end > file_len) {
+    if data_offset.checked_add(expected.comp_size).is_none_or(|end| end > expected.cd_offset) {
         return Err("entry data exceeds archive size");
     }
+
+    let mut local_name = vec![0u8; name_len];
+    file.read_exact(&mut local_name).map_err(|_| "unreadable local header")?;
+    if local_name != expected.name.as_bytes() {
+        return Err("local header name mismatch");
+    }
+
+    let mut local_comp = u64::from(local_comp_32);
+    let mut local_uncomp = u64::from(local_uncomp_32);
+    if local_comp_32 == 0xFFFF_FFFF || local_uncomp_32 == 0xFFFF_FFFF {
+        let mut local_extra = vec![0u8; extra_len];
+        file.read_exact(&mut local_extra).map_err(|_| "unreadable local header")?;
+        let mut ep = 0usize;
+        let mut found = false;
+        while ep + 4 <= local_extra.len() {
+            let id = u16::from_le_bytes([local_extra[ep], local_extra[ep + 1]]);
+            let sz = usize::from(u16::from_le_bytes([local_extra[ep + 2], local_extra[ep + 3]]));
+            ep += 4;
+            if ep + sz > local_extra.len() {
+                return Err("missing local ZIP64 extra field");
+            }
+            if id == 0x0001 {
+                if sz < 16 {
+                    return Err("missing local ZIP64 extra field");
+                }
+                let z64_uncomp = u64::from_le_bytes(local_extra[ep..ep + 8].try_into().unwrap_or([0; 8]));
+                let z64_comp = u64::from_le_bytes(local_extra[ep + 8..ep + 16].try_into().unwrap_or([0; 8]));
+                if (local_uncomp_32 != 0xFFFF_FFFF && u64::from(local_uncomp_32) != z64_uncomp)
+                    || (local_comp_32 != 0xFFFF_FFFF && u64::from(local_comp_32) != z64_comp)
+                {
+                    return Err("local header size mismatch");
+                }
+                local_uncomp = z64_uncomp;
+                local_comp = z64_comp;
+                found = true;
+                break;
+            }
+            ep += sz;
+        }
+        if !found {
+            return Err("missing local ZIP64 extra field");
+        }
+    }
+
+    let sizes_and_crc_match = local_crc32 == expected.crc32
+        && local_comp == expected.comp_size
+        && local_uncomp == expected.uncomp_size;
+    if (local_flags & 0x0008) == 0 {
+        if local_crc32 != expected.crc32 {
+            return Err("local header CRC-32 mismatch");
+        }
+        if local_comp != expected.comp_size || local_uncomp != expected.uncomp_size {
+            return Err("local header size mismatch");
+        }
+    } else if !(local_crc32 == 0 && local_comp_32 == 0 && local_uncomp_32 == 0) && !sizes_and_crc_match {
+        return Err("local header size mismatch");
+    }
+
     Ok(data_offset)
 }
 
@@ -2014,5 +2201,247 @@ mod zip_validation_tests {
             }],
         );
         assert!(matches!(validate_zip(&zip), Err(InstallError::Rejected(_))));
+    }
+
+    #[test]
+    fn validate_zip_rejects_eocd_zip64_cd_and_local_header_differentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_zip = dir.path().join("base.zip");
+        write_zip(
+            &base_zip,
+            &[ZipEntrySpec {
+                name: "TableBricks.app/Contents/Safe",
+                method: 0,
+                comp_data: b"troy".to_vec(),
+                comp_size_override: None,
+                uncomp_size: 4,
+                ext_attrs: 0o100_644u32 << 16,
+                local_offset_override: None,
+            }],
+        );
+        let base = fs::read(&base_zip).unwrap();
+        let eocd_off = base.len() - 22;
+        let cd_off = u32::from_le_bytes(base[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
+
+        // 1. Trailing garbage after EOCD (mismatched comment_len).
+        let mut trailing = base.clone();
+        trailing.extend_from_slice(b"junk");
+        let trailing_zip = dir.path().join("trailing-eocd.zip");
+        fs::write(&trailing_zip, trailing).unwrap();
+        assert!(matches!(
+            validate_zip(&trailing_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("missing ZIP end-of-central-directory")
+        ));
+
+        // 2. Multi-disk EOCD.
+        let mut multi_disk = base.clone();
+        multi_disk[eocd_off + 4..eocd_off + 6].copy_from_slice(&1u16.to_le_bytes());
+        let multi_disk_zip = dir.path().join("multi-disk.zip");
+        fs::write(&multi_disk_zip, multi_disk).unwrap();
+        assert!(matches!(
+            validate_zip(&multi_disk_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("multi-disk ZIP archive")
+        ));
+
+        // 3. Mismatched entries_on_disk != entries_total.
+        let mut bad_count = base.clone();
+        bad_count[eocd_off + 8..eocd_off + 10].copy_from_slice(&2u16.to_le_bytes());
+        let bad_count_zip = dir.path().join("bad-count.zip");
+        fs::write(&bad_count_zip, bad_count).unwrap();
+        assert!(matches!(
+            validate_zip(&bad_count_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("central directory entry count mismatch")
+        ));
+
+        // 4. Trailing bytes inside central directory.
+        let mut cd_tail = base[..cd_off].to_vec();
+        let cd_bytes = &base[cd_off..eocd_off];
+        cd_tail.extend_from_slice(cd_bytes);
+        cd_tail.extend_from_slice(&[0u8; 4]);
+        let mut cd_tail_eocd = base[eocd_off..].to_vec();
+        let new_cd_size = (cd_bytes.len() + 4) as u32;
+        cd_tail_eocd[12..16].copy_from_slice(&new_cd_size.to_le_bytes());
+        cd_tail.extend_from_slice(&cd_tail_eocd);
+        let cd_tail_zip = dir.path().join("cd-tail.zip");
+        fs::write(&cd_tail_zip, cd_tail).unwrap();
+        assert!(matches!(
+            validate_zip(&cd_tail_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("trailing data in central directory")
+        ));
+
+        // 5. Local header filename mismatch.
+        let mut bad_name = base.clone();
+        bad_name[30..30 + "TableBricks.app/Contents/Safe".len()]
+            .copy_from_slice(b"TableBricks.app/Contents/Evil");
+        let bad_name_zip = dir.path().join("bad-name.zip");
+        fs::write(&bad_name_zip, bad_name).unwrap();
+        assert!(matches!(
+            validate_zip(&bad_name_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("local header name mismatch")
+        ));
+
+        // 6. Local header CRC-32 mismatch when bit 3 is clear.
+        let mut bad_crc = base.clone();
+        bad_crc[14..18].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let bad_crc_zip = dir.path().join("bad-crc.zip");
+        fs::write(&bad_crc_zip, bad_crc).unwrap();
+        assert!(matches!(
+            validate_zip(&bad_crc_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("local header CRC-32 mismatch")
+        ));
+
+        // 7. Local header size mismatch when bit 3 is clear.
+        let mut bad_size = base.clone();
+        bad_size[22..26].copy_from_slice(&99u32.to_le_bytes());
+        let bad_size_zip = dir.path().join("bad-size.zip");
+        fs::write(&bad_size_zip, bad_size).unwrap();
+        assert!(matches!(
+            validate_zip(&bad_size_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("local header size mismatch")
+        ));
+
+        // 8. Local header flags mismatch (LFH bit 3 set, CD bit 3 clear).
+        let mut bad_flags = base.clone();
+        bad_flags[6..8].copy_from_slice(&0x0008u16.to_le_bytes());
+        let bad_flags_zip = dir.path().join("bad-flags.zip");
+        fs::write(&bad_flags_zip, bad_flags).unwrap();
+        assert!(matches!(
+            validate_zip(&bad_flags_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("local header flags mismatch")
+        ));
+
+        // 9. Bit-3 data descriptor entry with non-zero mismatched local size.
+        let mut dd_bad = base.clone();
+        dd_bad[6..8].copy_from_slice(&0x0008u16.to_le_bytes());
+        dd_bad[14..22].fill(0);
+        dd_bad[22..26].copy_from_slice(&99u32.to_le_bytes());
+        dd_bad[cd_off + 8..cd_off + 10].copy_from_slice(&0x0008u16.to_le_bytes());
+        let dd_bad_zip = dir.path().join("data-desc-bad.zip");
+        fs::write(&dd_bad_zip, dd_bad).unwrap();
+        assert!(matches!(
+            validate_zip(&dd_bad_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("local header size mismatch")
+        ));
+
+        // 10. Mixed-sentinel local ZIP64 extra field with conflicting non-sentinel local size.
+        let entry_name = b"TableBricks.app/Contents/Safe";
+        let mut local_extra = Vec::new();
+        local_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        local_extra.extend_from_slice(&16u16.to_le_bytes());
+        local_extra.extend_from_slice(&4u64.to_le_bytes());
+        local_extra.extend_from_slice(&4u64.to_le_bytes());
+        let mut mixed_z64 = Vec::new();
+        mixed_z64.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        mixed_z64.extend_from_slice(&20u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&0u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&0u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&0u32.to_le_bytes());
+        mixed_z64.extend_from_slice(&0u32.to_le_bytes());
+        mixed_z64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        mixed_z64.extend_from_slice(&99u32.to_le_bytes());
+        mixed_z64.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        mixed_z64.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        mixed_z64.extend_from_slice(entry_name);
+        mixed_z64.extend_from_slice(&local_extra);
+        mixed_z64.extend_from_slice(b"troy");
+        let mixed_cd_off = mixed_z64.len() as u32;
+        mixed_z64.extend_from_slice(cd_bytes);
+        mixed_z64.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        mixed_z64.extend_from_slice(&0u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&0u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&1u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&1u16.to_le_bytes());
+        mixed_z64.extend_from_slice(&(cd_bytes.len() as u32).to_le_bytes());
+        mixed_z64.extend_from_slice(&mixed_cd_off.to_le_bytes());
+        mixed_z64.extend_from_slice(&0u16.to_le_bytes());
+        let mixed_z64_zip = dir.path().join("mixed-z64-local.zip");
+        fs::write(&mixed_z64_zip, mixed_z64).unwrap();
+        assert!(matches!(
+            validate_zip(&mixed_z64_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("local header size mismatch")
+        ));
+
+        // 11. Conflicting ZIP64 locator + EOCD paired with a non-sentinel classic EOCD.
+        let mut hidden_z64 = base[..eocd_off].to_vec();
+        let z64_off = hidden_z64.len() as u64;
+        hidden_z64.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        hidden_z64.extend_from_slice(&44u64.to_le_bytes());
+        hidden_z64.extend_from_slice(&0u16.to_le_bytes());
+        hidden_z64.extend_from_slice(&0u16.to_le_bytes());
+        hidden_z64.extend_from_slice(&0u32.to_le_bytes());
+        hidden_z64.extend_from_slice(&0u32.to_le_bytes());
+        hidden_z64.extend_from_slice(&0u64.to_le_bytes());
+        hidden_z64.extend_from_slice(&0u64.to_le_bytes());
+        hidden_z64.extend_from_slice(&(cd_bytes.len() as u64).to_le_bytes());
+        hidden_z64.extend_from_slice(&(cd_off as u64).to_le_bytes());
+        hidden_z64.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        hidden_z64.extend_from_slice(&0u32.to_le_bytes());
+        hidden_z64.extend_from_slice(&z64_off.to_le_bytes());
+        hidden_z64.extend_from_slice(&1u32.to_le_bytes());
+        hidden_z64.extend_from_slice(&base[eocd_off..]);
+        let hidden_z64_zip = dir.path().join("hidden-z64.zip");
+        fs::write(&hidden_z64_zip, &hidden_z64).unwrap();
+        assert!(matches!(
+            validate_zip(&hidden_z64_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("ZIP64 end-of-central-directory mismatch")
+        ));
+
+        let comment_len = hidden_z64.len();
+        hidden_z64[comment_len - 2..comment_len].copy_from_slice(&u16::MAX.to_le_bytes());
+        hidden_z64.extend(std::iter::repeat_n(b'A', usize::from(u16::MAX)));
+        let hidden_z64_max_comment_zip = dir.path().join("hidden-z64-max-comment.zip");
+        fs::write(&hidden_z64_max_comment_zip, &hidden_z64).unwrap();
+        assert!(matches!(
+            validate_zip(&hidden_z64_max_comment_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("ZIP64 end-of-central-directory mismatch")
+        ));
+
+        // 12. Malformed ZIP64 records (rec_size < 44, mismatched entries, locator total disks = 2).
+        let build_z64 = |rec_size: u64, on_disk: u64, total: u64, loc_disks: u32| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+            buf.extend_from_slice(&rec_size.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&on_disk.to_le_bytes());
+            buf.extend_from_slice(&total.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&loc_disks.to_le_bytes());
+            buf.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf
+        };
+        let z64_small_zip = dir.path().join("z64-small.zip");
+        fs::write(&z64_small_zip, build_z64(43, 0, 0, 1)).unwrap();
+        assert!(matches!(
+            validate_zip(&z64_small_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("invalid ZIP64 end-of-central-directory")
+        ));
+
+        let z64_count_zip = dir.path().join("z64-count.zip");
+        fs::write(&z64_count_zip, build_z64(44, 1, 2, 1)).unwrap();
+        assert!(matches!(
+            validate_zip(&z64_count_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("central directory entry count mismatch")
+        ));
+
+        let z64_disks_zip = dir.path().join("z64-disks.zip");
+        fs::write(&z64_disks_zip, build_z64(44, 0, 0, 2)).unwrap();
+        assert!(matches!(
+            validate_zip(&z64_disks_zip),
+            Err(InstallError::Rejected(msg)) if msg.contains("multi-disk ZIP archive")
+        ));
     }
 }
