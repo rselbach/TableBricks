@@ -505,6 +505,13 @@ pub enum PendingProtectedAction {
         statement: String,
         approved_sql_mode: SqlSessionMode,
     },
+    RefreshQueryResult {
+        result_idx: usize,
+        result_gen: u64,
+        sql: String,
+        row_limit: Option<usize>,
+        approved_sql_mode: SqlSessionMode,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -5353,6 +5360,44 @@ impl AppState {
         }
     }
 
+    fn dispatch_query_result_refresh(
+        &mut self,
+        session_id: SessionId,
+        tab_id: TabId,
+        result_idx: usize,
+        sql: String,
+        row_limit: Option<usize>,
+        expected_sql_mode: SqlSessionMode,
+    ) {
+        let Some(connect_req_id) = self.sessions.get(&session_id).map(|s| s.active_connect_req_id) else {
+            return;
+        };
+        let req_id = self.alloc_req_id();
+        if let Some(res) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|s| s.tab_mut(tab_id))
+            .and_then(WorkspaceTab::as_query_mut)
+            .and_then(|q| q.results.get_mut(result_idx))
+        {
+            res.refreshing = true;
+            res.pending_statement = None;
+            res.refresh_req_id = Some(req_id);
+        }
+        if let Some(worker) = &self.worker {
+            worker.send(WorkerCmd::RefreshQueryResult {
+                session_id,
+                tab_id,
+                result_idx,
+                req_id,
+                connect_req_id,
+                sql,
+                row_limit,
+                expected_sql_mode,
+            });
+        }
+    }
+
     pub fn refresh_active_query_result(&mut self) {
         self.clear_active_session_menus();
         let Screen::Workspace(session_id) = self.screen else {
@@ -5361,7 +5406,7 @@ impl AppState {
         struct ReadyRefresh {
             tab_id: TabId,
             result_idx: usize,
-            connect_req_id: RequestId,
+            result_gen: u64,
             engine: DbEngine,
             policy: SafetyPolicy,
             env: EnvTag,
@@ -5373,7 +5418,6 @@ impl AppState {
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return;
             };
-            let connect_req_id = session.active_connect_req_id;
             let engine = session.profile.engine;
             let policy = session.profile.safety;
             let env = session.profile.env;
@@ -5389,9 +5433,13 @@ impl AppState {
                 return;
             }
             let result_idx = q.active_result;
+            let result_gen = q.result_gen;
             let Some(res) = q.active_result_if_visible_mut() else {
                 return;
             };
+            if !res.statement.is_tabular() {
+                return;
+            }
             res.row_menu = None;
             res.space_menu = None;
             if res.staged.has_changes() || res.committing {
@@ -5414,7 +5462,7 @@ impl AppState {
             ReadyRefresh {
                 tab_id,
                 result_idx,
-                connect_req_id,
+                result_gen,
                 engine,
                 policy,
                 env,
@@ -5431,30 +5479,14 @@ impl AppState {
             ready.sql_mode.clone(),
         ) {
             SafetyDecision::Allow => {
-                let req_id = self.alloc_req_id();
-                if let Some(res) = self
-                    .sessions
-                    .get_mut(&session_id)
-                    .and_then(|s| s.tab_mut(ready.tab_id))
-                    .and_then(WorkspaceTab::as_query_mut)
-                    .and_then(|q| q.results.get_mut(ready.result_idx))
-                {
-                    res.refreshing = true;
-                    res.pending_statement = None;
-                    res.refresh_req_id = Some(req_id);
-                }
-                if let Some(worker) = &self.worker {
-                    worker.send(WorkerCmd::RefreshQueryResult {
-                        session_id,
-                        tab_id: ready.tab_id,
-                        result_idx: ready.result_idx,
-                        req_id,
-                        connect_req_id: ready.connect_req_id,
-                        sql: ready.sql,
-                        row_limit: ready.row_limit,
-                        expected_sql_mode: ready.sql_mode,
-                    });
-                }
+                self.dispatch_query_result_refresh(
+                    session_id,
+                    ready.tab_id,
+                    ready.result_idx,
+                    ready.sql,
+                    ready.row_limit,
+                    ready.sql_mode,
+                );
             }
             SafetyDecision::Block { reason, .. } => {
                 self.set_notice(reason, true);
@@ -5464,9 +5496,10 @@ impl AppState {
                     session_id,
                     ready.tab_id,
                     decision,
-                    PendingProtectedAction::ExecuteSql {
-                        statements: vec![ready.sql.clone()],
-                        executed_sql_text: ready.sql,
+                    PendingProtectedAction::RefreshQueryResult {
+                        result_idx: ready.result_idx,
+                        result_gen: ready.result_gen,
+                        sql: ready.sql,
                         row_limit: ready.row_limit,
                         approved_sql_mode: ready.sql_mode,
                     },
@@ -6916,7 +6949,8 @@ impl AppState {
         };
         let approved_mode = match &modal.pending {
             PendingProtectedAction::ExecuteSql { approved_sql_mode, .. }
-            | PendingProtectedAction::ExplainAnalyze { approved_sql_mode, .. } => {
+            | PendingProtectedAction::ExplainAnalyze { approved_sql_mode, .. }
+            | PendingProtectedAction::RefreshQueryResult { approved_sql_mode, .. } => {
                 approved_sql_mode.clone()
             }
         };
@@ -6988,6 +7022,44 @@ impl AppState {
                     modal.tab_id,
                     statement,
                     true,
+                    approved_sql_mode,
+                );
+            }
+            PendingProtectedAction::RefreshQueryResult {
+                result_idx,
+                result_gen,
+                sql,
+                row_limit,
+                approved_sql_mode,
+            } => {
+                let valid = session.status.as_connected().is_some()
+                    && session
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == modal.tab_id)
+                        .and_then(WorkspaceTab::as_query)
+                        .filter(|q| !q.running && q.result_gen == result_gen)
+                        .and_then(|q| q.results.get(result_idx))
+                        .is_some_and(|res| {
+                            res.statement.is_tabular()
+                                && !res.refreshing
+                                && !res.staged.has_changes()
+                                && !res.committing
+                                && res.statement.sql.trim() == sql
+                        });
+                if !valid {
+                    self.set_notice(
+                        "Query result changed before confirmation; refresh again to run under the current result",
+                        true,
+                    );
+                    return;
+                }
+                self.dispatch_query_result_refresh(
+                    modal.session_id,
+                    modal.tab_id,
+                    result_idx,
+                    sql,
+                    row_limit,
                     approved_sql_mode,
                 );
             }
@@ -8785,7 +8857,7 @@ impl AppState {
                         match result {
                             Ok(stmt_res) => {
                                 if let Some(stmt_err) = stmt_res.error {
-                                    err_notice = Some(format!("Changes committed, but refreshing result failed: {stmt_err}"));
+                                    err_notice = Some(format!("Refreshing query result failed: {stmt_err}"));
                                 } else if res.committing || res.staged.has_changes() {
                                     res.pending_statement = Some(stmt_res);
                                 } else {
@@ -8794,7 +8866,7 @@ impl AppState {
                             }
                             Err(err) => {
                                 if !matches!(err, DbError::Disconnected) {
-                                    err_notice = Some(format!("Changes committed, but refreshing result failed: {err}"));
+                                    err_notice = Some(format!("Refreshing query result failed: {err}"));
                                 }
                             }
                         }
@@ -9868,5 +9940,70 @@ mod tests {
         assert_eq!(db_state.query_tabs[0].sql, "SELECT 10");
         assert_eq!(db_state.query_tabs[1].saved_snapshot, "SELECT 20");
         assert_eq!(db_state.query_tabs[2].saved_query_id, None);
+    }
+
+    #[test]
+    fn refresh_active_query_result_skips_dml_and_preserves_siblings_on_confirm() {
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        let Some((_, scene)) = crate::scenes::SCENES.iter().find(|(name, _)| *name == "workspace-sql-editor-dark")
+            else { panic!("missing SQL scene") };
+        scene(&mut s);
+
+        let Some(sess) = s.active_session_mut() else { panic!("session") };
+        sess.profile.safety = SafetyPolicy::ConfirmWrites;
+        let Some(q) = sess.active_query_tab_mut() else { panic!("query") };
+        let initial_results = q.results.len();
+        assert!(initial_results >= 2);
+        let mut dml = q.results[0].statement.clone();
+        dml.sql = "DELETE FROM public.students WHERE id = 1".to_owned();
+        dml.has_result_set = false;
+        dml.columns.clear();
+        dml.rows.clear();
+        dml.raw_rows.clear();
+        dml.rows_affected = Some(1);
+        q.results[1].statement = dml;
+        q.active_result = 1;
+
+        s.refresh_active_query_result();
+        assert!(matches!(s.overlay, OverlayState::None));
+        let Some(q) = s.active_session().and_then(SessionState::active_query_tab) else { panic!("query") };
+        assert!(!q.results[1].refreshing);
+        assert!(q.results[1].refresh_req_id.is_none());
+
+        let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) else { panic!("query") };
+        let mut returning = q.results[0].statement.clone();
+        returning.sql = "WITH d AS (DELETE FROM public.students WHERE id = 1 RETURNING *) SELECT * FROM d".to_owned();
+        q.results[1].statement = returning;
+        q.active_result = 1;
+        let result_gen = q.result_gen;
+
+        s.refresh_active_query_result();
+        assert!(matches!(
+            &s.overlay,
+            OverlayState::SafetyConfirm(m)
+                if matches!(
+                    &m.pending,
+                    PendingProtectedAction::RefreshQueryResult { result_idx: 1, result_gen: g, .. }
+                        if *g == result_gen
+                )
+        ));
+        s.confirm_safety_modal();
+        let Some(q) = s.active_session().and_then(SessionState::active_query_tab) else { panic!("query") };
+        assert!(!q.running);
+        assert_eq!(q.results.len(), initial_results);
+        assert!(q.results[1].refreshing);
+        assert!(q.results[1].refresh_req_id.is_some());
+
+        let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) else { panic!("query") };
+        q.results[1].refreshing = false;
+        q.results[1].refresh_req_id = None;
+        s.refresh_active_query_result();
+        assert!(matches!(s.overlay, OverlayState::SafetyConfirm(_)));
+        let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) else { panic!("query") };
+        q.result_gen += 1;
+        s.confirm_safety_modal();
+        assert!(s.status_notice.as_ref().is_some_and(|n| n.is_error && n.message.contains("changed before confirmation")));
+        let Some(q) = s.active_session().and_then(SessionState::active_query_tab) else { panic!("query") };
+        assert!(!q.results[1].refreshing);
     }
 }

@@ -64,7 +64,8 @@ pub fn build_safety_modal(modal: &SafetyConfirmModalState, k: &Kit, layer: &mut 
 
     let total = match &modal.pending {
         PendingProtectedAction::ExecuteSql { statements, .. } => statements.len(),
-        PendingProtectedAction::ExplainAnalyze { .. } => 1,
+        PendingProtectedAction::ExplainAnalyze { .. }
+        | PendingProtectedAction::RefreshQueryResult { .. } => 1,
     };
     let writes = modal.statements.len();
     let statements_label = if total == 1 { "statement" } else { "statements" };

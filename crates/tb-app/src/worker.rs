@@ -2377,7 +2377,7 @@ async fn handle_cmd(
                 worker_ctx,
                 session_id,
                 LivenessCheck::Fast,
-                true,
+                false,
                 Some(connect_req_id),
                 |session| {
                     let stmts = vec![sql.clone()];

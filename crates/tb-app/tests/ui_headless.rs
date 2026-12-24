@@ -1907,15 +1907,53 @@ fn write_confirmation_labels_an_empty_mysql_database_after_reload() {
 fn refreshing_a_write_identifies_the_sqlite_target_before_dispatch() {
     let mut rt = editable_students_query();
     rt.update(|s, _| {
+        if let Some(q) = s.active_session_mut().and_then(SessionState::active_query_tab_mut) {
+            q.editor = rune::TextEdit::new(
+                "INSERT INTO students (student_id, full_name, nickname) VALUES (3, 'Annie Edison', 'Little Annie Adderall') RETURNING *;\n\
+                 SELECT student_id, full_name FROM students ORDER BY student_id;",
+            );
+        }
+        assert!(s.run_active_query(true));
+    });
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.running && q.results.len() == 2)
+    });
+    rt.update(|s, _| {
         s.active_session_mut().expect("session").profile.safety = SafetyPolicy::ConfirmWrites;
-        s.select_active_query_result_tab(1);
+        s.select_active_query_result_tab(0);
         s.reload_active_tab();
     });
     settle_frames(&mut rt);
     let OverlayState::SafetyConfirm(modal) = &rt.state.overlay else { panic!("expected refresh confirmation") };
     assert_eq!(modal.database.as_deref(), Some(":memory:"));
     assert!(modal.statements[0].sql.starts_with("INSERT"));
+    assert!(matches!(
+        modal.pending,
+        tb_app::state::PendingProtectedAction::RefreshQueryResult { result_idx: 0, .. }
+    ));
     assert!(has_text(&rt, "1 statement to run · 1 write shown"));
+
+    rt.update(|s, _| s.confirm_safety_modal());
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        rt.state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|q| !q.results[0].refreshing)
+    });
+    let q = rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_query_tab)
+        .expect("query");
+    assert_eq!(q.results.len(), 2);
+    assert!(rt.state.status_notice.as_ref().is_some_and(|n| {
+        n.is_error
+            && n.message.contains("Refreshing query result failed:")
+            && !n.message.contains("Changes committed")
+    }));
 }
 
 #[test]
