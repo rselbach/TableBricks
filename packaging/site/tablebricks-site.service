@@ -4,5 +4,5 @@ Description=Update tablebricks.app downloads from the latest stable GitHub relea
 [Service]
 Type=oneshot
 WorkingDirectory=%h/.local/share/tablebricks-site
-ExecStart=/usr/bin/python3 update_site.py index.html /var/www/tablebricks/index.html
+ExecStart=/usr/bin/python3 update_site.py --etag-file etag.json index.html.tmpl /var/www/tablebricks/index.html
 TimeoutStartSec=60

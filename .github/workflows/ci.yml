@@ -36,7 +36,7 @@ jobs:
 
       - name: Verify feed scripts
         run: |
-          python3 -B -m py_compile scripts/verify-published-feeds.py
+          python3 -B -m py_compile scripts/verify-published-feeds.py scripts/update_site.py
           python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
 
   advisories:

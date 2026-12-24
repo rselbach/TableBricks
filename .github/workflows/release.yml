@@ -71,7 +71,7 @@ jobs:
           appstreamcli validate --no-net packaging/linux/com.rselbach.tablebricks.metainfo.xml
 
       - name: Check feed verification script
-        run: python3 -m py_compile scripts/verify-published-feeds.py
+        run: python3 -B -m py_compile scripts/verify-published-feeds.py scripts/update_site.py
 
       - name: Verify CI passed for commit
         if: github.event_name != 'workflow_dispatch' || !inputs.skip_ci_check
