@@ -7686,3 +7686,65 @@ fn zero_column_result_set_is_tabular_and_never_reports_rows_affected() {
     assert!(!dml.is_tabular());
     assert_eq!(dml.summary_label(), "30 rows affected · 2 ms");
 }
+
+#[test]
+fn safety_classifies_copy_explain_analyze_and_nested_modifying_ctes() {
+    assert_eq!(inspect_statement("COPY public.students TO STDOUT").risk, StatementRisk::ReadOnly);
+    assert_eq!(inspect_statement("COPY (SELECT 1) TO STDOUT").risk, StatementRisk::ReadOnly);
+
+    for sql in [
+        "COPY (SELECT 1) TO PROGRAM 'id'",
+        "COPY public.students FROM PROGRAM 'id'",
+    ] {
+        let inspected = inspect_statement(sql);
+        assert_eq!(inspected.risk, StatementRisk::Destructive, "{sql}");
+        assert!(matches!(
+            evaluate_sql_safety(SafetyPolicy::ReadOnly, EnvTag::Local, &[sql.to_owned()]),
+            SafetyDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_sql_safety(SafetyPolicy::StagedOnly, EnvTag::Local, &[sql.to_owned()]),
+            SafetyDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_sql_safety(SafetyPolicy::Unrestricted, EnvTag::Production, &[sql.to_owned()]),
+            SafetyDecision::RequireConfirmation {
+                is_destructive: true,
+                ..
+            }
+        ));
+    }
+
+    let copy_file = "COPY public.students TO '/tmp/greendale.csv'";
+    assert_eq!(inspect_statement(copy_file).risk, StatementRisk::WriteDml);
+    assert!(matches!(
+        evaluate_sql_safety(SafetyPolicy::ReadOnly, EnvTag::Local, &[copy_file.to_owned()]),
+        SafetyDecision::Block { .. }
+    ));
+    assert!(matches!(
+        evaluate_sql_safety(SafetyPolicy::StagedOnly, EnvTag::Local, &[copy_file.to_owned()]),
+        SafetyDecision::Block { .. }
+    ));
+
+    assert_eq!(
+        inspect_statement("COPY (WITH d AS (DELETE FROM public.students RETURNING *) SELECT * FROM d) TO STDOUT").risk,
+        StatementRisk::Destructive
+    );
+
+    for truthy in ["'on'", "'yes'", "'t'", "'y'", "'tr'"] {
+        let sql = format!("EXPLAIN (ANALYZE {truthy}) DELETE FROM public.students");
+        assert_eq!(inspect_statement(&sql).risk, StatementRisk::Destructive, "{sql}");
+    }
+    for falsy in ["'false'", "'off'", "'0'", "'no'", "'f'", "'n'"] {
+        let sql = format!("EXPLAIN (ANALYZE {falsy}) DELETE FROM public.students");
+        assert_eq!(inspect_statement(&sql).risk, StatementRisk::ReadOnly, "{sql}");
+    }
+
+    for sql in [
+        "INSERT INTO public.audit_log (id) WITH d AS (DELETE FROM public.students RETURNING id) SELECT id FROM d",
+        "CREATE TABLE public.backup AS WITH d AS (DELETE FROM public.students RETURNING *) SELECT * FROM d",
+        "CREATE VIEW public.v_deleted AS WITH d AS (DELETE FROM public.students RETURNING *) SELECT * FROM d",
+    ] {
+        assert_eq!(inspect_statement(sql).risk, StatementRisk::Destructive, "{sql}");
+    }
+}

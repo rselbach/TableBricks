@@ -1,6 +1,6 @@
 use sqlparser::ast::{
     AccessExpr, AlterColumnOperation, AlterFunctionOperation, AlterIndexOperation, AlterSchemaOperation,
-    AlterTable, AlterTableOperation, AlterTypeOperation, AlterViewOperation, Distinct, Expr, FunctionArg,
+    AlterTable, AlterTableOperation, AlterTypeOperation, AlterViewOperation, CopySource, CopyTarget, Distinct, Expr, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, JoinConstraint, JoinOperator, LimitClause,
     ObjectName, ObjectNamePart, OrderByExpr, OrderByKind, PivotValueSource, Query, Select, SelectItem, Set,
     SetExpr, Statement, Subscript, TableFactor, TransactionAccessMode, TransactionMode, UtilityOption, Value,
@@ -1279,11 +1279,15 @@ fn classify_ast_statement(engine: DbEngine, stmt: &Statement, raw_sql: &str) -> 
         | Statement::ShowViews { .. }
         | Statement::ShowCollation { .. } => (StatementRisk::ReadOnly, "SHOW".to_owned()),
         Statement::Insert(ins) => {
-            if ins.replace_into {
+            let mut worst = if ins.replace_into {
                 (StatementRisk::WriteDml, "REPLACE".to_owned())
             } else {
                 (StatementRisk::WriteDml, "INSERT".to_owned())
+            };
+            if let Some(source) = &ins.source {
+                escalate_risk(&mut worst, classify_query(engine, source, raw_sql));
             }
+            worst
         }
         Statement::Merge(_) => (StatementRisk::WriteDml, "MERGE".to_owned()),
         Statement::Update(upd) => {
@@ -1300,12 +1304,23 @@ fn classify_ast_statement(engine: DbEngine, stmt: &Statement, raw_sql: &str) -> 
                 (StatementRisk::WriteDml, "DELETE".to_owned())
             }
         }
-        Statement::Copy { to, .. } => {
-            if *to {
-                (StatementRisk::ReadOnly, "COPY TO".to_owned())
-            } else {
-                (StatementRisk::WriteDml, "COPY FROM".to_owned())
+        Statement::Copy {
+            source, to, target, ..
+        } => {
+            let mut worst = match (target, *to) {
+                (CopyTarget::Program { .. }, true) => (StatementRisk::Destructive, "COPY TO PROGRAM".to_owned()),
+                (CopyTarget::Program { .. }, false) => {
+                    (StatementRisk::Destructive, "COPY FROM PROGRAM".to_owned())
+                }
+                (_, false) => (StatementRisk::WriteDml, "COPY FROM".to_owned()),
+                (CopyTarget::Stdout, true) => (StatementRisk::ReadOnly, "COPY TO".to_owned()),
+                (CopyTarget::File { .. }, true) => (StatementRisk::WriteDml, "COPY TO FILE".to_owned()),
+                (CopyTarget::Stdin, true) => (StatementRisk::WriteDml, "COPY".to_owned()),
+            };
+            if let CopySource::Query(query) = source {
+                escalate_risk(&mut worst, classify_query(engine, query, raw_sql));
             }
+            worst
         }
         Statement::Execute { .. } | Statement::Call(_) => {
             (StatementRisk::WriteDml, "CALL / EXECUTE".to_owned())
@@ -1432,9 +1447,19 @@ fn classify_ast_statement(engine: DbEngine, stmt: &Statement, raw_sql: &str) -> 
         Statement::Commit { .. } => (StatementRisk::WriteDdl, "COMMIT".to_owned()),
         Statement::Rollback { .. } => (StatementRisk::WriteDdl, "ROLLBACK".to_owned()),
         Statement::Set(_) => (StatementRisk::WriteDdl, "SET".to_owned()),
-        Statement::CreateTable(_)
-        | Statement::CreateView(_)
-        | Statement::CreateIndex(_)
+        Statement::CreateTable(ct) => {
+            let mut worst = (StatementRisk::WriteDdl, "DDL / Utility".to_owned());
+            if let Some(query) = &ct.query {
+                escalate_risk(&mut worst, classify_query(engine, query, raw_sql));
+            }
+            worst
+        }
+        Statement::CreateView(cv) => {
+            let mut worst = (StatementRisk::WriteDdl, "DDL / Utility".to_owned());
+            escalate_risk(&mut worst, classify_query(engine, &cv.query, raw_sql));
+            worst
+        }
+        Statement::CreateIndex(_)
         | Statement::CreateSchema { .. }
         | Statement::CreateDatabase { .. }
         | Statement::CreateFunction(_)
@@ -2479,7 +2504,10 @@ fn is_truthy_analyze_option(opt: &UtilityOption) -> bool {
         None => true,
         Some(sqlparser::ast::Expr::Value(val)) => match &val.value {
             Value::Boolean(b) => *b,
-            Value::SingleQuotedString(s) => s.eq_ignore_ascii_case("true") || s == "1",
+            Value::SingleQuotedString(s) => !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "false" | "f" | "off" | "no" | "n" | "0"
+            ),
             _ => true,
         },
         _ => true,
