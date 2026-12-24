@@ -288,12 +288,15 @@ pub enum WorkerEvent {
         saved_queries: Vec<SavedQuery>,
         saved_queries_loaded: bool,
         history: Vec<QueryHistoryEntry>,
+        history_loaded: bool,
+        error: Option<String>,
     },
     SavedQueryMutated {
         session_id: SessionId,
         tab_id: Option<TabId>,
         saved: Option<SavedQuery>,
         saved_queries: Vec<SavedQuery>,
+        saved_queries_loaded: bool,
         error: Option<String>,
     },
     LibraryDeleted {
@@ -2098,22 +2101,41 @@ async fn handle_cmd(
             connection_id,
         } => {
             let _publication = history_events.lock().await;
-            let (saved_queries, saved_queries_loaded, history) = if let Some(store) = query_store.clone() {
-                tokio::task::spawn_blocking(move || {
-                    let (saved, saved_ok) = match store.list_saved_queries(Some(connection_id), None) {
-                        Ok(list) => (list, true),
-                        Err(_) => (Vec::new(), false),
-                    };
-                    let hist = store
-                        .list_history(Some(connection_id), None, QUERY_HISTORY_LIMIT)
-                        .unwrap_or_default();
-                    (saved, saved_ok, hist)
-                })
-                .await
-                .unwrap_or_else(|_| (Vec::new(), false, Vec::new()))
-            } else {
-                (Vec::new(), false, Vec::new())
-            };
+            let (saved_queries, saved_queries_loaded, history, history_loaded, error) =
+                if let Some(store) = query_store.clone() {
+                    tokio::task::spawn_blocking(move || {
+                        let mut errors = Vec::new();
+                        let (saved, saved_ok) = match store.list_saved_queries(Some(connection_id), None) {
+                            Ok(list) => (list, true),
+                            Err(e) => {
+                                errors.push(format!("saved queries: {e}"));
+                                (Vec::new(), false)
+                            }
+                        };
+                        let (hist, hist_ok) = match store.list_history(Some(connection_id), None, QUERY_HISTORY_LIMIT) {
+                            Ok(list) => (list, true),
+                            Err(e) => {
+                                errors.push(format!("query history: {e}"));
+                                (Vec::new(), false)
+                            }
+                        };
+                        let err = (!errors.is_empty())
+                            .then(|| format!("Could not load {}", errors.join("; ")));
+                        (saved, saved_ok, hist, hist_ok, err)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            Vec::new(),
+                            false,
+                            Vec::new(),
+                            false,
+                            Some(format!("Could not load query library: {e}")),
+                        )
+                    })
+                } else {
+                    (Vec::new(), false, Vec::new(), false, None)
+                };
             emit(
                 event_tx,
                 waker,
@@ -2122,6 +2144,8 @@ async fn handle_cmd(
                     saved_queries,
                     saved_queries_loaded,
                     history,
+                    history_loaded,
+                    error,
                 },
             );
         }
@@ -2144,24 +2168,22 @@ async fn handle_cmd(
                 sql,
                 updated_at: chrono::Utc::now(),
             };
-            let (saved, saved_queries, error) = if let Some(store) = query_store.clone() {
+            let (saved, saved_queries, saved_queries_loaded, error) = if let Some(store) = query_store.clone() {
                 let query_clone = saved_query.clone();
-                tokio::task::spawn_blocking(move || {
-                    let save_res = store.upsert_saved_query(&query_clone);
-                    let list = store
-                        .list_saved_queries(Some(session_connection_id), None)
-                        .unwrap_or_default();
-                    match save_res {
-                        Ok(()) => (Some(query_clone), list, None),
-                        Err(e) => (None, list, Some(e.to_string())),
-                    }
+                tokio::task::spawn_blocking(move || match store.upsert_saved_query(&query_clone) {
+                    Ok(()) => match store.list_saved_queries(Some(session_connection_id), None) {
+                        Ok(list) => (Some(query_clone), list, true, None),
+                        Err(_) => (Some(query_clone), Vec::new(), false, None),
+                    },
+                    Err(e) => (None, Vec::new(), false, Some(e.to_string())),
                 })
                 .await
-                .unwrap_or_else(|e| (None, Vec::new(), Some(e.to_string())))
+                .unwrap_or_else(|e| (None, Vec::new(), false, Some(e.to_string())))
             } else {
                 (
                     None,
                     Vec::new(),
+                    false,
                     Some("Local query store is unavailable".to_owned()),
                 )
             };
@@ -2173,6 +2195,7 @@ async fn handle_cmd(
                     tab_id,
                     saved,
                     saved_queries,
+                    saved_queries_loaded,
                     error,
                 },
             );

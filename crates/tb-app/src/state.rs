@@ -3451,6 +3451,14 @@ impl AppState {
     fn insert_session(&mut self, mut session: SessionState) {
         let index = if let Some((index, _, old)) = self.sessions.get_full(&session.id) {
             session.copy_pane_layout(old);
+            if old.profile.id == session.profile.id {
+                if session.saved_queries.is_empty() {
+                    session.saved_queries = old.saved_queries.clone();
+                }
+                if session.query_history.is_empty() {
+                    session.query_history = old.query_history.clone();
+                }
+            }
             index
         } else {
             self.sessions.values()
@@ -5358,6 +5366,37 @@ impl AppState {
         if let Some(tab_id) = tab_id {
             self.reload_table_tab(tab_id);
         }
+    }
+
+    fn upsert_saved_query_entry(list: &mut Vec<SavedQuery>, saved: &SavedQuery) {
+        list.retain(|q| q.id != saved.id);
+        list.push(saved.clone());
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    }
+
+    fn reconcile_tab_with_saved_query(tab: &mut QueryTabState, saved: Option<&SavedQuery>) -> bool {
+        let mut changed = false;
+        if let Some(sq) = saved {
+            if tab.title != sq.name {
+                tab.title = sq.name.clone();
+                changed = true;
+            }
+            if tab.editor.text == tab.saved_snapshot {
+                if tab.saved_snapshot != sq.sql {
+                    tab.editor = TextEdit::new(&sq.sql).with_line_home_end(true);
+                    tab.saved_snapshot = sq.sql.clone();
+                    changed = true;
+                }
+            } else if tab.saved_snapshot != sq.sql {
+                tab.saved_snapshot = sq.sql.clone();
+                changed = true;
+            }
+        } else {
+            tab.saved_query_id = None;
+            tab.saved_snapshot.clear();
+            changed = true;
+        }
+        changed
     }
 
     fn dispatch_query_result_refresh(
@@ -7281,7 +7320,12 @@ impl AppState {
             saved_queries.retain(|q| q.id != saved.id);
             saved_queries.insert(0, saved.clone());
             self.handle_worker_event(WorkerEvent::SavedQueryMutated {
-                session_id, tab_id: Some(tab_id), saved: Some(saved), saved_queries, error: None,
+                session_id,
+                tab_id: Some(tab_id),
+                saved: Some(saved),
+                saved_queries,
+                saved_queries_loaded: true,
+                error: None,
             }, tx);
         } else {
             modal.error = Some("Could not save the query. The storage worker is unavailable.".to_owned());
@@ -8430,37 +8474,25 @@ impl AppState {
                 saved_queries,
                 saved_queries_loaded,
                 history,
+                history_loaded,
+                error,
             } => {
                 let mut tab_changed = false;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
-                    session.saved_queries = saved_queries;
-                    session.query_history = history;
                     if saved_queries_loaded {
+                        session.saved_queries = saved_queries;
                         for tab in session.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
                             let Some(qid) = tab.saved_query_id else {
                                 continue;
                             };
-                            if let Some(sq) = session.saved_queries.iter().find(|s| s.id == qid).cloned() {
-                                if tab.title != sq.name {
-                                    tab.title = sq.name.clone();
-                                    tab_changed = true;
-                                }
-                                if tab.editor.text == tab.saved_snapshot {
-                                    if tab.saved_snapshot != sq.sql {
-                                        tab.editor = TextEdit::new(&sq.sql).with_line_home_end(true);
-                                        tab.saved_snapshot = sq.sql.clone();
-                                        tab_changed = true;
-                                    }
-                                } else if tab.saved_snapshot != sq.sql {
-                                    tab.saved_snapshot = sq.sql.clone();
-                                    tab_changed = true;
-                                }
-                            } else {
-                                tab.saved_query_id = None;
-                                tab.saved_snapshot.clear();
+                            let found = session.saved_queries.iter().find(|s| s.id == qid).cloned();
+                            if Self::reconcile_tab_with_saved_query(tab, found.as_ref()) {
                                 tab_changed = true;
                             }
                         }
+                    }
+                    if history_loaded {
+                        session.query_history = history;
                     }
                 }
                 if tab_changed {
@@ -8469,6 +8501,9 @@ impl AppState {
                         self.sync_window_title(tx);
                     }
                 }
+                if let Some(err) = error {
+                    self.set_notice(err, true);
+                }
             }
 
             WorkerEvent::SavedQueryMutated {
@@ -8476,6 +8511,7 @@ impl AppState {
                 tab_id,
                 saved,
                 saved_queries,
+                saved_queries_loaded,
                 error,
             } => {
                 let matching_dialog = matches!(&self.overlay, OverlayState::SaveQuery(m)
@@ -8498,13 +8534,17 @@ impl AppState {
                 let mut saved_notice = None;
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     origin_conn_id = Some(session.profile.id);
-                    session.saved_queries = saved_queries.clone();
-                    if let (Some(saved_q), Some(tid)) = (saved, tab_id)
+                    if saved_queries_loaded {
+                        session.saved_queries = saved_queries.clone();
+                    } else if let Some(saved_q) = &saved {
+                        Self::upsert_saved_query_entry(&mut session.saved_queries, saved_q);
+                    }
+                    if let (Some(saved_q), Some(tid)) = (&saved, tab_id)
                         && let Some(tab) = session.tab_mut(tid).and_then(WorkspaceTab::as_query_mut)
                     {
                         tab.saved_query_id = Some(saved_q.id);
-                        tab.title = saved_q.name;
-                        tab.saved_snapshot = saved_q.sql;
+                        tab.title = saved_q.name.clone();
+                        tab.saved_snapshot = saved_q.sql.clone();
                         saved_notice = Some(if tab.is_dirty() {
                             format!("Saved an earlier version of \"{}\"", tab.title)
                         } else {
@@ -8522,20 +8562,62 @@ impl AppState {
                         if sid == session_id {
                             continue;
                         }
-                        if other.profile.id == conn_id {
-                            other.saved_queries = saved_queries.clone();
-                        } else {
-                            other.saved_queries.retain(|q| q.connection_id.is_some());
-                            other.saved_queries.extend(global_queries.iter().cloned());
-                            other
-                                .saved_queries
-                                .sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+                        if saved_queries_loaded {
+                            if other.profile.id == conn_id {
+                                other.saved_queries = saved_queries.clone();
+                            } else {
+                                other.saved_queries.retain(|q| q.connection_id.is_some());
+                                other.saved_queries.extend(global_queries.iter().cloned());
+                                other
+                                    .saved_queries
+                                    .sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+                            }
+                        } else if let Some(saved_q) = &saved {
+                            if saved_q.connection_id.is_none() || saved_q.connection_id == Some(other.profile.id) {
+                                Self::upsert_saved_query_entry(&mut other.saved_queries, saved_q);
+                            } else {
+                                other.saved_queries.retain(|q| q.id != saved_q.id);
+                            }
                         }
                     }
                 }
-                if let Some(message) = saved_notice {
+                let mut changed_sessions = Vec::new();
+                if let Some(saved_q) = &saved {
+                    for (&sid, sess) in &mut self.sessions {
+                        let applicable =
+                            saved_q.connection_id.is_none() || saved_q.connection_id == Some(sess.profile.id);
+                        let mut changed = false;
+                        for tab in sess.tabs.iter_mut().filter_map(WorkspaceTab::as_query_mut) {
+                            if (sid == session_id && Some(tab.tab_id) == tab_id)
+                                || tab.saved_query_id != Some(saved_q.id)
+                            {
+                                continue;
+                            }
+                            if Self::reconcile_tab_with_saved_query(tab, applicable.then_some(saved_q)) {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            changed_sessions.push(sid);
+                        }
+                    }
+                }
+                if saved_notice.is_some() {
                     self.flush_session_workspace_state(session_id);
+                }
+                for &sid in &changed_sessions {
+                    if saved_notice.is_none() || sid != session_id {
+                        self.flush_session_workspace_state(sid);
+                    }
+                }
+                let active_changed = matches!(
+                    self.screen,
+                    Screen::Workspace(active) if changed_sessions.contains(&active)
+                );
+                if saved_notice.is_some() || active_changed {
                     self.sync_window_title(tx);
+                }
+                if let Some(message) = saved_notice {
                     self.set_notice(message, false);
                     if matching_dialog && let OverlayState::SaveQuery(m) = std::mem::take(&mut self.overlay)
                         && let Some(request) = m.close
@@ -9708,7 +9790,12 @@ mod tests {
         s.close_active_tab(&mut tx);
         draft(&mut s).saving = true;
         s.handle_worker_event(WorkerEvent::SavedQueryMutated {
-            session_id: sid, tab_id: Some(tid), saved: None, saved_queries: vec![], error: Some("Disk full".into()),
+            session_id: sid,
+            tab_id: Some(tid),
+            saved: None,
+            saved_queries: vec![],
+            saved_queries_loaded: false,
+            error: Some("Disk full".into()),
         }, &mut tx);
         let OverlayState::SaveQuery(m) = &s.overlay else { panic!("expected retry dialog") };
         assert_eq!(m.error.as_deref(), Some("Disk full"));
@@ -9722,7 +9809,12 @@ mod tests {
             sql: sql.into(), updated_at: chrono::Utc::now(),
         };
         s.handle_worker_event(WorkerEvent::SavedQueryMutated {
-            session_id: sid, tab_id: Some(tid), saved_queries: vec![saved.clone()], saved: Some(saved), error: None,
+            session_id: sid,
+            tab_id: Some(tid),
+            saved_queries: vec![saved.clone()],
+            saved_queries_loaded: true,
+            saved: Some(saved),
+            error: None,
         }, &mut tx);
         let q = draft(&mut s);
         assert!(!q.is_dirty() && !q.saving);
@@ -9864,16 +9956,38 @@ mod tests {
         s.flush_all_workspace_states();
         let Some(active_sid) = s.active_session().map(|sess| sess.id) else { panic!("session id") };
 
-        // Failed library load must NOT detach saved query links.
+        // Failed library load must NOT detach saved query links or wipe loaded lists.
+        let existing_history = vec![tb_core::QueryHistoryEntry {
+            id: 1,
+            connection_id: Some(conn_id),
+            connection_name: "Greendale".to_owned(),
+            database_name: Some("greendale".to_owned()),
+            sql: "SELECT * FROM study_groups".to_owned(),
+            executed_at: chrono::Utc::now(),
+            duration_ms: 4,
+            rows_count: Some(1),
+            error: None,
+        }];
+        if let Some(sess) = s.active_session_mut() {
+            sess.query_history = existing_history;
+        }
+        // Reapplying a profile replaces the session via insert_session before LoadQueryLibrary runs.
+        s.apply_updated_profile_to_session(active_sid, Some("greendale".to_owned()), &mut tx);
         s.handle_worker_event(
             WorkerEvent::QueryLibraryLoaded {
                 session_id: active_sid,
                 saved_queries: Vec::new(),
                 saved_queries_loaded: false,
                 history: Vec::new(),
+                history_loaded: false,
+                error: Some("Database locked".to_owned()),
             },
             &mut tx,
         );
+        assert!(s.status_notice.as_ref().is_some_and(|n| n.is_error && n.message.contains("Database locked")));
+        let Some(sess_after_fail) = s.active_session() else { panic!("session") };
+        assert_eq!(sess_after_fail.saved_queries.len(), 3);
+        assert_eq!(sess_after_fail.query_history.len(), 1);
         let linked_count = s
             .active_session()
             .map(|sess| {
@@ -9910,6 +10024,8 @@ mod tests {
                 ],
                 saved_queries_loaded: true,
                 history: Vec::new(),
+                history_loaded: true,
+                error: None,
             },
             &mut tx,
         );
@@ -10005,5 +10121,125 @@ mod tests {
         assert!(s.status_notice.as_ref().is_some_and(|n| n.is_error && n.message.contains("changed before confirmation")));
         let Some(q) = s.active_session().and_then(SessionState::active_query_tab) else { panic!("query") };
         assert!(!q.results[1].refreshing);
+    }
+
+    #[test]
+    fn saved_query_mutated_preserves_lists_on_reload_failure_and_syncs_sibling_tabs() {
+        let store_data = crate::scenes::sample_store_data();
+        let conn_a = store_data.connections[0].id;
+        let profile_a = store_data.connections[0].clone();
+        let profile_b = store_data.connections[1].clone();
+        let mut s = AppState::init_in_memory(store_data);
+        let mut tx = Tx::default();
+
+        let existing_id = SavedQueryId::new();
+        let shared_id = SavedQueryId::new();
+        let now = chrono::Utc::now();
+        let existing_q = SavedQuery {
+            id: existing_id,
+            connection_id: Some(conn_a),
+            folder: None,
+            name: "Roster".to_owned(),
+            sql: "SELECT * FROM students".to_owned(),
+            updated_at: now,
+        };
+        let shared_q = SavedQuery {
+            id: shared_id,
+            connection_id: None,
+            folder: None,
+            name: "Study Rooms".to_owned(),
+            sql: "SELECT 1".to_owned(),
+            updated_at: now,
+        };
+
+        let sid_a1 = s.alloc_session_id();
+        let sid_a2 = s.alloc_session_id();
+        let sid_b = s.alloc_session_id();
+        let tab_a1 = s.alloc_tab_id();
+        let tab_a2_clean = s.alloc_tab_id();
+        let tab_a2_dirty = s.alloc_tab_id();
+        let tab_b = s.alloc_tab_id();
+
+        let mut sess_a1 = SessionState::new(sid_a1, profile_a.clone(), RequestId::new(1));
+        sess_a1.saved_queries = vec![existing_q.clone(), shared_q.clone()];
+        sess_a1.tabs.push(WorkspaceTab::new_query(tab_a1, shared_q.name.clone(), shared_q.sql.clone(), Some(shared_q.id)));
+        sess_a1.active_tab = Some(tab_a1);
+
+        let mut sess_a2 = SessionState::new(sid_a2, profile_a, RequestId::new(2));
+        sess_a2.saved_queries = vec![existing_q.clone(), shared_q.clone()];
+        sess_a2.tabs.push(WorkspaceTab::new_query(tab_a2_clean, shared_q.name.clone(), shared_q.sql.clone(), Some(shared_q.id)));
+        let mut dirty_tab = WorkspaceTab::new_query(tab_a2_dirty, shared_q.name.clone(), shared_q.sql.clone(), Some(shared_q.id));
+        if let Some(q) = dirty_tab.as_query_mut() {
+            q.editor.text = "SELECT 1 -- troy edit".to_owned();
+        }
+        sess_a2.tabs.push(dirty_tab);
+
+        let mut sess_b = SessionState::new(sid_b, profile_b, RequestId::new(3));
+        sess_b.saved_queries = vec![shared_q.clone()];
+        sess_b.tabs.push(WorkspaceTab::new_query(tab_b, shared_q.name.clone(), shared_q.sql.clone(), Some(shared_q.id)));
+
+        s.sessions.insert(sid_a1, sess_a1);
+        s.sessions.insert(sid_a2, sess_a2);
+        s.sessions.insert(sid_b, sess_b);
+        s.screen = Screen::Workspace(sid_a1);
+
+        // Save succeeds while follow-up list reload fails: preserve existing entries and sync sibling tabs.
+        let updated_shared = SavedQuery {
+            id: shared_id,
+            connection_id: None,
+            folder: None,
+            name: "Study Rooms v2".to_owned(),
+            sql: "SELECT 2".to_owned(),
+            updated_at: now + chrono::Duration::seconds(1),
+        };
+        s.handle_worker_event(
+            WorkerEvent::SavedQueryMutated {
+                session_id: sid_a1,
+                tab_id: Some(tab_a1),
+                saved: Some(updated_shared.clone()),
+                saved_queries: Vec::new(),
+                saved_queries_loaded: false,
+                error: None,
+            },
+            &mut tx,
+        );
+        assert!(s.sessions[&sid_a1].saved_queries.iter().any(|q| q.id == existing_id));
+        assert!(s.sessions[&sid_a2].saved_queries.iter().any(|q| q.id == existing_id));
+        assert!(s.sessions[&sid_a2].saved_queries.iter().any(|q| q.id == shared_id && q.name == "Study Rooms v2"));
+        assert!(s.sessions[&sid_b].saved_queries.iter().any(|q| q.id == shared_id && q.name == "Study Rooms v2"));
+
+        let Some(clean) = s.sessions[&sid_a2].tabs.iter().find(|t| t.id == tab_a2_clean).and_then(WorkspaceTab::as_query) else { panic!("clean tab") };
+        assert_eq!(clean.title, "Study Rooms v2");
+        assert_eq!(clean.editor.text, "SELECT 2");
+        assert_eq!(clean.saved_snapshot, "SELECT 2");
+        assert!(!clean.is_dirty());
+
+        let Some(dirty) = s.sessions[&sid_a2].tabs.iter().find(|t| t.id == tab_a2_dirty).and_then(WorkspaceTab::as_query) else { panic!("dirty tab") };
+        assert_eq!(dirty.title, "Study Rooms v2");
+        assert_eq!(dirty.editor.text, "SELECT 1 -- troy edit");
+        assert_eq!(dirty.saved_snapshot, "SELECT 2");
+        assert!(dirty.is_dirty());
+
+        // Narrowing a global query to conn_a detaches the open tab on conn_b.
+        let scoped_shared = SavedQuery {
+            connection_id: Some(conn_a),
+            updated_at: now + chrono::Duration::seconds(2),
+            ..updated_shared
+        };
+        s.handle_worker_event(
+            WorkerEvent::SavedQueryMutated {
+                session_id: sid_a1,
+                tab_id: Some(tab_a1),
+                saved: Some(scoped_shared),
+                saved_queries: Vec::new(),
+                saved_queries_loaded: false,
+                error: None,
+            },
+            &mut tx,
+        );
+        assert!(!s.sessions[&sid_b].saved_queries.iter().any(|q| q.id == shared_id));
+        let Some(other_tab) = s.sessions[&sid_b].tabs.iter().find(|t| t.id == tab_b).and_then(WorkspaceTab::as_query) else { panic!("tab_b") };
+        assert_eq!(other_tab.saved_query_id, None);
+        assert!(other_tab.saved_snapshot.is_empty());
     }
 }
