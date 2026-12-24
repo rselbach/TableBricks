@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for new TableBricks releases every five minutes
+
+[Timer]
+OnCalendar=*:0/5
+
+[Install]
+WantedBy=timers.target
