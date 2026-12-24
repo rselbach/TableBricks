@@ -45,7 +45,7 @@ require_tools() {
     tools+=(cargo)
   fi
   if [[ "${format}" == "all" || "${format}" == "deb" ]]; then
-    tools+=(dpkg-deb)
+    tools+=(dpkg-deb dpkg-shlibdeps)
   fi
   if [[ "${format}" == "all" || "${format}" == "rpm" ]]; then
     tools+=(rpm rpmbuild)
@@ -99,9 +99,28 @@ detect_arches() {
   esac
 }
 
+resolve_target_dir() {
+  if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+    echo "${ROOT}/target"
+  elif [[ "${CARGO_TARGET_DIR}" == /* ]]; then
+    echo "${CARGO_TARGET_DIR}"
+  else
+    echo "${PWD}/${CARGO_TARGET_DIR}"
+  fi
+}
+
 build_binary() {
   local version="$1"
-  TABLEBRICKS_VERSION="${version}" cargo build --locked --release -p tb-app
+  local target_dir="$2"
+  (
+    cd "${ROOT}"
+    TABLEBRICKS_VERSION="${version}" cargo build \
+      --locked \
+      --manifest-path "${ROOT}/Cargo.toml" \
+      --target-dir "${target_dir}" \
+      --release \
+      -p tb-app
+  )
 }
 
 stage_tree() {
@@ -131,12 +150,8 @@ stage_tree() {
 
 detect_deb_depends() {
   local binary_path="$1"
-  if ! command -v dpkg-shlibdeps >/dev/null; then
-    echo "libc6, libgcc-s1"
-    return
-  fi
-
   local shlib_dir="${WORK_DIR}/shlibdeps"
+  local deps_out="${shlib_dir}/deps.out"
   install -d "${shlib_dir}/debian"
   cat >"${shlib_dir}/debian/control" <<EOF
 Source: ${PACKAGE_NAME}
@@ -145,19 +160,16 @@ Package: ${PACKAGE_NAME}
 Architecture: any
 EOF
 
-  local deps=""
-  if (
+  (
     cd "${shlib_dir}"
-    dpkg-shlibdeps -O "${binary_path}"
-  ) >"${shlib_dir}/deps.out" 2>/dev/null; then
-    deps="$(sed -n 's/^shlibs:Depends=//p' "${shlib_dir}/deps.out" | head -n 1)"
-  fi
+    dpkg-shlibdeps -O "${binary_path}" >"${deps_out}"
+  ) || die "dpkg-shlibdeps failed for ${binary_path}"
 
-  if [[ -n "${deps}" ]]; then
-    echo "${deps}"
-  else
-    echo "libc6, libgcc-s1"
-  fi
+  local deps
+  deps="$(sed -n 's/^shlibs:Depends=//p' "${deps_out}" | head -n 1)"
+  [[ -n "${deps}" ]] \
+    || die "dpkg-shlibdeps emitted no shlibs:Depends for ${binary_path}"
+  echo "${deps}"
 }
 
 write_checksum() {
@@ -345,18 +357,21 @@ main() {
   if [[ -n "${binary_override}" ]]; then
     binary_path="${binary_override}"
   else
-    build_binary "${version}"
-    local target_dir="${CARGO_TARGET_DIR:-${ROOT}/target}"
+    local target_dir
+    target_dir="$(resolve_target_dir)"
+    build_binary "${version}" "${target_dir}"
     binary_path="${target_dir}/release/tb-app"
   fi
   [[ -f "${binary_path}" ]] || die "binary not found: ${binary_path}"
 
   trap cleanup EXIT
   WORK_DIR="$(mktemp -d)"
+  WORK_DIR="$(cd "${WORK_DIR}" && pwd)"
 
   local stage_dir="${WORK_DIR}/stage"
   stage_tree "${binary_path}" "${stage_dir}"
   install -d "${out_dir}"
+  out_dir="$(cd "${out_dir}" && pwd)"
 
   if [[ "${format}" == "all" ]]; then
     local deb_pid rpm_pid

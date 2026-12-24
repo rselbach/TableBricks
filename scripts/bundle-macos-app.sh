@@ -67,17 +67,37 @@ codesign_run() {
   done
 }
 
+resolve_target_dir() {
+  if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+    echo "${ROOT}/target"
+  elif [[ "${CARGO_TARGET_DIR}" == /* ]]; then
+    echo "${CARGO_TARGET_DIR}"
+  else
+    echo "${PWD}/${CARGO_TARGET_DIR}"
+  fi
+}
+
 build_binary() {
   local profile="$1"
-  local cargo_args=(build --locked -p tb-app)
+  local target_dir="$2"
+  local cargo_args=(
+    build
+    --locked
+    --manifest-path "${ROOT}/Cargo.toml"
+    --target-dir "${target_dir}"
+    -p tb-app
+  )
   if [[ "${profile}" == "release" ]]; then
     cargo_args+=(--release)
   fi
-  if [[ -n "${VERSION:-}" ]]; then
-    TABLEBRICKS_VERSION="${VERSION}" cargo "${cargo_args[@]}"
-  else
-    cargo "${cargo_args[@]}"
-  fi
+  (
+    cd "${ROOT}"
+    if [[ -n "${VERSION:-}" ]]; then
+      TABLEBRICKS_VERSION="${VERSION}" cargo "${cargo_args[@]}"
+    else
+      cargo "${cargo_args[@]}"
+    fi
+  )
 }
 
 stamp_version() {
@@ -167,8 +187,9 @@ main() {
   if [[ -n "${binary_override}" ]]; then
     binary_path="${binary_override}"
   else
-    build_binary "${profile}"
-    local target_dir="${CARGO_TARGET_DIR:-${ROOT}/target}"
+    local target_dir
+    target_dir="$(resolve_target_dir)"
+    build_binary "${profile}" "${target_dir}"
     binary_path="${target_dir}/${profile}/tb-app"
   fi
 

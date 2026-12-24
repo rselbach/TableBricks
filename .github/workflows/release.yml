@@ -85,21 +85,26 @@ jobs:
             status_json="$(gh run list \
               --repo "${GITHUB_REPOSITORY}" \
               --workflow ci.yml \
+              --event push \
+              --branch main \
               --commit "${COMMIT_SHA}" \
               --limit 20 \
-              --json status,conclusion,url)"
+              --json databaseId,createdAt,status,conclusion,url)"
 
             verdict="$(STATUS_JSON="${status_json}" python3 - <<'PY'
           import json, os
           runs = json.loads(os.environ["STATUS_JSON"])
-          if any(r.get("status") == "completed" and r.get("conclusion") == "success" for r in runs):
-              print("pass")
-          elif any(r.get("status") in {"queued", "in_progress", "waiting", "pending", "requested"} for r in runs):
-              print("wait")
-          elif runs:
-              print("fail:" + (runs[0].get("url") or ""))
-          else:
+          if not runs:
               print("none")
+          else:
+              latest = max(runs, key=lambda r: (r.get("createdAt") or "", r.get("databaseId") or 0))
+              status = latest.get("status")
+              if status in {"queued", "in_progress", "waiting", "pending", "requested"}:
+                  print("wait")
+              elif status == "completed" and latest.get("conclusion") == "success":
+                  print("pass")
+              else:
+                  print("fail:" + (latest.get("url") or ""))
           PY
             )"
 
@@ -187,10 +192,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
-            rustup toolchain install stable --profile minimal
-            rustup default stable
-          fi
+          rustup show active-toolchain
           [[ "$(uname -m)" == "arm64" ]]
           rustc --version
           cargo --version
@@ -287,6 +289,7 @@ jobs:
   build-linux:
     name: Build Linux DEB and RPM (${{ matrix.arch }})
     needs: check
+    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -331,10 +334,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
-            rustup toolchain install stable --profile minimal
-            rustup default stable
-          fi
+          rustup show active-toolchain
           rustc --version
           cargo --version
 
@@ -395,6 +395,11 @@ jobs:
       actions: read
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
       - name: Validate signing secret
         if: needs.check.outputs.prerelease != 'true'
         env:
@@ -434,45 +439,115 @@ jobs:
             sha256sum -c "tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm.sha256"
           )
 
-      - name: Create GitHub Release
+      - name: Verify build advances live update feed
+        if: needs.check.outputs.prerelease != 'true'
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          BUILD: ${{ github.run_number }}
+        run: python3 scripts/verify-published-feeds.py --check-advance-build "${BUILD}" --version "${VERSION}"
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
           LINUX_PKG_VERSION: ${{ needs.check.outputs.linux_pkg_version }}
           PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
-          args=(
-            release create "${GITHUB_REF_NAME}"
-            --repo "${GITHUB_REPOSITORY}"
-            --generate-notes
-            --verify-tag
-          )
-          if [[ "${PRERELEASE}" == "true" ]]; then
-            args+=(--prerelease)
-          fi
-          gh "${args[@]}" \
-            "release/TableBricks-${VERSION}-macos-arm64.zip" \
-            "release/TableBricks-${VERSION}-macos-arm64.zip.sha256" \
-            "release/TableBricks-${VERSION}-macos-arm64.dmg" \
-            "release/TableBricks-${VERSION}-macos-arm64.dmg.sha256" \
-            "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb" \
-            "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb.sha256" \
-            "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm" \
-            "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm.sha256" \
-            "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb" \
-            "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb.sha256" \
-            "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm" \
+          assets=(
+            "release/TableBricks-${VERSION}-macos-arm64.zip"
+            "release/TableBricks-${VERSION}-macos-arm64.zip.sha256"
+            "release/TableBricks-${VERSION}-macos-arm64.dmg"
+            "release/TableBricks-${VERSION}-macos-arm64.dmg.sha256"
+            "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb"
+            "release/tablebricks_${LINUX_PKG_VERSION}_amd64.deb.sha256"
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm"
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.x86_64.rpm.sha256"
+            "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb"
+            "release/tablebricks_${LINUX_PKG_VERSION}_arm64.deb.sha256"
+            "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm"
             "release/tablebricks-${LINUX_PKG_VERSION}-1.aarch64.rpm.sha256"
+          )
+
+          release_exists=""
+          release_is_draft=0
+          for attempt in 1 2 3; do
+            if view_out="$(gh release view "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json isDraft -q .isDraft 2>&1)"; then
+              if [[ "${view_out}" == "true" ]]; then
+                release_exists=1
+                release_is_draft=1
+                break
+              elif [[ "${view_out}" == "false" ]]; then
+                release_exists=1
+                release_is_draft=0
+                break
+              else
+                echo "::error::unexpected isDraft value for ${GITHUB_REF_NAME}: ${view_out}" >&2
+                exit 1
+              fi
+            fi
+            if grep -qiE 'release not found|HTTP 404' <<<"${view_out}"; then
+              release_exists=0
+              break
+            fi
+            echo "release check attempt ${attempt} failed: ${view_out}" >&2
+            if (( attempt == 3 )); then
+              echo "::error::failed to check whether release ${GITHUB_REF_NAME} exists" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
+          if (( release_exists == 1 )); then
+            echo "Release ${GITHUB_REF_NAME} already exists; uploading assets with --clobber"
+            gh release upload "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber \
+              "${assets[@]}"
+            if (( release_is_draft == 1 )); then
+              echo "Publishing existing draft release ${GITHUB_REF_NAME}"
+              edit_args=(
+                release edit "${GITHUB_REF_NAME}"
+                --repo "${GITHUB_REPOSITORY}"
+                --draft=false
+              )
+              if [[ "${PRERELEASE}" == "true" ]]; then
+                edit_args+=(--prerelease)
+              fi
+              gh "${edit_args[@]}"
+            fi
+          else
+            args=(
+              release create "${GITHUB_REF_NAME}"
+              --repo "${GITHUB_REPOSITORY}"
+              --generate-notes
+              --verify-tag
+            )
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}" "${assets[@]}"
+          fi
 
       - name: Fetch release notes
         if: needs.check.outputs.prerelease != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --json body -q .body > "${RUNNER_TEMP}/release-notes.md" \
-            || : > "${RUNNER_TEMP}/release-notes.md"
+          for attempt in 1 2 3 4 5; do
+            if gh release view "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --json body -q .body > "${RUNNER_TEMP}/release-notes.md"; then
+              exit 0
+            fi
+            echo "release notes fetch attempt ${attempt} failed; retrying" >&2
+            if (( attempt < 5 )); then
+              sleep 5
+            fi
+          done
+          echo "::error::failed to fetch release notes for ${GITHUB_REF_NAME}" >&2
+          exit 1
 
       - name: Sign update feed
         if: needs.check.outputs.prerelease != 'true'

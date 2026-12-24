@@ -72,11 +72,9 @@ def fetch_feed(feed_url: str, max_bytes: int = MAX_FEED_BYTES) -> bytes | None:
     raise SystemExit(f"Could not fetch live update feed {feed_url}: {last_error}")
 
 
-def check_advance(tar_path: str, feed_url: str) -> None:
-    wanted = extract_update_json(tar_path)
-    candidate = parse_release(wanted)
-    cand_build = candidate["build"]
-    cand_version = candidate.get("version", "unknown")
+def check_advance_build(cand_build: int, cand_version: str, feed_url: str) -> None:
+    if not isinstance(cand_build, int) or isinstance(cand_build, bool) or cand_build <= 0:
+        raise SystemExit("Candidate build must be a positive integer")
 
     live_bytes = fetch_feed(feed_url)
     if live_bytes is None:
@@ -92,6 +90,12 @@ def check_advance(tar_path: str, feed_url: str) -> None:
             f"live feed already serves {live_version} build {live_build}"
         )
     print(f"Advancing stable feed from {live_version} build {live_build} to {cand_version} build {cand_build}")
+
+
+def check_advance(tar_path: str, feed_url: str) -> None:
+    wanted = extract_update_json(tar_path)
+    candidate = parse_release(wanted)
+    check_advance_build(candidate["build"], candidate.get("version", "unknown"), feed_url)
 
 
 def verify_published(tar_path: str, feed_url: str, attempts: int = 12, retry_delay: float = 5.0) -> None:
@@ -118,16 +122,28 @@ def verify_published(tar_path: str, feed_url: str, attempts: int = 12, retry_del
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify TableBricks update feed publication")
-    parser.add_argument("artifact_tar", help="Path to Pages artifact tarball containing update.json")
+    parser.add_argument("artifact_tar", nargs="?", help="Path to Pages artifact tarball containing update.json")
     parser.add_argument(
         "--check-advance",
         action="store_true",
         help="Verify the candidate feed strictly advances the currently published build before deploying",
     )
+    parser.add_argument(
+        "--check-advance-build",
+        type=int,
+        help="Verify the candidate build number strictly advances the currently published build",
+    )
+    parser.add_argument("--version", default="unknown", help="Candidate version label for --check-advance-build")
     parser.add_argument("--feed-url", default=FEED_URL, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.check_advance:
+    if args.check_advance_build is not None:
+        if args.check_advance or args.artifact_tar is not None:
+            parser.error("--check-advance-build cannot be combined with --check-advance or artifact_tar")
+        check_advance_build(args.check_advance_build, args.version, args.feed_url)
+    elif args.artifact_tar is None:
+        parser.error("artifact_tar is required unless --check-advance-build is provided")
+    elif args.check_advance:
         check_advance(args.artifact_tar, args.feed_url)
     else:
         verify_published(args.artifact_tar, args.feed_url)

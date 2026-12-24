@@ -128,6 +128,23 @@ class VerifyPublishedFeedsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     VERIFY.check_advance(tar_path, server.url)
 
+    def test_check_advance_build(self) -> None:
+        with FeedServer(404, b"not found") as server:
+            VERIFY.check_advance_build(1, "0.6.8", server.url)
+        with FeedServer(200, make_feed("0.6.8", 6)) as server:
+            VERIFY.check_advance_build(7, "0.6.9", server.url)
+            with self.assertRaises(SystemExit):
+                VERIFY.check_advance_build(6, "0.6.8", server.url)
+            with self.assertRaises(SystemExit):
+                VERIFY.check_advance_build(5, "0.6.7", server.url)
+            with self.assertRaises(SystemExit):
+                VERIFY.check_advance_build(0, "0.6.8", server.url)
+            with self.assertRaises(SystemExit):
+                VERIFY.check_advance_build(-1, "0.6.8", server.url)
+        with FeedServer(500, b"boom") as server:
+            with self.assertRaises(SystemExit):
+                VERIFY.check_advance_build(7, "0.6.9", server.url)
+
     def test_verify_published_matches_and_fails_on_stale(self) -> None:
         feed = make_feed("0.3.1", 7)
         with tempfile.TemporaryDirectory() as tmp:

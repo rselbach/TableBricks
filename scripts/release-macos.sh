@@ -367,6 +367,7 @@ main() {
   fi
 
   STAGING="$(mktemp -d)"
+  STAGING="$(cd "${STAGING}" && pwd)"
   trap cleanup EXIT
 
   VERSION="${version}" BUILD="${build}" \

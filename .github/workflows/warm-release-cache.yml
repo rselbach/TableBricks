@@ -7,6 +7,7 @@ on:
     paths:
       - Cargo.lock
       - Cargo.toml
+      - rust-toolchain.toml
       - crates/*/Cargo.toml
       - packaging/macos/Info.plist
       - .github/workflows/warm-release-cache.yml
@@ -39,10 +40,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
-            rustup toolchain install stable --profile minimal
-            rustup default stable
-          fi
+          rustup show active-toolchain
           [[ "$(uname -m)" == "arm64" ]]
           rustc --version
           cargo --version
@@ -92,10 +90,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          if ! command -v rustc >/dev/null || ! command -v cargo >/dev/null; then
-            rustup toolchain install stable --profile minimal
-            rustup default stable
-          fi
+          rustup show active-toolchain
           rustc --version
           cargo --version
 
