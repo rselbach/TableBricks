@@ -551,23 +551,23 @@ impl ConnectionProfile {
 
         let mut query_host: Option<String> = None;
         let mut ssl = SslConfig::default();
-        for (key, value) in parsed.query_pairs() {
-            match key.as_ref() {
+        for (key, value) in raw_query_pairs(parsed.query()) {
+            match key.as_str() {
                 "host" if !value.trim().is_empty() => {
-                    query_host = Some(value.into_owned());
+                    query_host = Some(value);
                 }
                 "sslmode" => {
                     ssl.mode = SslMode::from_pg_param(&value)
-                        .ok_or_else(|| UrlParseError::InvalidSslMode(value.into_owned()))?;
+                        .ok_or(UrlParseError::InvalidSslMode(value))?;
                 }
                 "sslrootcert" if !value.trim().is_empty() => {
-                    ssl.ca_cert_path = Some(PathBuf::from(value.as_ref()));
+                    ssl.ca_cert_path = Some(PathBuf::from(value));
                 }
                 "sslcert" if !value.trim().is_empty() => {
-                    ssl.client_cert_path = Some(PathBuf::from(value.as_ref()));
+                    ssl.client_cert_path = Some(PathBuf::from(value));
                 }
                 "sslkey" if !value.trim().is_empty() => {
-                    ssl.client_key_path = Some(PathBuf::from(value.as_ref()));
+                    ssl.client_key_path = Some(PathBuf::from(value));
                 }
                 _ => {}
             }
@@ -636,23 +636,23 @@ impl ConnectionProfile {
 
         let mut query_host: Option<String> = None;
         let mut ssl = SslConfig::default();
-        for (key, value) in parsed.query_pairs() {
-            match key.as_ref() {
+        for (key, value) in raw_query_pairs(parsed.query()) {
+            match key.as_str() {
                 "host" | "socket" if !value.trim().is_empty() => {
-                    query_host = Some(value.into_owned());
+                    query_host = Some(value);
                 }
                 "ssl-mode" | "sslmode" => {
                     ssl.mode = SslMode::from_mysql_param(&value)
-                        .ok_or_else(|| UrlParseError::InvalidSslMode(value.into_owned()))?;
+                        .ok_or(UrlParseError::InvalidSslMode(value))?;
                 }
                 "ssl-ca" | "sslrootcert" if !value.trim().is_empty() => {
-                    ssl.ca_cert_path = Some(PathBuf::from(value.as_ref()));
+                    ssl.ca_cert_path = Some(PathBuf::from(value));
                 }
                 "ssl-cert" | "sslcert" if !value.trim().is_empty() => {
-                    ssl.client_cert_path = Some(PathBuf::from(value.as_ref()));
+                    ssl.client_cert_path = Some(PathBuf::from(value));
                 }
                 "ssl-key" | "sslkey" if !value.trim().is_empty() => {
-                    ssl.client_key_path = Some(PathBuf::from(value.as_ref()));
+                    ssl.client_key_path = Some(PathBuf::from(value));
                 }
                 _ => {}
             }
@@ -713,14 +713,14 @@ impl ConnectionProfile {
     /// Parses a `sqlite://`, `sqlite3://`, or `file:` URL into a SQLite [`ConnectionProfile`].
     pub fn from_sqlite_url(raw: &str) -> Result<(Self, Option<String>), UrlParseError> {
         let trimmed = raw.trim();
-        let rest = if let Some(r) = strip_scheme_ci(trimmed, "sqlite://") {
-            r
+        let (rest, had_file_double_slash) = if let Some(r) = strip_scheme_ci(trimmed, "sqlite://") {
+            (r, false)
         } else if let Some(r) = strip_scheme_ci(trimmed, "sqlite3://") {
-            r
+            (r, false)
         } else if let Some(r) = strip_scheme_ci(trimmed, "file://") {
-            r
+            (r, true)
         } else if let Some(r) = strip_scheme_ci(trimmed, "file:") {
-            r
+            (r, false)
         } else if let Some(idx) = trimmed.find("://") {
             return Err(UrlParseError::UnsupportedScheme(trimmed[..idx].to_owned()));
         } else if let Some(idx) = trimmed.find(':') {
@@ -731,7 +731,17 @@ impl ConnectionProfile {
             ));
         };
 
-        let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+        let rest = if had_file_double_slash && strip_scheme_ci(rest, "localhost/").is_some() {
+            &rest["localhost".len()..]
+        } else {
+            rest
+        };
+
+        let without_fragment = rest.split('#').next().unwrap_or(rest);
+        let (path_part, query_opt) = match without_fragment.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (without_fragment, None),
+        };
         let decoded = percent_decode(path_part);
         if decoded.trim().is_empty() {
             return Err(UrlParseError::InvalidUrl("empty SQLite database path".to_owned()));
@@ -749,7 +759,14 @@ impl ConnectionProfile {
                 .unwrap_or_else(|| decoded.clone())
         };
 
-        Ok((Self::new_sqlite(name, path_buf), None))
+        let mut profile = Self::new_sqlite(name, path_buf);
+        if raw_query_pairs(query_opt)
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("mode") && v.eq_ignore_ascii_case("ro"))
+        {
+            profile.safety = SafetyPolicy::ReadOnly;
+        }
+        Ok((profile, None))
     }
 
     /// Formats a shareable URL using the profile's configured engine.
@@ -915,6 +932,20 @@ fn percent_encode_path(input: &str) -> String {
         }
     }
     out
+}
+
+fn raw_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect()
 }
 
 fn percent_decode(input: &str) -> String {

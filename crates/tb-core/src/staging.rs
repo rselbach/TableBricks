@@ -1034,16 +1034,16 @@ fn render_predicate_clause(engine: DbEngine, val: &StagedColumnValue, is_pk: boo
                     )
                 {
                     format!(
-                        "{base} AND {quote}::text COLLATE \"C\" = '{}' COLLATE \"C\"",
-                        escape_sql_string(&raw_text)
+                        "{base} AND {quote}::text COLLATE \"C\" = {} COLLATE \"C\"",
+                        format_pg_string_literal(&raw_text)
                     )
                 } else {
                     base
                 }
             } else {
                 format!(
-                    "{quote}::text COLLATE \"C\" = '{}' COLLATE \"C\"",
-                    escape_sql_string(&raw_text)
+                    "{quote}::text COLLATE \"C\" = {} COLLATE \"C\"",
+                    format_pg_string_literal(&raw_text)
                 )
             }
         }
@@ -1126,8 +1126,14 @@ fn format_sqlite_raw_literal(raw: &SqliteRawValue) -> String {
                 } else {
                     format!("{s}.0")
                 }
+            } else if f.is_infinite() {
+                if f.is_sign_positive() {
+                    "1e999".to_owned()
+                } else {
+                    "-1e999".to_owned()
+                }
             } else {
-                format_sqlite_string_literal(&f.to_string())
+                "NULL".to_owned()
             }
         }
         SqliteRawValue::Text(s) => format_sqlite_string_literal(s),
@@ -1148,29 +1154,31 @@ pub fn escape_mysql_string(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('\'', "''")
 }
 
-/// Formats a MySQL text literal so embedded backslashes evaluate identically regardless of `NO_BACKSLASH_ESCAPES`.
+/// Formats a MySQL text literal so embedded backslashes and NUL bytes evaluate identically regardless of `NO_BACKSLASH_ESCAPES`.
 pub fn format_mysql_string_literal(raw: &str) -> String {
-    if !raw.contains('\\') {
+    if !raw.contains(['\\', '\0']) {
         return format!("'{}'", escape_sql_string(raw));
     }
     let bytes = raw.as_bytes();
     let mut parts = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
+        if bytes[i] == b'\\' || bytes[i] == 0 {
+            let byte = bytes[i];
+            let code = if byte == b'\\' { 92 } else { 0 };
             let start = i;
-            while i < bytes.len() && bytes[i] == b'\\' {
+            while i < bytes.len() && bytes[i] == byte {
                 i += 1;
             }
             let count = i - start;
             match count {
-                1 => parts.push("CHAR(92 USING utf8mb4)".to_owned()),
-                2 => parts.push("CHAR(92, 92 USING utf8mb4)".to_owned()),
-                n => parts.push(format!("REPEAT(CHAR(92 USING utf8mb4), {n})")),
+                1 => parts.push(format!("CHAR({code} USING utf8mb4)")),
+                2 => parts.push(format!("CHAR({code}, {code} USING utf8mb4)")),
+                n => parts.push(format!("REPEAT(CHAR({code} USING utf8mb4), {n})")),
             }
         } else {
             let start = i;
-            while i < bytes.len() && bytes[i] != b'\\' {
+            while i < bytes.len() && bytes[i] != b'\\' && bytes[i] != 0 {
                 i += 1;
             }
             let seg = &raw[start..i];
@@ -1181,6 +1189,14 @@ pub fn format_mysql_string_literal(raw: &str) -> String {
         parts.pop().unwrap_or_else(|| "''".to_owned())
     } else {
         format!("CONCAT({})", parts.join(", "))
+    }
+}
+
+fn format_pg_string_literal(raw: &str) -> String {
+    if raw.contains('\\') {
+        format!("E'{}'", raw.replace('\\', "\\\\").replace('\'', "''"))
+    } else {
+        format!("'{}'", escape_sql_string(raw))
     }
 }
 
@@ -1229,23 +1245,23 @@ pub fn format_pg_cell_literal(col: &ColumnMeta, val: &CellValue) -> String {
             if f.is_finite() {
                 f.to_string()
             } else {
-                format!("'{}'::double precision", escape_sql_string(&f.to_string()))
+                format!("{}::double precision", format_pg_string_literal(&f.to_string()))
             }
         }
         CellValue::Numeric(s) => format_numeric_literal(s),
         CellValue::Uuid(u) => format!("'{}'::uuid", u),
         CellValue::Timestamp { raw, .. } => {
             let cast = if col.udt_name == "timestamp" { "timestamp" } else { "timestamptz" };
-            format!("'{}'::{cast}", escape_sql_string(raw))
+            format!("{}::{cast}", format_pg_string_literal(raw))
         }
-        CellValue::Date(s) => format!("'{}'::date", escape_sql_string(s)),
+        CellValue::Date(s) => format!("{}::date", format_pg_string_literal(s)),
         CellValue::Time(s) => {
             let cast = if col.udt_name == "timetz" { "timetz" } else { "time" };
-            format!("'{}'::{cast}", escape_sql_string(s))
+            format!("{}::{cast}", format_pg_string_literal(s))
         }
-        CellValue::Json(s) => format!("'{}'::jsonb", escape_sql_string(s)),
+        CellValue::Json(s) => format!("{}::jsonb", format_pg_string_literal(s)),
         CellValue::Bytes(bytes) => {
-            format!("'\\x{}'::bytea", crate::engine::encode_hex(bytes))
+            format!("E'\\\\x{}'::bytea", crate::engine::encode_hex(bytes))
         }
         CellValue::Array(s) => {
             let cast = if col.data_type.ends_with("[]") {
@@ -1253,9 +1269,9 @@ pub fn format_pg_cell_literal(col: &ColumnMeta, val: &CellValue) -> String {
             } else {
                 "text[]"
             };
-            format!("'{}'::{cast}", escape_sql_string(s))
+            format!("{}::{cast}", format_pg_string_literal(s))
         }
-        CellValue::Text(s) => format!("'{}'", escape_sql_string(s)),
+        CellValue::Text(s) => format_pg_string_literal(s),
     }
 }
 
@@ -1423,36 +1439,32 @@ fn format_raw_pg_literal(col: &ColumnMeta, raw: &str) -> String {
         "bool" => match trimmed.to_ascii_lowercase().as_str() {
             "true" | "t" | "1" | "yes" | "y" | "on" => "TRUE".to_owned(),
             "false" | "f" | "0" | "no" | "n" | "off" => "FALSE".to_owned(),
-            _ => format!("'{}'::boolean", escape_sql_string(trimmed)),
+            _ => format!("{}::boolean", format_pg_string_literal(trimmed)),
         },
         "int2" | "int4" | "int8" => {
             if trimmed.parse::<i64>().is_ok() {
                 trimmed.to_owned()
             } else {
-                format!("'{}'::{}", escape_sql_string(trimmed), col.udt_name)
+                format!("{}::{}", format_pg_string_literal(trimmed), col.udt_name)
             }
         }
         "float4" | "float8" => {
             if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
                 trimmed.to_owned()
             } else {
-                format!("'{}'::double precision", escape_sql_string(trimmed))
+                format!("{}::double precision", format_pg_string_literal(trimmed))
             }
         }
         "numeric" | "money" => format_numeric_literal(trimmed),
         "bytea" => {
-            let body = if trimmed.starts_with("\\x") || trimmed.starts_with("\\X") {
-                trimmed.to_owned()
-            } else {
-                format!("\\x{trimmed}")
-            };
-            format!("'{}'::bytea", escape_sql_string(&body))
+            let hex = strip_hex_prefix(trimmed);
+            format!("{}::bytea", format_pg_string_literal(&format!("\\x{hex}")))
         }
-        "json" => format!("'{}'::json", escape_sql_string(raw)),
-        "jsonb" => format!("'{}'::jsonb", escape_sql_string(raw)),
-        "uuid" => format!("'{}'::uuid", escape_sql_string(trimmed)),
+        "json" => format!("{}::json", format_pg_string_literal(raw)),
+        "jsonb" => format!("{}::jsonb", format_pg_string_literal(raw)),
+        "uuid" => format!("{}::uuid", format_pg_string_literal(trimmed)),
         "date" | "time" | "timetz" | "timestamp" | "timestamptz" => {
-            format!("'{}'::{}", escape_sql_string(trimmed), col.udt_name)
+            format!("{}::{}", format_pg_string_literal(trimmed), col.udt_name)
         }
         _ if col.udt_name.starts_with('_') => {
             let cast = if col.data_type.ends_with("[]") {
@@ -1460,9 +1472,9 @@ fn format_raw_pg_literal(col: &ColumnMeta, raw: &str) -> String {
             } else {
                 "text[]"
             };
-            format!("'{}'::{cast}", escape_sql_string(raw))
+            format!("{}::{cast}", format_pg_string_literal(raw))
         }
-        _ => format!("'{}'", escape_sql_string(raw)),
+        _ => format_pg_string_literal(raw),
     }
 }
 
@@ -1471,7 +1483,7 @@ fn format_numeric_literal(s: &str) -> String {
     if is_plain_decimal(trimmed) {
         trimmed.to_owned()
     } else {
-        format!("'{}'::numeric", escape_sql_string(trimmed))
+        format!("{}::numeric", format_pg_string_literal(trimmed))
     }
 }
 
@@ -1584,10 +1596,10 @@ fn format_raw_fk_literal(engine: DbEngine, col: &ColumnMeta, raw: &RawCellValue)
         },
         (DbEngine::Postgres, RawCellValue::Postgres(v)) => match v {
             PostgresRawValue::Null => None,
-            PostgresRawValue::Bytes(bytes) => Some(format!("'\\x{}'::bytea", crate::engine::encode_hex(bytes))),
+            PostgresRawValue::Bytes(bytes) => Some(format!("E'\\\\x{}'::bytea", crate::engine::encode_hex(bytes))),
             PostgresRawValue::Text(s) => {
                 if col.udt_name == "money" {
-                    Some(format!("'{}'::money", escape_sql_string(s.trim())))
+                    Some(format!("{}::money", format_pg_string_literal(s.trim())))
                 } else {
                     Some(format_raw_pg_literal(col, s))
                 }
@@ -1819,6 +1831,53 @@ mod tests {
         assert_eq!(
             StagedCellValue::Literal("1".to_owned()).to_preview_cell(&cols[1]),
             CellValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn literal_formatters_handle_hex_prefix_nonfinite_floats_nul_and_pg_backslashes() {
+        let bytea = col("badge", "bytea", false, None);
+        for input in ["0xdeadbeef", "0Xdeadbeef", r"\xdeadbeef", "deadbeef"] {
+            assert_eq!(
+                format_pg_literal(&bytea, &StagedCellValue::Literal(input.to_owned())),
+                r"E'\\xdeadbeef'::bytea",
+                "{input}"
+            );
+        }
+        let text_col = col("note", "text", false, None);
+        let json_col = col("payload", "jsonb", false, None);
+        let mut arr_col = col("tags", "text[]", false, None);
+        arr_col.udt_name = "_text".to_owned();
+        assert_eq!(
+            format_pg_cell_literal(&text_col, &CellValue::Text(r"troy\abed's".to_owned())),
+            r"E'troy\\abed''s'"
+        );
+        assert_eq!(
+            format_pg_literal(&json_col, &StagedCellValue::Literal(r#"{"a":"b\\c"}"#.to_owned())),
+            r#"E'{"a":"b\\\\c"}'::jsonb"#
+        );
+        assert_eq!(
+            format_pg_literal(&arr_col, &StagedCellValue::Literal(r"{a\b}".to_owned())),
+            r"E'{a\\b}'::text[]"
+        );
+        assert_eq!(
+            format_raw_fk_literal(
+                DbEngine::Postgres,
+                &bytea,
+                &RawCellValue::Postgres(PostgresRawValue::Bytes(vec![0xca, 0xfe]))
+            ),
+            Some(r"E'\\xcafe'::bytea".to_owned())
+        );
+
+        assert_eq!(format_sqlite_raw_literal(&SqliteRawValue::Real(f64::INFINITY)), "1e999");
+        assert_eq!(format_sqlite_raw_literal(&SqliteRawValue::Real(f64::NEG_INFINITY)), "-1e999");
+        assert_eq!(format_sqlite_raw_literal(&SqliteRawValue::Real(f64::NAN)), "NULL");
+
+        assert_eq!(format_mysql_string_literal("\0"), "CHAR(0 USING utf8mb4)");
+        assert_eq!(format_mysql_string_literal("\0\0"), "CHAR(0, 0 USING utf8mb4)");
+        assert_eq!(
+            format_mysql_string_literal("a\0\0\0b\\c"),
+            "CONCAT('a', REPEAT(CHAR(0 USING utf8mb4), 3), 'b', CHAR(92 USING utf8mb4), 'c')"
         );
     }
 }

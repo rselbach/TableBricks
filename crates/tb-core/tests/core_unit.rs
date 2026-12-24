@@ -738,8 +738,8 @@ fn staged_changes_build_transaction_diff_and_revert_cleanly() {
         .build_transaction_sql("public", "students", &cols)
         .expect("build tx sql");
     assert!(tx_sql.starts_with("BEGIN;\n"));
-    assert!(tx_sql.contains("UPDATE \"public\".\"students\" SET \"full_name\" = 'Troy ''T-Bone'' Barnes' WHERE \"student_id\" = 1 AND \"full_name\"::text COLLATE \"C\" = 'Troy Barnes' COLLATE \"C\" AND \"email\"::text COLLATE \"C\" = 'troy@greendale.edu' COLLATE \"C\" AND \"gpa\"::text COLLATE \"C\" = '3.45' COLLATE \"C\" AND \"profile\"::text COLLATE \"C\" = '{\"handshake\":true}' COLLATE \"C\" AND \"badge\" = '\\xdead'::bytea;"));
-    assert!(tx_sql.contains("INSERT INTO \"public\".\"students\" (\"full_name\", \"email\", \"gpa\", \"profile\", \"badge\") VALUES ('Pierce Hawthorne', NULL, 2.15, NULL, '\\xcafe'::bytea);"));
+    assert!(tx_sql.contains("UPDATE \"public\".\"students\" SET \"full_name\" = 'Troy ''T-Bone'' Barnes' WHERE \"student_id\" = 1 AND \"full_name\"::text COLLATE \"C\" = 'Troy Barnes' COLLATE \"C\" AND \"email\"::text COLLATE \"C\" = 'troy@greendale.edu' COLLATE \"C\" AND \"gpa\"::text COLLATE \"C\" = '3.45' COLLATE \"C\" AND \"profile\"::text COLLATE \"C\" = '{\"handshake\":true}' COLLATE \"C\" AND \"badge\" = E'\\\\xdead'::bytea;"));
+    assert!(tx_sql.contains("INSERT INTO \"public\".\"students\" (\"full_name\", \"email\", \"gpa\", \"profile\", \"badge\") VALUES ('Pierce Hawthorne', NULL, 2.15, NULL, E'\\\\xcafe'::bytea);"));
     assert!(tx_sql.contains("DELETE FROM \"public\".\"students\" WHERE \"student_id\" = 2 AND \"full_name\"::text COLLATE \"C\" = 'Abed Nadir' COLLATE \"C\" AND \"email\" IS NULL AND \"gpa\"::text COLLATE \"C\" = '3.92' COLLATE \"C\" AND \"profile\" IS NULL AND \"badge\" IS NULL;"));
     assert!(tx_sql.ends_with("COMMIT;\n"));
 
@@ -905,7 +905,7 @@ fn export_formats_csv_json_and_sql_inserts_with_proper_escaping() {
     assert_eq!(parsed[0]["profile"]["campus"], "Greendale");
 
     let sql = export_sql_inserts(Some("public"), "students", &cols, &rows);
-    assert!(sql.contains("INSERT INTO \"public\".\"students\" (\"student_id\", \"full_name\", \"email\", \"gpa\", \"profile\", \"badge\") VALUES (1, 'Troy \"T-Bone\", Jr.', NULL, 3.45, '{\"campus\":\"Greendale\"}'::jsonb, '\\xcafe'::bytea);"));
+    assert!(sql.contains("INSERT INTO \"public\".\"students\" (\"student_id\", \"full_name\", \"email\", \"gpa\", \"profile\", \"badge\") VALUES (1, 'Troy \"T-Bone\", Jr.', NULL, 3.45, '{\"campus\":\"Greendale\"}'::jsonb, E'\\\\xcafe'::bytea);"));
 
     let via_dispatch = export_rows(ExportFormat::SqlInsert, None, "custom_query", &cols, &rows);
     assert!(via_dispatch.starts_with("INSERT INTO \"custom_query\""));
@@ -7291,7 +7291,7 @@ fn composite_fk_where_clause_resolution_and_ddl_deduplicate_properly() {
     );
     assert_eq!(
         build_fk_where_clause_for_engine(DbEngine::Postgres, &comp_fk, &components),
-        Some("\"code\" = 'SPAN-101' AND \"semester\" = 'Fall\\2026'".to_owned())
+        Some("\"code\" = 'SPAN-101' AND \"semester\" = E'Fall\\\\2026'".to_owned())
     );
     assert_eq!(
         build_fk_where_clause_for_engine(DbEngine::Mysql, &comp_fk, &components),
@@ -7824,4 +7824,137 @@ fn sqlite_mutating_argumentless_pragmas_are_not_readonly() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn url_import_handles_sqlite_mode_ro_localhost_and_literal_plus() {
+    let (ro, _) = ConnectionProfile::from_sqlite_url("file:///tmp/greendale.db?mode=ro").expect("sqlite ro");
+    assert_eq!(ro.safety, SafetyPolicy::ReadOnly);
+    assert_eq!(ro.file_path.as_deref(), Some(std::path::Path::new("/tmp/greendale.db")));
+
+    let (local, _) = ConnectionProfile::from_sqlite_url("file://localhost/tmp/greendale.db").expect("sqlite localhost");
+    assert_eq!(local.file_path.as_deref(), Some(std::path::Path::new("/tmp/greendale.db")));
+    assert_eq!(local.safety, SafetyPolicy::Unrestricted);
+
+    let (rw, _) = ConnectionProfile::from_sqlite_url("file:///tmp/greendale.db?mode=rw").expect("sqlite rw");
+    assert_eq!(rw.safety, SafetyPolicy::Unrestricted);
+
+    let (pg, _) = ConnectionProfile::from_postgres_url(
+        "postgresql://troy@db/greendale?host=/tmp/pg+sock&sslrootcert=/certs/a+b.pem&sslcert=/certs/c+d.pem&sslkey=/certs/e+f.key",
+    )
+    .expect("pg plus");
+    assert_eq!(pg.host, "/tmp/pg+sock");
+    assert_eq!(pg.ssl.ca_cert_path.as_deref(), Some(std::path::Path::new("/certs/a+b.pem")));
+    assert_eq!(pg.ssl.client_cert_path.as_deref(), Some(std::path::Path::new("/certs/c+d.pem")));
+    assert_eq!(pg.ssl.client_key_path.as_deref(), Some(std::path::Path::new("/certs/e+f.key")));
+
+    let (my, _) = ConnectionProfile::from_mysql_url(
+        "mysql://troy@db/greendale?socket=/tmp/my+sock&ssl-ca=/certs/a+b.pem&ssl-cert=/certs/c+d.pem&ssl-key=/certs/e+f.key",
+    )
+    .expect("mysql plus");
+    assert_eq!(my.host, "/tmp/my+sock");
+    assert_eq!(my.ssl.ca_cert_path.as_deref(), Some(std::path::Path::new("/certs/a+b.pem")));
+    assert_eq!(my.ssl.client_cert_path.as_deref(), Some(std::path::Path::new("/certs/c+d.pem")));
+    assert_eq!(my.ssl.client_key_path.as_deref(), Some(std::path::Path::new("/certs/e+f.key")));
+}
+
+#[test]
+fn postgres_staged_update_and_typed_literals_escape_backslashes() {
+    let cols = vec![
+        ColumnMeta {
+            name: "code".to_owned(),
+            data_type: "text".to_owned(),
+            udt_name: "text".to_owned(),
+            nullable: false,
+            default_expr: None,
+            is_primary_key: true,
+            is_unique: false,
+            comment: None,
+            foreign_key: None,
+        },
+        ColumnMeta {
+            name: "note".to_owned(),
+            data_type: "text".to_owned(),
+            udt_name: "text".to_owned(),
+            nullable: true,
+            default_expr: None,
+            is_primary_key: false,
+            is_unique: false,
+            comment: None,
+            foreign_key: None,
+        },
+    ];
+    let row = vec![
+        CellValue::Text(r"Fall\2026".to_owned()),
+        CellValue::Text(r"Study\Room\F".to_owned()),
+    ];
+    let mut staged = StagedChanges::new();
+    staged.stage_cell_edit(0, &row, 1, StagedCellValue::Literal(r"Greendale\Annex".to_owned()));
+    let tx_sql = staged
+        .build_transaction_sql("public", "terms", &cols)
+        .expect("build pg tx sql");
+    assert!(
+        tx_sql.contains(
+            "UPDATE \"public\".\"terms\" SET \"note\" = E'Greendale\\\\Annex' WHERE \"code\" = E'Fall\\\\2026' AND \"code\"::text COLLATE \"C\" = E'Fall\\\\2026' COLLATE \"C\" AND \"note\"::text COLLATE \"C\" = E'Study\\\\Room\\\\F' COLLATE \"C\";"
+        ),
+        "unexpected SQL: {tx_sql}"
+    );
+
+    let numeric_col = ColumnMeta {
+        name: "tuition".to_owned(),
+        data_type: "numeric".to_owned(),
+        udt_name: "numeric".to_owned(),
+        nullable: true,
+        default_expr: None,
+        is_primary_key: false,
+        is_unique: false,
+        comment: None,
+        foreign_key: None,
+    };
+    assert_eq!(
+        tb_core::staging::format_pg_literal(&numeric_col, &StagedCellValue::Literal(r"12\34".to_owned())),
+        r"E'12\\34'::numeric"
+    );
+
+    let uuid_col = ColumnMeta {
+        name: "badge_id".to_owned(),
+        data_type: "uuid".to_owned(),
+        udt_name: "uuid".to_owned(),
+        nullable: true,
+        default_expr: None,
+        is_primary_key: false,
+        is_unique: false,
+        comment: None,
+        foreign_key: None,
+    };
+    assert_eq!(
+        tb_core::staging::format_pg_literal(&uuid_col, &StagedCellValue::Literal(r"troy\abed".to_owned())),
+        r"E'troy\\abed'::uuid"
+    );
+
+    let money_col = ColumnMeta {
+        name: "dues".to_owned(),
+        data_type: "money".to_owned(),
+        udt_name: "money".to_owned(),
+        nullable: true,
+        default_expr: None,
+        is_primary_key: false,
+        is_unique: false,
+        comment: None,
+        foreign_key: None,
+    };
+    let fk = ForeignKeyRef::single("fk_dues", "dues", "public", "fees", "dues");
+    assert_eq!(
+        build_fk_where_clause_for_engine(
+            DbEngine::Postgres,
+            &fk,
+            &[FkLookupComponent {
+                target_column: "dues".to_owned(),
+                source_col: money_col,
+                value: CellValue::Text(r"$1\0".to_owned()),
+                raw_value: Some(RawCellValue::Postgres(tb_core::engine::PostgresRawValue::Text(r"$1\0".to_owned()))),
+            }],
+        ),
+        Some(r#""dues" = E'$1\\0'::money"#.to_owned())
+    );
 }

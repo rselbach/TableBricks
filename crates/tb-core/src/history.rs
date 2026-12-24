@@ -86,12 +86,41 @@ impl QueryStore {
 
     /// Opens or creates a SQLite `QueryStore` at the supplied file path.
     pub fn open_path(path: PathBuf) -> Result<Self, QueryStoreError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|e| QueryStoreError::CreateDir(e.to_string()))?;
+            }
+            #[cfg(not(unix))]
             fs::create_dir_all(parent).map_err(|e| QueryStoreError::CreateDir(e.to_string()))?;
         }
-        let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Err(err) = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(QueryStoreError::Sqlite(err.to_string()));
+            }
+            restrict_sqlite_file_modes(&path).map_err(|e| QueryStoreError::Sqlite(e.to_string()))?;
+        }
+        let conn = Connection::open(&path)?;
         drop(conn.pragma_update(None, "journal_mode", "WAL"));
-        Self::init_with_connection(conn)
+        let store = Self::init_with_connection(conn)?;
+        #[cfg(unix)]
+        restrict_sqlite_file_modes(&path).map_err(|e| QueryStoreError::Sqlite(e.to_string()))?;
+        Ok(store)
     }
 
     /// Opens an ephemeral in-memory `QueryStore` (for unit and headless integration tests).
@@ -347,4 +376,93 @@ impl QueryStore {
 
 fn millis_to_utc(ms: i64) -> DateTime<Utc> {
     Utc.timestamp_millis_opt(ms).single().unwrap_or_else(Utc::now)
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(unix)]
+fn restrict_sqlite_file_modes(path: &std::path::Path) -> std::io::Result<()> {
+    set_unix_mode(path, 0o600)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        if let Err(err) = set_unix_mode(&sidecar_path, 0o600)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn open_path_restricts_new_dir_and_db_permissions() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("greendale-history");
+        let db = dir.join("history.db");
+        let _store = QueryStore::open_path(db.clone()).expect("open store");
+        assert_eq!(fs::metadata(&dir).expect("dir meta").permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&db).expect("db meta").permissions().mode() & 0o777, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                assert_eq!(
+                    fs::metadata(&sidecar_path).expect("sidecar meta").permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_path_tightens_existing_permissive_db_and_sidecars() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("existing-greendale");
+        fs::create_dir(&dir).expect("create dir");
+        set_unix_mode(&dir, 0o755).expect("chmod dir");
+
+        let db = dir.join("history.db");
+        let wal = dir.join("history.db-wal");
+        drop(Connection::open(&db).expect("seed sqlite db"));
+        fs::write(&wal, b"").expect("seed wal");
+        set_unix_mode(&db, 0o644).expect("chmod db");
+        set_unix_mode(&wal, 0o644).expect("chmod wal");
+
+        let _store = QueryStore::open_path(db.clone()).expect("open existing store");
+        assert_eq!(fs::metadata(&dir).expect("dir meta").permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&db).expect("db meta").permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&wal).expect("wal meta").permissions().mode() & 0o777, 0o600);
+
+        let bad_db = dir.join("bad.db");
+        let bad_wal = dir.join("bad.db-wal");
+        let bad_conn = Connection::open(&bad_db).expect("seed bad sqlite db");
+        bad_conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE query_history (wrong_col TEXT);",
+            )
+            .expect("seed bad schema");
+        assert!(bad_wal.exists(), "expected active wal sidecar while connection is open");
+        set_unix_mode(&bad_db, 0o644).expect("chmod bad db");
+        set_unix_mode(&bad_wal, 0o644).expect("chmod bad wal");
+
+        assert!(QueryStore::open_path(bad_db.clone()).is_err());
+        assert_eq!(fs::metadata(&bad_db).expect("bad db meta").permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&bad_wal).expect("bad wal meta").permissions().mode() & 0o777, 0o600);
+        drop(bad_conn);
+    }
 }
