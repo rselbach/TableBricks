@@ -738,7 +738,7 @@ impl PostgresSession {
                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
                        LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
-                       LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND a.attnum = ANY(i.indkey) \
+                       LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND EXISTS (SELECT 1 FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts) \
                        WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
                        GROUP BY c.oid, a.attnum, a.attname, a.atttypid, a.atttypmod, t.typname, a.attnotnull, ad.adbin, ad.adrelid \
                        ORDER BY a.attnum ASC";
@@ -1210,7 +1210,7 @@ impl DbSession for PostgresSession {
                    FROM pg_catalog.pg_attribute a \
                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                   LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey) \
+                   LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary AND EXISTS (SELECT 1 FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts) \
                    WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
                    GROUP BY a.attnum, a.attname, a.atttypid, a.atttypmod, a.attnotnull \
                    ORDER BY a.attnum ASC";
@@ -1979,14 +1979,18 @@ impl PostgresSession {
         }
         if (expected_pg_mode.is_some() || self.read_only)
             && let Err(prep_err) = self.client.prepare(&explain_query).await
-            && is_pg_multi_command_prepare_error(&prep_err)
         {
+            if is_pg_multi_command_prepare_error(&prep_err) {
+                let after_scs = self.sync_standard_conforming_strings().await;
+                self.record_pg_stmt_error(&explain_query, live_scs, &prep_err, true, after_scs);
+                return Err(DbError::InvalidInput(
+                    "cannot EXPLAIN a PostgreSQL slice containing multiple statements; select or split a single statement"
+                        .to_owned(),
+                ));
+            }
             let after_scs = self.sync_standard_conforming_strings().await;
-            self.record_pg_stmt_error(&explain_query, live_scs, &prep_err, true, after_scs);
-            return Err(DbError::InvalidInput(
-                "cannot EXPLAIN a PostgreSQL slice containing multiple statements; select or split a single statement"
-                    .to_owned(),
-            ));
+            self.record_pg_stmt_error(&explain_query, live_scs, &prep_err, false, after_scs);
+            return Err(self.map_session_err(prep_err));
         }
         let mut ro_tx_started = false;
         if self.read_only {
@@ -2149,6 +2153,7 @@ impl PostgresSession {
                     }
                 }
                 let start = Instant::now();
+                let mut direct_prep_err: Option<tokio_postgres::Error> = None;
                 let prepared_cols: Option<Vec<PgPreparedCol>> =
                     match self.client.prepare(stmt).await {
                         Ok(s) => Some(
@@ -2197,7 +2202,17 @@ impl PostgresSession {
                             });
                             break;
                         }
-                        Err(_) => None,
+                        Err(prep_err) => {
+                            if should_fallthrough_pg_prepare_err(
+                                prep_err.code(),
+                                is_pg_multi_command_prepare_error(&prep_err),
+                            ) {
+                                None
+                            } else {
+                                direct_prep_err = Some(prep_err);
+                                None
+                            }
+                        }
                     };
                 if is_cancelled() {
                     if results.is_empty() {
@@ -2208,7 +2223,7 @@ impl PostgresSession {
                 }
 
                 let mut ro_tx_started = false;
-                if self.read_only {
+                if direct_prep_err.is_none() && self.read_only {
                     if let Err(pg_err) = self.client.simple_query("BEGIN READ ONLY").await {
                         let mapped = self.map_session_err(pg_err);
                         if matches!(mapped, DbError::Disconnected) && results.is_empty() {
@@ -2239,7 +2254,10 @@ impl PostgresSession {
                     ro_tx_started = true;
                 }
 
-                let stream_res = self.client.simple_query_raw(stmt).await;
+                let stream_res = match direct_prep_err {
+                    Some(prep_err) => Err(prep_err),
+                    None => self.client.simple_query_raw(stmt).await,
+                };
                 let stream_result = match stream_res {
                     Ok(stream) => {
                         let mut has_result_set = false;
@@ -3459,6 +3477,13 @@ pub fn concise_pg_version(raw: &str) -> String {
     }
 }
 
+fn should_fallthrough_pg_prepare_err(
+    err_code: Option<&tokio_postgres::error::SqlState>,
+    is_multi_command: bool,
+) -> bool {
+    is_multi_command || err_code == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -4522,5 +4547,23 @@ mod tests {
         );
         let (cfg, _) = build_pg_config(&profile, None, "greendale");
         assert_eq!(cfg.get_hosts(), &[tokio_postgres::config::Host::Tcp("::1".to_owned())]);
+    }
+
+    #[test]
+    fn should_fallthrough_pg_prepare_err_preserves_real_errors() {
+        use tokio_postgres::error::SqlState;
+        assert!(super::should_fallthrough_pg_prepare_err(Some(&SqlState::SYNTAX_ERROR), true));
+        assert!(super::should_fallthrough_pg_prepare_err(
+            Some(&SqlState::IN_FAILED_SQL_TRANSACTION),
+            false
+        ));
+        assert!(!super::should_fallthrough_pg_prepare_err(
+            Some(&SqlState::UNDEFINED_COLUMN),
+            false
+        ));
+        assert!(!super::should_fallthrough_pg_prepare_err(
+            Some(&SqlState::SYNTAX_ERROR),
+            false
+        ));
     }
 }

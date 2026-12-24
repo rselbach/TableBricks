@@ -2328,3 +2328,34 @@ fn sqlite_query_results_resolve_edit_target_and_commit_mutations() {
         assert!(join_batch.results[0].edit_target.is_none());
     });
 }
+
+#[test]
+fn sqlite_readonly_authorizer_denies_mutating_argumentless_pragmas() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("greendale.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create db");
+        conn.execute_batch("CREATE TABLE students (student_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL);")
+            .expect("schema");
+    }
+
+    let mut profile = ConnectionProfile::new_sqlite("Greendale RO", db_path);
+    profile.safety = SafetyPolicy::ReadOnly;
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async move {
+        let (session, _) = connect_session(&profile, None, None).await.expect("connect ro");
+        for sql in [
+            "PRAGMA optimize",
+            "PRAGMA wal_checkpoint",
+            "PRAGMA incremental_vacuum",
+            "PRAGMA shrink_memory",
+        ] {
+            let (batch, _) = session.execute_sql(&[sql.to_owned()], None).await.expect("run");
+            assert!(batch.results[0].error.is_some(), "expected authorizer denial for {sql}");
+        }
+        for sql in ["PRAGMA foreign_keys", "PRAGMA table_info(students)"] {
+            let (batch, _) = session.execute_sql(&[sql.to_owned()], None).await.expect("run");
+            assert!(batch.results[0].error.is_none(), "expected read-only allow for {sql}: {:?}", batch.results[0].error);
+        }
+    });
+}

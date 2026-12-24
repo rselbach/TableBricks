@@ -7771,3 +7771,57 @@ fn ipv6_literal_urls_strip_brackets_and_round_trip() {
     let opts = tb_core::engine::mysql::build_mysql_opts(&legacy_my, None, Some("greendale"), None);
     assert_eq!(opts.ip_or_hostname(), "::1");
 }
+
+#[test]
+fn sqlite_mutating_argumentless_pragmas_are_not_readonly() {
+    for sql in [
+        "PRAGMA optimize",
+        "PRAGMA optimize;",
+        "PRAGMA wal_checkpoint",
+        "PRAGMA incremental_vacuum",
+        "PRAGMA shrink_memory",
+        "PRAGMA main.optimize",
+        "PRAGMA [wal_checkpoint]",
+    ] {
+        assert_eq!(
+            inspect_statement_for_engine(DbEngine::Sqlite, sql).risk,
+            StatementRisk::WriteDdl,
+            "{sql}"
+        );
+        assert!(matches!(
+            evaluate_sql_safety_for_engine(
+                DbEngine::Sqlite,
+                SafetyPolicy::ReadOnly,
+                EnvTag::Local,
+                &[sql.to_owned()],
+            ),
+            SafetyDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_sql_safety_for_engine(
+                DbEngine::Sqlite,
+                SafetyPolicy::StagedOnly,
+                EnvTag::Local,
+                &[sql.to_owned()],
+            ),
+            SafetyDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_sql_safety_for_engine(
+                DbEngine::Sqlite,
+                SafetyPolicy::ConfirmWrites,
+                EnvTag::Local,
+                &[sql.to_owned()],
+            ),
+            SafetyDecision::RequireConfirmation { .. }
+        ));
+    }
+
+    for sql in ["PRAGMA foreign_keys", "PRAGMA table_info(students)"] {
+        assert_eq!(
+            inspect_statement_for_engine(DbEngine::Sqlite, sql).risk,
+            StatementRisk::ReadOnly,
+            "{sql}"
+        );
+    }
+}

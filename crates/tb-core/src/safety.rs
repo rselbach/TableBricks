@@ -1011,7 +1011,7 @@ fn starts_with_keyword(engine: DbEngine, upper: &str, kw: &str) -> bool {
             .is_none_or(|c| crate::sql::is_sql_whitespace(engine, c) || c == ';')
 }
 
-fn is_readonly_sqlite_pragma_ident(raw: &str) -> bool {
+pub(crate) fn is_readonly_sqlite_pragma_ident(raw: &str) -> bool {
     matches!(
         raw.to_ascii_lowercase().as_str(),
         "table_info"
@@ -1033,15 +1033,33 @@ fn is_readonly_sqlite_pragma_ident(raw: &str) -> bool {
     )
 }
 
+pub(crate) fn is_mutating_argumentless_sqlite_pragma(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "optimize" | "wal_checkpoint" | "incremental_vacuum" | "shrink_memory"
+    )
+}
+
+fn sqlite_pragma_ident(name: &ObjectName) -> Option<&str> {
+    match name.0.last()? {
+        ObjectNamePart::Identifier(ident) => Some(ident.value.as_str()),
+        ObjectNamePart::Function(_) => None,
+    }
+}
+
 fn is_sqlite_readonly_pragma_name(name: &ObjectName) -> bool {
-    let Some(last) = name.0.last() else {
-        return false;
-    };
-    let raw = match last {
-        ObjectNamePart::Identifier(ident) => ident.value.as_str(),
-        ObjectNamePart::Function(_) => return false,
-    };
-    is_readonly_sqlite_pragma_ident(raw)
+    sqlite_pragma_ident(name).is_some_and(is_readonly_sqlite_pragma_ident)
+}
+
+fn unquote_sqlite_pragma_target(head: &str) -> &str {
+    let target = head.rsplit('.').next().unwrap_or(head).trim();
+    target
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| target.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .or_else(|| target.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .or_else(|| target.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+        .unwrap_or(target)
 }
 
 fn unparsed_pragma_is_setter(sql: &str) -> bool {
@@ -1068,17 +1086,12 @@ fn unparsed_pragma_is_setter(sql: &str) -> bool {
         }
     }
     let Some(paren_idx) = first_paren else {
-        return false;
+        let head = after_pragma.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+        let unquoted = unquote_sqlite_pragma_target(head);
+        return is_mutating_argumentless_sqlite_pragma(unquoted);
     };
     let head = after_pragma[..paren_idx].trim();
-    let target = head.rsplit('.').next().unwrap_or(head).trim();
-    let unquoted = target
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .or_else(|| target.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        .or_else(|| target.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .or_else(|| target.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
-        .unwrap_or(target);
+    let unquoted = unquote_sqlite_pragma_target(head);
     !is_readonly_sqlite_pragma_ident(unquoted)
 }
 
@@ -1257,7 +1270,10 @@ fn classify_ast_statement(engine: DbEngine, stmt: &Statement, raw_sql: &str) -> 
         Statement::ExplainTable { .. } => (StatementRisk::ReadOnly, "DESCRIBE".to_owned()),
         Statement::Use(_) => (StatementRisk::ReadOnly, "USE".to_owned()),
         Statement::Pragma { name, is_eq, value } => {
-            if *is_eq || (value.is_some() && !is_sqlite_readonly_pragma_name(name)) {
+            if *is_eq
+                || (value.is_some() && !is_sqlite_readonly_pragma_name(name))
+                || sqlite_pragma_ident(name).is_some_and(is_mutating_argumentless_sqlite_pragma)
+            {
                 (StatementRisk::WriteDdl, "PRAGMA".to_owned())
             } else {
                 (StatementRisk::ReadOnly, "PRAGMA".to_owned())

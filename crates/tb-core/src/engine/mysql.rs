@@ -760,7 +760,7 @@ impl MysqlSession {
         schema: &str,
         table: &str,
     ) -> Result<TableMetaWithOrder, DbError> {
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
         let col_sql = "SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, \
                        COLUMN_KEY, COLUMN_COMMENT, EXTRA \
@@ -859,9 +859,8 @@ impl MysqlSession {
                     None
                 };
 
-                let is_primary_key = pk_cols.contains(&name) || column_key.eq_ignore_ascii_case("PRI");
-                let is_unique = !is_primary_key
-                    && (unique_cols.contains(&name) || column_key.eq_ignore_ascii_case("UNI"));
+                let (is_primary_key, is_unique) =
+                    classify_mysql_column_key(&name, &column_key, &pk_cols, &unique_cols);
                 let foreign_key = fks.remove(&name);
 
                 ColumnMeta {
@@ -965,7 +964,7 @@ impl DbSession for MysqlSession {
     }
 
     async fn list_databases(&self) -> Result<(Vec<DatabaseInfo>, ExecutedSql), DbError> {
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
         let sql = "SELECT s.SCHEMA_NAME, CAST(COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0) AS SIGNED) \
                    FROM information_schema.SCHEMATA s \
@@ -1033,7 +1032,7 @@ impl DbSession for MysqlSession {
             ));
         }
 
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
         let sql = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
                    ORDER BY (SCHEMA_NAME IN ('information_schema', 'mysql', 'performance_schema', 'sys')) ASC, \
@@ -1059,7 +1058,7 @@ impl DbSession for MysqlSession {
     }
 
     async fn list_objects(&self, schema: &str) -> Result<(Vec<DbObject>, ExecutedSql), DbError> {
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
         let sql = "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, (DATA_LENGTH + INDEX_LENGTH) \
                    FROM information_schema.TABLES \
@@ -1097,12 +1096,19 @@ impl DbSession for MysqlSession {
     }
 
     async fn list_columns(&self, schema: &str, object: &str) -> Result<(Vec<ColumnSummary>, ExecutedSql), DbError> {
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
-        let sql = "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \
-                   FROM information_schema.COLUMNS \
-                   WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                   ORDER BY ORDINAL_POSITION ASC";
+        let sql = "SELECT c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, \
+                   CASE WHEN EXISTS ( \
+                     SELECT 1 FROM information_schema.STATISTICS s \
+                     WHERE s.TABLE_SCHEMA = c.TABLE_SCHEMA \
+                       AND s.TABLE_NAME = c.TABLE_NAME \
+                       AND s.COLUMN_NAME = c.COLUMN_NAME \
+                       AND s.INDEX_NAME = 'PRIMARY' \
+                   ) THEN 'YES' ELSE 'NO' END \
+                   FROM information_schema.COLUMNS c \
+                   WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? \
+                   ORDER BY c.ORDINAL_POSITION ASC";
         let start = Instant::now();
         let rows: Vec<Row> = conn.exec(sql, (schema, object)).await.map_err(|e| self.map_session_err(e))?;
         let cols = rows
@@ -1111,7 +1117,7 @@ impl DbSession for MysqlSession {
                 name: value_to_string(row.as_ref(0).unwrap_or(&Value::NULL)),
                 data_type: value_to_string(row.as_ref(1).unwrap_or(&Value::NULL)),
                 nullable: value_to_string(row.as_ref(2).unwrap_or(&Value::NULL)).eq_ignore_ascii_case("YES"),
-                is_primary_key: value_to_string(row.as_ref(3).unwrap_or(&Value::NULL)).eq_ignore_ascii_case("PRI"),
+                is_primary_key: value_to_string(row.as_ref(3).unwrap_or(&Value::NULL)).eq_ignore_ascii_case("YES"),
             })
             .collect();
         Ok((
@@ -1134,7 +1140,7 @@ impl DbSession for MysqlSession {
         let foreign_keys = meta.foreign_keys;
         let stable_order = meta.stable_order;
 
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
         if let Some(where_clause) = req.filter_where.as_deref()
             && !where_clause.trim().is_empty()
@@ -1242,7 +1248,7 @@ impl DbSession for MysqlSession {
         let (columns, foreign_keys, col_log) = self.fetch_column_metas(schema, table).await?;
         logs.push(col_log);
 
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
 
         let idx_sql = "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SEQ_IN_INDEX \
@@ -1818,7 +1824,7 @@ impl DbSession for MysqlSession {
             0,
         );
 
-        let mut lease = self.get_conn().await?;
+        let mut lease = self.get_checked_conn(false, false, None).await?;
         let conn = lease.conn_mut()?;
         let start = Instant::now();
         let first_row: Option<Row> = conn.query_first(&sql).await.map_err(|e| self.map_session_err(e))?;
@@ -3799,7 +3805,7 @@ impl MysqlSession {
         }
         let (schema, table) = single_target?;
 
-        let mut lease = self.get_conn().await.ok()?;
+        let mut lease = self.get_checked_conn(false, false, None).await.ok()?;
         let conn = lease.conn_mut().ok()?;
         let info_sql = "SELECT t.TABLE_TYPE, t.ENGINE, e.TRANSACTIONS \
                         FROM information_schema.TABLES t \
@@ -4284,6 +4290,18 @@ fn value_to_opt_i64(val: &Value) -> Option<i64> {
         Value::Double(d) => Some(*d as i64),
         _ => None,
     }
+}
+
+fn classify_mysql_column_key(
+    name: &str,
+    column_key: &str,
+    pk_cols: &HashSet<String>,
+    unique_cols: &HashSet<String>,
+) -> (bool, bool) {
+    let is_primary_key = pk_cols.contains(name);
+    let is_unique = !is_primary_key
+        && (unique_cols.contains(name) || column_key.eq_ignore_ascii_case("UNI"));
+    (is_primary_key, is_unique)
 }
 
 #[cfg(test)]
@@ -5186,5 +5204,21 @@ mod tests {
         };
         let sql = build_mysql_page_sql("greendale", "sections", &cols, &req, &order, 51, 0);
         assert!(sql.ends_with("ORDER BY (`code` IS NULL) ASC, `code` ASC, `term` ASC LIMIT 51 OFFSET 0"));
+    }
+
+    #[test]
+    fn classify_mysql_column_key_does_not_treat_unique_not_null_pri_as_primary_key() {
+        let mut pk_cols = HashSet::new();
+        let mut unique_cols = HashSet::new();
+        unique_cols.insert("email".to_owned());
+        assert_eq!(
+            super::classify_mysql_column_key("email", "PRI", &pk_cols, &unique_cols),
+            (false, true)
+        );
+        pk_cols.insert("id".to_owned());
+        assert_eq!(
+            super::classify_mysql_column_key("id", "PRI", &pk_cols, &unique_cols),
+            (true, false)
+        );
     }
 }

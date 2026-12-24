@@ -64,28 +64,6 @@ fn flag_cancelled(cancel_flag: Option<&AtomicBool>) -> bool {
     cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
-fn is_readonly_sqlite_pragma(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "table_info"
-            | "table_xinfo"
-            | "index_list"
-            | "index_info"
-            | "index_xinfo"
-            | "foreign_key_list"
-            | "foreign_key_check"
-            | "integrity_check"
-            | "quick_check"
-            | "collation_list"
-            | "database_list"
-            | "function_list"
-            | "module_list"
-            | "pragma_list"
-            | "table_list"
-            | "compile_options"
-    )
-}
-
 /// Active SQLite database session backed by `rusqlite` on Tokio's blocking pool.
 pub struct SqliteSession {
     conn: Arc<Mutex<Connection>>,
@@ -162,7 +140,10 @@ impl SqliteSession {
                         AuthAction::Pragma {
                             pragma_name,
                             pragma_value,
-                        } if pragma_value.is_none() || is_readonly_sqlite_pragma(pragma_name) => {
+                        } if (pragma_value.is_none()
+                            && !crate::safety::is_mutating_argumentless_sqlite_pragma(pragma_name))
+                            || crate::safety::is_readonly_sqlite_pragma_ident(pragma_name) =>
+                        {
                             Authorization::Allow
                         }
                         _ => Authorization::Deny,
