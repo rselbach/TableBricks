@@ -29,9 +29,14 @@ main() {
   done
 
   local version=""
-  if [[ "${EVENT_NAME:-}" == "push" ]]; then
-    version="${REF_NAME:-}"
-    version="${version#v}"
+  if [[ "${EVENT_NAME:-}" == "push" || "${REF_TYPE:-}" == "tag" ]]; then
+    local tag_version="${REF_NAME:-}"
+    tag_version="${tag_version#v}"
+    if [[ -n "${INPUT_VERSION:-}" && "${INPUT_VERSION#v}" != "${tag_version}" ]]; then
+      echo "::error::input version '${INPUT_VERSION}' does not match tag '${REF_NAME:-}'" >&2
+      exit 1
+    fi
+    version="${tag_version}"
   elif [[ -n "${INPUT_VERSION:-}" ]]; then
     version="${INPUT_VERSION#v}"
   else

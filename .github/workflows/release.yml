@@ -45,6 +45,7 @@ jobs:
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: scripts/resolve-release-version.sh --github-output
@@ -134,6 +135,7 @@ jobs:
 
   build-macos:
     name: Build, sign, and notarize macOS ZIP and DMG
+    needs: check
     environment: release
     runs-on: macos-26
     timeout-minutes: 45
@@ -149,6 +151,7 @@ jobs:
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: scripts/resolve-release-version.sh --github-output
@@ -283,6 +286,7 @@ jobs:
 
   build-linux:
     name: Build Linux DEB and RPM (${{ matrix.arch }})
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -305,6 +309,7 @@ jobs:
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: scripts/resolve-release-version.sh --github-output
@@ -382,7 +387,7 @@ jobs:
   publish:
     name: Publish GitHub Release & sign update feed
     needs: [check, build-macos, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 15

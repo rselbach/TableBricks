@@ -73,7 +73,11 @@ build_binary() {
   if [[ "${profile}" == "release" ]]; then
     cargo_args+=(--release)
   fi
-  cargo "${cargo_args[@]}"
+  if [[ -n "${VERSION:-}" ]]; then
+    TABLEBRICKS_VERSION="${VERSION}" cargo "${cargo_args[@]}"
+  else
+    cargo "${cargo_args[@]}"
+  fi
 }
 
 stamp_version() {
