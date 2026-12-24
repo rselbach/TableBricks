@@ -11141,7 +11141,9 @@ fn nontransactional_tables_null_pk_and_stale_conflicts_guard_staged_edits() {
             .and_then(SessionState::active_table_tab)
             .is_some_and(|t| !t.page_loading && t.page.is_some())
     });
-    rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
+    rt.update(|s, _| {
+        s.select_table_cell(RowKey::Existing(0), 1);
+    });
     rt.frame(0.1);
     assert!(rt.find("table-nontransactional-banner").is_some());
     assert!(rt.elements().iter().any(|e| {
@@ -12458,7 +12460,9 @@ fn editable_students_query() -> Runtime<AppState> {
             },
         });
     }
-    rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
+    rt.update(|s, _| {
+        s.select_table_cell(RowKey::Existing(0), 1);
+    });
     settle_frames(&mut rt);
     rt
 }
@@ -14228,7 +14232,9 @@ fn right_click_targets_the_pressed_cell_and_never_guesses_a_gutter_column() {
             assert_eq!(selection.column_for(RowKey::Existing(0)), Some(index), "{scene} at {offset}");
             rt.key(KeyEvent::from(Key::Escape));
             settle_frames(&mut rt);
-            rt.update(|s, _| s.select_table_cell(RowKey::Existing(0), 1));
+            rt.update(|s, _| {
+                s.select_table_cell(RowKey::Existing(0), 1);
+            });
             settle_frames(&mut rt);
         }
         let gutter = find_el_by_path_suffix(&rt.elements(), "/r-0/#").expect("row number").rect;
@@ -15285,4 +15291,119 @@ fn delete_connection_cleans_workspace_file_and_corrupt_file_is_preserved() {
     });
     assert!(rt.state.status_notice.as_ref().is_some_and(|n| n.is_error));
     assert_eq!(std::fs::read(&corrupt_path).expect("read corrupt file"), b"{corrupt");
+}
+
+#[test]
+fn inline_editor_stays_open_when_validation_fails_on_navigation() {
+    let mut rt = editable_students_query();
+    rt.update(|s, tx| {
+        assert!(s.insert_staged_row(tx));
+        let origin_key = s
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(|q| q.active_result_if_visible())
+            .and_then(|r| r.editing_cell.as_ref())
+            .expect("draft inline editor")
+            .row_key;
+        let RowKey::Draft(draft_id) = origin_key else { panic!("expected draft row") };
+        let origin_col = 1;
+        // Force a NOT NULL column edit with EditOrigin::Null + empty text so staging fails validation.
+        s.cancel_inline_cell_edit();
+        s.active_session_mut()
+            .and_then(SessionState::active_query_tab_mut)
+            .and_then(|q| q.active_result_if_visible_mut())
+            .expect("active result")
+            .staged
+            .stage_insert_cell_edit(draft_id, origin_col, StagedCellValue::Null);
+        assert!(s.begin_cell_edit(origin_key, origin_col, tx));
+
+        // Moving to another cell, row, editor, Tab, result tab, Explain, or Save must fail and preserve the editor.
+        assert!(!s.select_table_cell(RowKey::Existing(0), 1));
+        assert!(s.active_session().and_then(SessionState::active_query_tab).and_then(|q| q.active_result_if_visible()).and_then(|r| r.editing_cell.as_ref()).is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+        assert!(s.status_notice.as_ref().is_some_and(|n| n.is_error && n.message.contains("NOT NULL")));
+
+        s.select_active_tab_row("r-0");
+        assert!(s.active_session().and_then(SessionState::active_query_tab).and_then(|q| q.active_result_if_visible()).and_then(|r| r.editing_cell.as_ref()).is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        assert!(!s.begin_cell_edit(RowKey::Existing(0), 2, tx));
+        assert!(s.active_session().and_then(SessionState::active_query_tab).and_then(|q| q.active_result_if_visible()).and_then(|r| r.editing_cell.as_ref()).is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        assert!(s.commit_and_advance_inline_cell_edit(false, tx));
+        assert!(s.active_session().and_then(SessionState::active_query_tab).and_then(|q| q.active_result_if_visible()).and_then(|r| r.editing_cell.as_ref()).is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        s.select_active_query_result_tab(0);
+        let q = s.active_session().and_then(SessionState::active_query_tab).expect("query");
+        assert_eq!(q.active_result, 2);
+        assert!(q.results[2].editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        s.show_active_query_explain_tab();
+        let q = s.active_session().and_then(SessionState::active_query_tab).expect("query");
+        assert!(!q.show_explain);
+        assert!(q.results[2].editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        assert!(s.handle_primary_save(tx));
+        assert!(matches!(s.overlay, OverlayState::None));
+        let q = s.active_session().and_then(SessionState::active_query_tab).expect("query");
+        assert!(q.results[2].editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        s.clear_active_tab_row_selection();
+        let q = s.active_session().and_then(SessionState::active_query_tab).expect("query");
+        assert_eq!(q.results[2].selection, tb_app::state::GridSelection::Cell(origin_key, origin_col));
+        assert!(q.results[2].editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+
+        assert!(s.run_active_query_explain(false));
+        let q = s.active_session().and_then(SessionState::active_query_tab).expect("query");
+        assert!(!q.show_explain);
+        assert!(q.results[2].editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == origin_col));
+    });
+
+    settle_frames(&mut rt);
+    let (origin_key, origin_id) = {
+        let editing = rt
+            .state
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .and_then(|q| q.active_result_if_visible())
+            .and_then(|r| r.editing_cell.as_ref())
+            .expect("draft inline editor");
+        let RowKey::Draft(draft_id) = editing.row_key else { panic!("expected draft row") };
+        (editing.row_key, format!("new-{}", draft_id.0))
+    };
+
+    let gutter = find_el_by_path_suffix(&rt.elements(), "/r-0/#").expect("row 0 gutter").rect;
+    rt.pointer_down(gutter[0] + 6.0, gutter[1] + 6.0);
+    rt.pointer_up(gutter[0] + 6.0, gutter[1] + 6.0);
+    settle_frames(&mut rt);
+    let res = &rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_query_tab)
+        .expect("query")
+        .results[2];
+    assert!(res.table.is_selected(&origin_id));
+    assert!(!res.table.is_selected("r-0"));
+    assert_eq!(res.selection, tb_app::state::GridSelection::Cell(origin_key, 1));
+    assert!(res.editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == 1));
+
+    let other_cell = find_el_by_path_suffix(&rt.elements(), "/r-0/c-2").expect("row 0 col 2").rect;
+    right_click(&mut rt, other_cell[0] + 8.0, other_cell[1] + 8.0);
+    let res = &rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_query_tab)
+        .expect("query")
+        .results[2];
+    assert!(res.row_menu.is_none());
+    assert!(res.editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == 1));
+
+    let gutter = find_el_by_path_suffix(&rt.elements(), "/r-0/#").expect("row 0 gutter").rect;
+    right_click(&mut rt, gutter[0] + 6.0, gutter[1] + 6.0);
+    let res = &rt
+        .state
+        .active_session()
+        .and_then(SessionState::active_query_tab)
+        .expect("query")
+        .results[2];
+    assert!(res.row_menu.is_none());
+    assert!(res.editing_cell.as_ref().is_some_and(|e| e.row_key == origin_key && e.col_idx == 1));
 }

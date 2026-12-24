@@ -555,6 +555,9 @@ fn build_data_grid(
             let is_sel = tab.data_table.is_selected(&row_id);
             let mut r = r.on_secondary_press(move |s: &mut AppState, press, _| {
                 s.clear_active_session_menus();
+                if !s.commit_inline_cell_edit() {
+                    return;
+                }
                 if let Some(t) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
                     t.data_table.select(row_id.clone());
                     t.selection = GridSelection::Row(row_key);
@@ -694,7 +697,9 @@ fn build_data_grid(
             inner = inner
                 .on_secondary_press(move |s: &mut AppState, press, _| {
                     s.clear_active_session_menus();
-                    s.select_table_cell(row_key, col_idx);
+                    if !s.select_table_cell(row_key, col_idx) {
+                        return;
+                    }
                     if let Some(tab) = s.active_session_mut().and_then(SessionState::active_table_tab_mut) {
                         tab.row_menu = Some((row_key, press));
                     }
@@ -1445,8 +1450,9 @@ pub(crate) fn mount_inline_cell_editor(
         .caret(c.text_accent, c.text_accent.alpha(0.24))
         .on_edit(AppState::inline_cell_edit_mut)
         .on_submit(move |s: &mut AppState, tx| {
-            s.commit_inline_cell_edit();
-            tx.focus(table_key.clone(), true);
+            if s.commit_inline_cell_edit() {
+                tx.focus(table_key.clone(), true);
+            }
         });
     let field_slot = el()
         .key("inline-editor-field-slot")

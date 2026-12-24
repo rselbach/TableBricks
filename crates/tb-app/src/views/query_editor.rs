@@ -807,6 +807,9 @@ fn build_result_grid(
             let is_sel = res.table.is_selected(&row_id);
             let mut r = r.on_secondary_press(move |s: &mut AppState, press, _| {
                 s.clear_active_session_menus();
+                if !s.commit_inline_cell_edit() {
+                    return;
+                }
                 if let Some(res_mut) = s
                     .active_session_mut()
                     .and_then(SessionState::active_query_tab_mut)
@@ -962,7 +965,9 @@ fn build_result_grid(
             inner = inner
                 .on_secondary_press(move |s: &mut AppState, press, _| {
                     s.clear_active_session_menus();
-                    s.select_table_cell(row_key, col_idx);
+                    if !s.select_table_cell(row_key, col_idx) {
+                        return;
+                    }
                     if let Some(res) = s.active_session_mut().and_then(SessionState::active_query_tab_mut)
                         .and_then(QueryTabState::active_result_if_visible_mut)
                     {

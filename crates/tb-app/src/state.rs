@@ -5584,8 +5584,28 @@ impl AppState {
                     .and_then(|r| r.editing_cell.as_ref())
                     .is_some_and(|e| e.row_key != target_key),
             });
-        if editing_other_row {
-            self.commit_inline_cell_edit();
+        if editing_other_row && !self.commit_inline_cell_edit() {
+            if let Some(tab) = self.active_session_mut().and_then(SessionState::active_tab_mut) {
+                match &mut tab.content {
+                    TabContent::Table(t) => {
+                        if let Some(prev) = t.selection.row().or_else(|| t.editing_cell.as_ref().map(|e| e.row_key)) {
+                            t.data_table.select(prev.id_string());
+                        } else {
+                            t.data_table.clear_selection();
+                        }
+                    }
+                    TabContent::Query(q) => {
+                        if let Some(res) = q.active_result_state_mut() {
+                            if let Some(prev) = res.selection.row().or_else(|| res.editing_cell.as_ref().map(|e| e.row_key)) {
+                                res.table.select(prev.id_string());
+                            } else {
+                                res.table.clear_selection();
+                            }
+                        }
+                    }
+                }
+            }
+            return;
         }
         let Some(tab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
             return;
@@ -5611,6 +5631,9 @@ impl AppState {
     }
 
     pub fn clear_active_tab_row_selection(&mut self) {
+        if !self.commit_inline_cell_edit() {
+            return;
+        }
         let Some(tab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
             return;
         };
@@ -5678,11 +5701,23 @@ impl AppState {
     }
 
     pub fn select_active_query_result_tab(&mut self, index: usize) {
+        let should_commit = self
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|tab| {
+                index < tab.results.len()
+                    && index != tab.active_result
+                    && tab
+                        .active_result_if_visible()
+                        .is_some_and(|res| res.editing_cell.is_some())
+            });
+        if should_commit && !self.commit_inline_cell_edit() {
+            return;
+        }
         if let Some(tab) = self.active_session_mut().and_then(SessionState::active_query_tab_mut)
             && index < tab.results.len()
         {
             if let Some(prev) = tab.active_result_state_mut() {
-                prev.editing_cell = None;
                 prev.row_menu = None;
                 prev.fk_peek = None;
             }
@@ -5692,9 +5727,18 @@ impl AppState {
     }
 
     pub fn show_active_query_explain_tab(&mut self) {
+        let should_commit = self
+            .active_session()
+            .and_then(SessionState::active_query_tab)
+            .is_some_and(|tab| {
+                tab.active_result_if_visible()
+                    .is_some_and(|res| res.editing_cell.is_some())
+            });
+        if should_commit && !self.commit_inline_cell_edit() {
+            return;
+        }
         if let Some(tab) = self.active_session_mut().and_then(SessionState::active_query_tab_mut) {
             if let Some(prev) = tab.active_result_state_mut() {
-                prev.editing_cell = None;
                 prev.row_menu = None;
                 prev.fk_peek = None;
             }
@@ -5719,7 +5763,9 @@ impl AppState {
     }
 
     pub fn handle_primary_save(&mut self, tx: &mut Tx) -> bool {
-        self.commit_inline_cell_edit();
+        if !self.commit_inline_cell_edit() {
+            return true;
+        }
         let is_table = self
             .active_session()
             .and_then(SessionState::active_table_tab)
@@ -5737,7 +5783,7 @@ impl AppState {
         self.open_save_query_modal(tx)
     }
 
-    pub fn select_table_cell(&mut self, row_key: RowKey, col_idx: usize) {
+    pub fn select_table_cell(&mut self, row_key: RowKey, col_idx: usize) -> bool {
         let editing_other_cell = self
             .active_session()
             .and_then(SessionState::active_tab)
@@ -5751,11 +5797,11 @@ impl AppState {
                     .and_then(|res| res.editing_cell.as_ref())
                     .is_some_and(|e| e.row_key != row_key || e.col_idx != col_idx),
             });
-        if editing_other_cell {
-            self.commit_inline_cell_edit();
+        if editing_other_cell && !self.commit_inline_cell_edit() {
+            return false;
         }
         let Some(wtab) = self.active_session_mut().and_then(SessionState::active_tab_mut) else {
-            return;
+            return false;
         };
         match &mut wtab.content {
             TabContent::Table(tab) => {
@@ -5773,7 +5819,7 @@ impl AppState {
             }
             TabContent::Query(q) => {
                 let Some(res) = q.active_result_if_visible_mut() else {
-                    return;
+                    return false;
                 };
                 let row_id = row_key.id_string();
                 res.selection = GridSelection::Cell(row_key, col_idx);
@@ -5788,6 +5834,7 @@ impl AppState {
                 }
             }
         }
+        true
     }
 
     pub fn begin_cell_edit(&mut self, row_key: RowKey, col_idx: usize, tx: &mut Tx) -> bool {
@@ -5808,7 +5855,9 @@ impl AppState {
                 return false;
             }
         };
-        self.select_table_cell(row_key, col_idx);
+        if !self.select_table_cell(row_key, col_idx) {
+            return false;
+        }
         let Some(wtab_mut) = self.sessions.get_mut(&sid).and_then(SessionState::active_tab_mut) else {
             return false;
         };
@@ -5843,12 +5892,14 @@ impl AppState {
         }
     }
 
-    pub fn commit_inline_cell_edit(&mut self) {
+    pub fn commit_inline_cell_edit(&mut self) -> bool {
         if let Some(session) = self.active_session_mut()
             && let Err(reason) = session.stage_inline_edit()
         {
             self.set_notice(reason, true);
+            return false;
         }
+        true
     }
 
     pub fn commit_and_advance_inline_cell_edit(&mut self, backward: bool, tx: &mut Tx) -> bool {
@@ -5885,7 +5936,9 @@ impl AppState {
                 }
             }
         };
-        self.commit_inline_cell_edit();
+        if !self.commit_inline_cell_edit() {
+            return true;
+        }
         if let Some((row_key, next_col)) = next_target {
             self.begin_cell_edit(row_key, next_col, tx);
         }
@@ -6814,6 +6867,15 @@ impl AppState {
         let Screen::Workspace(session_id) = self.screen else {
             return false;
         };
+        let has_inline_edit = self
+            .sessions
+            .get(&session_id)
+            .and_then(SessionState::active_query_tab)
+            .and_then(QueryTabState::active_result_if_visible)
+            .is_some_and(|res| res.editing_cell.is_some());
+        if has_inline_edit && !self.commit_inline_cell_edit() {
+            return true;
+        }
         struct ReadyExplain {
             tab_id: TabId,
             engine: DbEngine,
