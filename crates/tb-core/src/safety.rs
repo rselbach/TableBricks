@@ -560,110 +560,71 @@ fn mysql_valid_select_into_outfile_or_dumpfile(
 ) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
+    let allow_sq_bs = mode.allow_single_quote_backslash();
+    let allow_dq_bs = mode.allow_double_quote_backslash();
+    let allow_brackets = mode.allow_bracket_quotes();
     let mut i = 0usize;
     let mut paren_depth = 0usize;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
 
     while i < len {
-        if in_line_comment {
-            if bytes[i] == b'\n' {
-                in_line_comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_block_comment {
-            if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_sq {
-            if bytes[i] == b'\\' {
-                i += 2.min(len - i);
-            } else if bytes[i] == b'\'' {
-                in_sq = false;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_dq {
-            if bytes[i] == b'\\' {
-                i += 2.min(len - i);
-            } else if bytes[i] == b'"' {
-                in_dq = false;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_bt {
-            if bytes[i] == b'`' {
-                if i + 1 < len && bytes[i + 1] == b'`' {
-                    i += 2;
-                } else {
-                    in_bt = false;
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
+        let ch = sql[i..].chars().next().unwrap_or('\0');
         if bytes[i] == b'\'' {
-            in_sq = true;
-            i += 1;
+            i = crate::sql::skip_quoted_bytes(sql, i, b'\'', allow_sq_bs);
         } else if bytes[i] == b'"' {
-            in_dq = true;
-            i += 1;
+            i = crate::sql::skip_quoted_bytes(sql, i, b'"', allow_dq_bs);
         } else if bytes[i] == b'`' {
-            in_bt = true;
-            i += 1;
+            i = crate::sql::skip_quoted_bytes(sql, i, b'`', false);
+        } else if allow_brackets && bytes[i] == b'[' {
+            i = crate::sql::skip_bracket_bytes(sql, i, true);
         } else if crate::sql::is_dash_comment_start(DbEngine::Mysql, sql, i) {
-            in_line_comment = true;
             i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += crate::sql::char_len_at(sql, i);
+            }
         } else if bytes[i] == b'#' {
-            in_line_comment = true;
             i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += crate::sql::char_len_at(sql, i);
+            }
         } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            in_block_comment = true;
             i += 2;
+            while i < len {
+                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                i += crate::sql::char_len_at(sql, i);
+            }
         } else if bytes[i] == b'(' {
             paren_depth += 1;
             i += 1;
         } else if bytes[i] == b')' {
             paren_depth = paren_depth.saturating_sub(1);
             i += 1;
-        } else if paren_depth == 0 && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        } else if crate::sql::is_ident_start_for_engine(DbEngine::Mysql, ch) {
             let word_start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
-                i += 1;
+            i += ch.len_utf8();
+            while i < len {
+                let nc = sql[i..].chars().next().unwrap_or('\0');
+                if !crate::sql::is_ident_continue_for_engine(DbEngine::Mysql, nc) {
+                    break;
+                }
+                i += nc.len_utf8();
             }
-            if sql[word_start..i].eq_ignore_ascii_case("INTO") {
+            if paren_depth == 0 && sql[word_start..i].eq_ignore_ascii_case("INTO") {
                 let mut k = skip_mysql_ws_and_comments(sql, i);
                 let target_start = k;
-                while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
-                    k += 1;
+                while k < len {
+                    let nc = sql[k..].chars().next().unwrap_or('\0');
+                    if !crate::sql::is_ident_continue_for_engine(DbEngine::Mysql, nc) {
+                        break;
+                    }
+                    k += nc.len_utf8();
                 }
                 let kw = &sql[target_start..k];
                 if kw.eq_ignore_ascii_case("OUTFILE") || kw.eq_ignore_ascii_case("DUMPFILE") {
                     let lit = skip_mysql_ws_and_comments(sql, k);
-                    if lit < len
-                        && (bytes[lit] == b'\'' || (!mode.ansi_quotes && bytes[lit] == b'"'))
-                        && crate::sql::is_closed_mysql_string_literal(sql, lit)
-                    {
+                    if lit < len && crate::sql::is_closed_mysql_string_literal(sql, lit, mode) {
                         let prefix = trim_sql_whitespace(DbEngine::Mysql, &sql[..word_start]);
                         if !prefix.is_empty()
                             && Parser::parse_sql(&MySqlDialect {}, prefix)
@@ -675,7 +636,6 @@ fn mysql_valid_select_into_outfile_or_dumpfile(
                 }
             }
         } else {
-            let ch = sql[i..].chars().next().unwrap_or('\0');
             i += ch.len_utf8();
         }
     }
@@ -692,12 +652,12 @@ fn skip_mysql_ws_and_comments(sql: &str, mut i: usize) -> usize {
         } else if crate::sql::is_dash_comment_start(DbEngine::Mysql, sql, i) {
             i += 2;
             while i < len && bytes[i] != b'\n' {
-                i += 1;
+                i += crate::sql::char_len_at(sql, i);
             }
         } else if bytes[i] == b'#' {
             i += 1;
             while i < len && bytes[i] != b'\n' {
-                i += 1;
+                i += crate::sql::char_len_at(sql, i);
             }
         } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
@@ -706,7 +666,7 @@ fn skip_mysql_ws_and_comments(sql: &str, mut i: usize) -> usize {
                     i += 2;
                     break;
                 }
-                i += 1;
+                i += crate::sql::char_len_at(sql, i);
             }
         } else {
             break;
@@ -2645,5 +2605,36 @@ mod tests {
             inspect_statement_for_engine(DbEngine::Sqlite, "VACUUM").risk,
             StatementRisk::WriteDdl
         );
+    }
+
+    #[test]
+    fn mysql_valid_select_into_outfile_scanner_respects_quote_modes() {
+        use crate::sql::MysqlQuoteMode;
+
+        let nbs_path = "SELECT 1 INTO OUTFILE '/tmp/greendale\\'";
+        assert!(mysql_valid_select_into_outfile_or_dumpfile(
+            nbs_path,
+            MysqlQuoteMode::NO_BACKSLASH_ESCAPES
+        ));
+        assert!(!mysql_valid_select_into_outfile_or_dumpfile(
+            nbs_path,
+            MysqlQuoteMode::DEFAULT
+        ));
+
+        let dq_path = "SELECT 1 INTO OUTFILE \"/tmp/greendale.txt\"";
+        assert!(mysql_valid_select_into_outfile_or_dumpfile(
+            dq_path,
+            MysqlQuoteMode::DEFAULT
+        ));
+        assert!(!mysql_valid_select_into_outfile_or_dumpfile(
+            dq_path,
+            MysqlQuoteMode::ANSI_QUOTES
+        ));
+
+        let mssql_bracket = "SELECT [INTO OUTFILE '/tmp/greendale.txt'] FROM students";
+        assert!(!mysql_valid_select_into_outfile_or_dumpfile(
+            mssql_bracket,
+            MysqlQuoteMode::MSSQL
+        ));
     }
 }

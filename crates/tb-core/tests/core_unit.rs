@@ -7958,3 +7958,81 @@ fn postgres_staged_update_and_typed_literals_escape_backslashes() {
         Some(r#""dues" = E'$1\\0'::money"#.to_owned())
     );
 }
+
+#[test]
+fn mysql_select_into_outfile_respects_quote_modes() {
+    use tb_core::safety::inspect_statement_for_engine_with_mysql_mode;
+
+    let nbs_prefix = "SELECT 'troy\\' INTO OUTFILE '/tmp/greendale.txt'";
+    let insp = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        nbs_prefix,
+        Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES),
+    );
+    assert_eq!(insp.risk, StatementRisk::WriteDml);
+    assert!(insp.parsed);
+    assert_eq!(insp.summary, "SELECT INTO OUTFILE / DUMPFILE");
+
+    let nbs_path = "SELECT 1 INTO OUTFILE '/tmp/greendale\\'";
+    let insp_nbs = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        nbs_path,
+        Some(MysqlQuoteMode::NO_BACKSLASH_ESCAPES),
+    );
+    assert_eq!(insp_nbs.risk, StatementRisk::WriteDml);
+    assert!(insp_nbs.parsed);
+    assert_eq!(insp_nbs.summary, "SELECT INTO OUTFILE / DUMPFILE");
+
+    let insp_def = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        nbs_path,
+        Some(MysqlQuoteMode::DEFAULT),
+    );
+    assert!(!insp_def.parsed);
+
+    let ansi_ident = "SELECT \"col\\\" INTO OUTFILE '/tmp/greendale.txt'";
+    let insp_ansi = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        ansi_ident,
+        Some(MysqlQuoteMode::ANSI_QUOTES),
+    );
+    assert_eq!(insp_ansi.risk, StatementRisk::WriteDml);
+    assert!(insp_ansi.parsed);
+    assert_eq!(insp_ansi.summary, "SELECT INTO OUTFILE / DUMPFILE");
+
+    let default_dq = "SELECT \"col\\\" INTO OUTFILE '/tmp/greendale.txt'\"";
+    let insp_default_dq = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        default_dq,
+        Some(MysqlQuoteMode::DEFAULT),
+    );
+    assert_eq!(insp_default_dq.risk, StatementRisk::ReadOnly);
+    assert!(insp_default_dq.parsed);
+
+    let ansi_dq_path = "SELECT 1 INTO OUTFILE \"/tmp/greendale.txt\"";
+    let insp_ansi_dq = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        ansi_dq_path,
+        Some(MysqlQuoteMode::ANSI_QUOTES),
+    );
+    assert!(!insp_ansi_dq.parsed);
+
+    let mssql_bracket_str = "SELECT [INTO OUTFILE '/tmp/greendale.txt'] FROM students";
+    let insp_mssql_str = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        mssql_bracket_str,
+        Some(MysqlQuoteMode::MSSQL),
+    );
+    assert_eq!(insp_mssql_str.risk, StatementRisk::ReadOnly);
+    assert!(insp_mssql_str.parsed);
+
+    let mssql_outfile = "SELECT [col] INTO OUTFILE '/tmp/greendale.txt' FROM students";
+    let insp_mssql_out = inspect_statement_for_engine_with_mysql_mode(
+        DbEngine::Mysql,
+        mssql_outfile,
+        Some(MysqlQuoteMode::MSSQL),
+    );
+    assert_eq!(insp_mssql_out.risk, StatementRisk::WriteDml);
+    assert!(insp_mssql_out.parsed);
+    assert_eq!(insp_mssql_out.summary, "SELECT INTO OUTFILE / DUMPFILE");
+}
