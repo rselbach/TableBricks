@@ -547,6 +547,7 @@ pub struct ExportModalState {
     pub columns: Vec<ColumnMeta>,
     pub rows: Vec<Vec<CellValue>>,
     pub format: ExportFormat,
+    pub exporting_req: Option<RequestId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2771,6 +2772,10 @@ pub struct AppState {
     pub update_bridge: Option<UpdateBridge>,
     workspace_states: HashMap<ConnectionId, ConnectionWorkspaceState>,
     workspace_load_errors: HashSet<ConnectionId>,
+    workspace_persist_failed: HashSet<ConnectionId>,
+    latest_workspace_save_req: HashMap<ConnectionId, RequestId>,
+    latest_settings_save_req: Option<RequestId>,
+    settings_backup_epoch: u64,
     workspace_autosave: WorkspaceAutosaveTimer,
     in_memory: bool,
     next_session_id: u64,
@@ -2886,6 +2891,10 @@ impl AppState {
             update_bridge: None,
             workspace_states: HashMap::new(),
             workspace_load_errors: HashSet::new(),
+            workspace_persist_failed: HashSet::new(),
+            latest_workspace_save_req: HashMap::new(),
+            latest_settings_save_req: None,
+            settings_backup_epoch: 0,
             workspace_autosave: WorkspaceAutosaveTimer::Idle,
             in_memory: false,
             next_session_id: 1,
@@ -3613,6 +3622,10 @@ impl AppState {
     }
 
     pub fn flush_session_workspace_state(&mut self, session_id: SessionId) {
+        let _flushed = self.flush_session_workspace_state_inner(session_id, false);
+    }
+
+    fn flush_session_workspace_state_inner(&mut self, session_id: SessionId, force_sync: bool) -> bool {
         let Some((scope, conn_id, conn_name, snapshot)) = self.sessions.get_mut(&session_id).and_then(|session| {
             let scope = if let Some(scope) = session.workspace_scope.clone() {
                 scope
@@ -3633,7 +3646,7 @@ impl AppState {
                 session.workspace_query_snapshot(),
             ))
         }) else {
-            return;
+            return false;
         };
         if self.workspace_state_store().is_some()
             && !self.workspace_states.contains_key(&conn_id)
@@ -3642,38 +3655,57 @@ impl AppState {
             drop(self.load_connection_workspace_state(conn_id, &conn_name));
         }
         let mut next_state = self.workspace_states.get(&conn_id).cloned().unwrap_or_default();
-        if !next_state.set_database(scope, snapshot) {
+        let changed = next_state.set_database(scope, snapshot);
+        let retry_needed = self.workspace_persist_failed.contains(&conn_id);
+        if !changed && !retry_needed {
             if let Some(session) = self.sessions.get_mut(&session_id) {
                 session.workspace_dirty = false;
             }
-            return;
+            return false;
         }
-        let store = (!self.workspace_load_errors.contains(&conn_id))
-            .then(|| self.workspace_state_store())
+        let store_dir = (!self.workspace_load_errors.contains(&conn_id) && self.persist_enabled)
+            .then(|| self.workspace_state_dir.clone())
             .flatten();
-        let Some(store) = store else {
-            if next_state.is_empty() {
-                self.workspace_states.remove(&conn_id);
-            } else {
-                self.workspace_states.insert(conn_id, next_state);
-            }
+        let Some(dir) = store_dir else {
+            self.workspace_states.insert(conn_id, next_state);
             if let Some(session) = self.sessions.get_mut(&session_id) {
                 session.workspace_dirty = false;
             }
-            return;
+            return false;
         };
-        match store.save(conn_id, &next_state) {
-            Ok(()) => {
-                if next_state.is_empty() {
-                    self.workspace_states.remove(&conn_id);
-                } else {
-                    self.workspace_states.insert(conn_id, next_state);
+        if !force_sync && self.worker.is_some() {
+            let req_id = self.alloc_req_id();
+            let sent = self.worker.as_ref().is_some_and(|worker| {
+                worker.try_send(WorkerCmd::SaveWorkspaceState {
+                    req_id,
+                    dir: dir.clone(),
+                    connection_id: conn_id,
+                    connection_name: conn_name.clone(),
+                    session_id,
+                    state: next_state.clone(),
+                })
+            });
+            if sent {
+                self.workspace_states.insert(conn_id, next_state);
+                self.latest_workspace_save_req.insert(conn_id, req_id);
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.workspace_dirty = false;
                 }
+                return true;
+            }
+        }
+        match WorkspaceStateStore::at(dir).save(conn_id, &next_state) {
+            Ok(()) => {
+                self.workspace_states.insert(conn_id, next_state);
+                self.workspace_persist_failed.remove(&conn_id);
+                self.latest_workspace_save_req.remove(&conn_id);
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.workspace_dirty = false;
                 }
             }
             Err(err) => {
+                self.workspace_states.insert(conn_id, next_state);
+                self.workspace_persist_failed.insert(conn_id);
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     session.workspace_dirty = true;
                 }
@@ -3683,14 +3715,134 @@ impl AppState {
                 );
             }
         }
+        true
+    }
+
+    fn flush_cached_workspace_state(&mut self, conn_id: ConnectionId, force_sync: bool) {
+        if self.workspace_load_errors.contains(&conn_id) || !self.persist_enabled {
+            return;
+        }
+        let Some(dir) = self.workspace_state_dir.clone() else {
+            return;
+        };
+        let Some(state) = self.workspace_states.get(&conn_id).cloned() else {
+            return;
+        };
+        let conn_name = self
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| conn_id.to_string());
+        if !force_sync && self.worker.is_some() {
+            let req_id = self.alloc_req_id();
+            let sent = self.worker.as_ref().is_some_and(|worker| {
+                worker.try_send(WorkerCmd::SaveWorkspaceState {
+                    req_id,
+                    dir: dir.clone(),
+                    connection_id: conn_id,
+                    connection_name: conn_name.clone(),
+                    session_id: SessionId::new(0),
+                    state: state.clone(),
+                })
+            });
+            if sent {
+                self.latest_workspace_save_req.insert(conn_id, req_id);
+                return;
+            }
+        }
+        match WorkspaceStateStore::at(dir).save(conn_id, &state) {
+            Ok(()) => {
+                self.workspace_persist_failed.remove(&conn_id);
+                self.latest_workspace_save_req.remove(&conn_id);
+            }
+            Err(err) => {
+                self.workspace_persist_failed.insert(conn_id);
+                self.set_notice(
+                    format!("Failed to autosave queries for \"{conn_name}\": {err}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn flush_all_workspace_states_pass(&mut self, force_sync: bool) {
+        let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let mut attempted_conns = HashSet::new();
+        for sid in session_ids {
+            let Some(conn_id) = self.sessions.get(&sid).map(|s| s.profile.id) else {
+                continue;
+            };
+            if force_sync && !self.workspace_load_errors.contains(&conn_id) {
+                self.workspace_persist_failed.insert(conn_id);
+            }
+            if self.flush_session_workspace_state_inner(sid, force_sync) {
+                attempted_conns.insert(conn_id);
+            }
+        }
+        let mut cached_conns: Vec<ConnectionId> = self
+            .workspace_persist_failed
+            .iter()
+            .copied()
+            .filter(|id| !attempted_conns.contains(id))
+            .collect();
+        if force_sync {
+            for &id in self.latest_workspace_save_req.keys() {
+                if !attempted_conns.contains(&id) && !cached_conns.contains(&id) {
+                    cached_conns.push(id);
+                }
+            }
+        }
+        for conn_id in cached_conns {
+            self.flush_cached_workspace_state(conn_id, force_sync);
+        }
+    }
+
+    fn reconcile_persistence_events(&mut self) {
+        let Some(events) = self.worker.as_ref().map(WorkerBridge::drain_persistence_events) else {
+            return;
+        };
+        for event in events {
+            match event {
+                WorkerEvent::SettingsSaved { req_id, result } => {
+                    self.handle_settings_saved(req_id, result);
+                }
+                WorkerEvent::WorkspaceStateSaved {
+                    req_id,
+                    connection_id,
+                    connection_name,
+                    session_id,
+                    result,
+                } => {
+                    self.handle_workspace_state_saved(req_id, connection_id, connection_name, session_id, result);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn flush_all_workspace_states(&mut self) {
-        let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
-        for sid in session_ids {
-            self.flush_session_workspace_state(sid);
+        let mut flush_failed = false;
+        if self.worker.is_some() {
+            if self.worker.as_ref().is_some_and(WorkerBridge::flush_file_writes) {
+                self.reconcile_persistence_events();
+            } else {
+                flush_failed = true;
+            }
         }
+        self.flush_all_workspace_states_pass(flush_failed);
         self.workspace_autosave = WorkspaceAutosaveTimer::Idle;
+        if !flush_failed && self.worker.is_some() {
+            if self.worker.as_ref().is_some_and(WorkerBridge::flush_file_writes) {
+                self.reconcile_persistence_events();
+            } else {
+                flush_failed = true;
+                self.flush_all_workspace_states_pass(true);
+            }
+        }
+        if flush_failed && self.latest_settings_save_req.take().is_some() {
+            self.persist_settings_sync();
+        }
     }
 
     fn flush_dirty_workspace_states(&mut self) {
@@ -4380,8 +4532,18 @@ impl AppState {
         self.launcher_context_menu = None;
         self.workspace_states.remove(&id);
         self.workspace_load_errors.remove(&id);
-        if let Some(store) = self.workspace_state_store() {
-            drop(store.delete(id));
+        self.workspace_persist_failed.remove(&id);
+        self.latest_workspace_save_req.remove(&id);
+        if let Some(dir) = self.persist_enabled.then(|| self.workspace_state_dir.clone()).flatten() {
+            let sent = self.worker.as_ref().is_some_and(|worker| {
+                worker.try_send(WorkerCmd::DeleteWorkspaceState {
+                    dir: dir.clone(),
+                    connection_id: id,
+                })
+            });
+            if !sent {
+                drop(WorkspaceStateStore::at(dir).delete(id));
+            }
         }
         self.set_notice(format!("Deleted connection \"{name}\""), false);
         if persist_recent {
@@ -6662,6 +6824,7 @@ impl AppState {
                     columns: page.columns.clone(),
                     rows: page.rows.clone(),
                     format: ExportFormat::Csv,
+                    exporting_req: None,
                 }
             }
             TabContent::Query(q) => {
@@ -6696,6 +6859,7 @@ impl AppState {
                     columns: res.statement.columns.clone(),
                     rows: res.statement.rows.clone(),
                     format: ExportFormat::Csv,
+                    exporting_req: None,
                 }
             }
         };
@@ -6741,42 +6905,144 @@ impl AppState {
         let OverlayState::Export(ref modal) = self.overlay else {
             return;
         };
-        let content = export_rows_for_engine(
-            modal.engine,
-            modal.format,
-            modal.schema.as_deref(),
-            &modal.table_name.text,
-            &modal.columns,
-            &modal.rows,
-        );
-        let filename = default_export_filename(&modal.table_name.text, modal.format);
-        let row_count = modal.rows.len();
+        if modal.exporting_req.is_some() {
+            return;
+        }
+        let format = modal.format;
+        let table_name = modal.table_name.text.clone();
+        let filename = default_export_filename(&table_name, format);
         let options = FileDialogOptions {
-            title: format!("Export as {}", modal.format.label()),
+            title: format!("Export as {}", format.label()),
             file_name: Some(filename),
             confirm_label: Some("Export".to_owned()),
             ..Default::default()
         }
-        .filter(modal.format.filter_name(), &[modal.format.extension()]);
+        .filter(format.filter_name(), &[format.extension()]);
 
         tx.save_file(options, move |s: &mut Self, result, _| match result {
-            Ok(Some(path)) => match atomic_write_bytes(&path, content.as_bytes()) {
-                Ok(()) => {
-                    s.overlay = OverlayState::None;
-                    s.set_notice_with_reveal(
-                        format!("Exported {row_count} rows to {}", path.display()),
-                        path,
-                    );
-                }
-                Err(err) => {
-                    s.set_notice(format!("Failed to write export file: {err}"), true);
-                }
-            },
+            Ok(Some(path)) => s.dispatch_export_to_file(path, format, table_name),
             Ok(None) => {}
             Err(err) => {
                 s.set_notice(format!("Export dialog failed: {err}"), true);
             }
         });
+    }
+
+    pub fn dispatch_export_to_file(&mut self, path: PathBuf, format: ExportFormat, table_name: String) {
+        if self.worker.is_some() {
+            let (engine, schema, columns, rows) = {
+                let OverlayState::Export(ref modal) = self.overlay else {
+                    return;
+                };
+                if modal.exporting_req.is_some() {
+                    return;
+                }
+                (
+                    modal.engine,
+                    modal.schema.clone(),
+                    modal.columns.clone(),
+                    modal.rows.clone(),
+                )
+            };
+            let req_id = self.alloc_req_id();
+            let cmd = WorkerCmd::ExportRows {
+                req_id,
+                path,
+                engine,
+                format,
+                schema,
+                table_name,
+                columns,
+                rows,
+            };
+            let unsent = match self.worker.as_ref() {
+                Some(worker) => worker.try_send_returning(cmd),
+                None => Some(cmd),
+            };
+            match unsent {
+                None => {
+                    if let OverlayState::Export(ref mut modal) = self.overlay {
+                        modal.exporting_req = Some(req_id);
+                    }
+                    return;
+                }
+                Some(WorkerCmd::ExportRows {
+                    path,
+                    engine,
+                    format,
+                    schema,
+                    table_name,
+                    columns,
+                    rows,
+                    ..
+                }) => {
+                    let row_count = rows.len();
+                    let content = export_rows_for_engine(
+                        engine,
+                        format,
+                        schema.as_deref(),
+                        &table_name,
+                        &columns,
+                        &rows,
+                    );
+                    let result = atomic_write_bytes(&path, content.as_bytes()).map_err(|e| e.to_string());
+                    self.apply_export_result(None, path, row_count, result);
+                    return;
+                }
+                Some(_) => return,
+            }
+        }
+        let (row_count, content) = {
+            let OverlayState::Export(ref modal) = self.overlay else {
+                return;
+            };
+            if modal.exporting_req.is_some() {
+                return;
+            }
+            (
+                modal.rows.len(),
+                export_rows_for_engine(
+                    modal.engine,
+                    format,
+                    modal.schema.as_deref(),
+                    &table_name,
+                    &modal.columns,
+                    &modal.rows,
+                ),
+            )
+        };
+        let result = atomic_write_bytes(&path, content.as_bytes()).map_err(|e| e.to_string());
+        self.apply_export_result(None, path, row_count, result);
+    }
+
+    fn apply_export_result(
+        &mut self,
+        req_id: Option<RequestId>,
+        path: PathBuf,
+        row_count: usize,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                if req_id.is_none()
+                    || matches!(&self.overlay, OverlayState::Export(m) if m.exporting_req == req_id)
+                {
+                    self.overlay = OverlayState::None;
+                }
+                self.set_notice_with_reveal(
+                    format!("Exported {row_count} rows to {}", path.display()),
+                    path,
+                );
+            }
+            Err(err) => {
+                if let OverlayState::Export(ref mut m) = self.overlay
+                    && (req_id.is_none() || m.exporting_req == req_id)
+                {
+                    m.exporting_req = None;
+                }
+                self.set_notice(format!("Failed to write export file: {err}"), true);
+            }
+        }
     }
 
     pub fn run_active_query(&mut self, all: bool) -> bool {
@@ -9133,7 +9399,73 @@ impl AppState {
                     }
                 }
             }
+
+            WorkerEvent::SettingsSaved { req_id, result } => {
+                self.handle_settings_saved(req_id, result);
+            }
+
+            WorkerEvent::WorkspaceStateSaved {
+                req_id,
+                connection_id,
+                connection_name,
+                session_id,
+                result,
+            } => {
+                self.handle_workspace_state_saved(req_id, connection_id, connection_name, session_id, result);
+            }
+
+            WorkerEvent::ExportCompleted {
+                req_id,
+                path,
+                row_count,
+                result,
+            } => {
+                self.apply_export_result(Some(req_id), path, row_count, result);
+            }
         }
+    }
+
+    fn handle_settings_saved(&mut self, req_id: RequestId, result: Result<(), String>) {
+        if self.latest_settings_save_req != Some(req_id) {
+            return;
+        }
+        self.latest_settings_save_req = None;
+        self.apply_settings_save_result(result);
+    }
+
+    fn handle_workspace_state_saved(
+        &mut self,
+        req_id: RequestId,
+        connection_id: ConnectionId,
+        connection_name: String,
+        session_id: SessionId,
+        result: Result<(), String>,
+    ) {
+        if self.latest_workspace_save_req.get(&connection_id) != Some(&req_id) {
+            return;
+        }
+        self.latest_workspace_save_req.remove(&connection_id);
+        match result {
+            Ok(()) => {
+                self.workspace_persist_failed.remove(&connection_id);
+            }
+            Err(err) => {
+                self.workspace_persist_failed.insert(connection_id);
+                for (sid, session) in &mut self.sessions {
+                    if *sid == session_id || session.profile.id == connection_id {
+                        session.workspace_dirty = true;
+                    }
+                }
+                self.set_notice(
+                    format!("Failed to autosave queries for \"{connection_name}\": {err}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn has_pending_settings_save(&self) -> bool {
+        self.latest_settings_save_req.is_some()
     }
 
     pub fn load_settings_from(&mut self, path: PathBuf) {
@@ -9142,6 +9474,7 @@ impl AppState {
     }
 
     fn apply_settings_load(&mut self, result: Result<AppSettings, StorageError>) {
+        self.latest_settings_save_req = None;
         match result {
             Ok(settings) => {
                 self.appearance = appearance_from_pref(settings.appearance);
@@ -9161,6 +9494,7 @@ impl AppState {
                 self.appearance = appearance_from_pref(defaults.appearance);
                 self.record_query_history = defaults.record_query_history;
                 self.settings_load_failed = true;
+                self.settings_backup_epoch = self.settings_backup_epoch.wrapping_add(1);
                 self.settings_save_error = Some(format!(
                     "Failed to load settings from disk ({err}). Query history recording has been paused until settings are saved or fixed."
                 ));
@@ -9173,18 +9507,14 @@ impl AppState {
     }
 
     pub fn persist_layout_settings(&mut self) {
-        if self.settings_save_error.is_some() {
+        if self.settings_save_error.is_some() || self.settings_load_failed {
             return;
         }
         self.persist_settings();
     }
 
-    pub fn persist_settings(&mut self) {
-        if !self.persist_enabled {
-            return;
-        }
-        let store = SettingsStore::at(self.settings_path.clone());
-        let settings = AppSettings {
+    fn current_app_settings(&self) -> AppSettings {
+        AppSettings {
             appearance: pref_from_appearance(self.appearance),
             record_query_history: self.record_query_history,
             session_rail_width: Some(
@@ -9193,12 +9523,10 @@ impl AppState {
                     .clamp(SESSION_RAIL_MIN_WIDTH, SESSION_RAIL_MAX_WIDTH) as u16,
             ),
             ..AppSettings::default()
-        };
-        let result = if self.settings_load_failed {
-            store.backup_and_save(&settings).map(|_| ())
-        } else {
-            store.save(&settings)
-        };
+        }
+    }
+
+    fn apply_settings_save_result(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => {
                 self.settings_load_failed = false;
@@ -9220,6 +9548,45 @@ impl AppState {
                 self.set_notice(format!("Failed to save settings: {err}"), true);
             }
         }
+    }
+
+    fn persist_settings_sync(&mut self) {
+        if !self.persist_enabled {
+            return;
+        }
+        let store = SettingsStore::at(self.settings_path.clone());
+        let settings = self.current_app_settings();
+        let result = if self.settings_load_failed {
+            store.backup_and_save(&settings).map(|_| ())
+        } else {
+            store.save(&settings)
+        };
+        self.apply_settings_save_result(result.map_err(|err| err.to_string()));
+    }
+
+    pub fn persist_settings(&mut self) {
+        if !self.persist_enabled {
+            return;
+        }
+        if self.worker.is_some() {
+            let req_id = self.alloc_req_id();
+            let path = self.settings_path.clone();
+            let settings = self.current_app_settings();
+            let backup_epoch = self.settings_load_failed.then_some(self.settings_backup_epoch);
+            let sent = self.worker.as_ref().is_some_and(|worker| {
+                worker.try_send(WorkerCmd::SaveSettings {
+                    req_id,
+                    path,
+                    settings,
+                    backup_epoch,
+                })
+            });
+            if sent {
+                self.latest_settings_save_req = Some(req_id);
+                return;
+            }
+        }
+        self.persist_settings_sync();
     }
 
     pub fn set_appearance(&mut self, scheme: ColorScheme, tx: &mut Tx) {
@@ -10627,5 +10994,298 @@ mod tests {
         assert_eq!(res.selection, GridSelection::Row(RowKey::Existing(0)));
         assert!(res.editing_cell.is_none());
         assert!(res.staged.has_changes());
+    }
+
+    fn drain_worker_events_in_test(s: &mut AppState) {
+        let mut tx = Tx::default();
+        s.apply_worker_events(&mut tx);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn async_settings_saves_deduplicate_corrupt_backup_and_preserve_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let corrupt = b"{greendale broken settings";
+        std::fs::write(&path, corrupt).expect("write corrupt settings");
+
+        let connector: crate::worker::SessionConnector = std::sync::Arc::new(|_, _, _| {
+            Box::pin(async { Err(DbError::ConnectionFailed("unused".to_owned())) })
+        });
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        s.store_path = dir.path().join("connections.json");
+        s.persist_enabled = true;
+        s.worker = Some(crate::worker::WorkerBridge::spawn_with_connector(connector).expect("worker"));
+        s.load_settings_from(path.clone());
+        assert!(s.settings_load_failed);
+
+        let mut tx = Tx::default();
+        s.set_appearance(ColorScheme::Light, &mut tx);
+        s.set_record_query_history(true);
+        assert!(s.has_pending_settings_save());
+        assert!(s.worker.as_ref().expect("worker").flush_file_writes());
+        drain_worker_events_in_test(&mut s);
+
+        assert!(!s.has_pending_settings_save());
+        assert!(!s.settings_load_failed);
+        assert!(s.settings_save_error.is_none());
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings.json.backup-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).expect("read backup"), corrupt);
+
+        let reloaded = SettingsStore::at(path).load().expect("reload settings");
+        assert_eq!(reloaded.appearance, AppearancePreference::Light);
+        assert!(reloaded.record_query_history);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn async_workspace_autosave_retries_after_error_and_serializes_delete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let connector: crate::worker::SessionConnector = std::sync::Arc::new(|_, _, _| {
+            Box::pin(async { Err(DbError::ConnectionFailed("unused".to_owned())) })
+        });
+        let profile = ConnectionProfile::new_sqlite("Greendale", ":memory:");
+        let conn_id = profile.id;
+        let mut s = AppState::init_in_memory(StoreData {
+            connections: vec![profile.clone()],
+            ..StoreData::default()
+        });
+        s.store_path = dir.path().join("connections.json");
+        s.persist_enabled = true;
+        s.workspace_state_dir = Some(dir.path().to_path_buf());
+        s.worker = Some(crate::worker::WorkerBridge::spawn_with_connector(connector).expect("worker"));
+
+        let sid = s.alloc_session_id();
+        let tid = s.alloc_tab_id();
+        let mut session = SessionState::new(sid, profile, RequestId::new(1));
+        session.workspace_scope = Some("sqlite".to_owned());
+        session.tabs.push(WorkspaceTab::new_query(
+            tid,
+            "Q".to_owned(),
+            "SELECT 'abed'".to_owned(),
+            None,
+        ));
+        session.active_tab = Some(tid);
+        session.workspace_dirty = true;
+        s.sessions.insert(sid, session);
+        s.workspace_states.insert(conn_id, ConnectionWorkspaceState::default());
+
+        let ws_path = dir.path().join(format!("{conn_id}.json"));
+        std::fs::create_dir(&ws_path).expect("block workspace file with dir");
+        s.flush_session_workspace_state(sid);
+        assert!(s.worker.as_ref().expect("worker").flush_file_writes());
+        // Unread save failure must be reconciled by flush_all_workspace_states and retried.
+        std::fs::remove_dir(&ws_path).expect("unblock workspace file");
+        s.flush_all_workspace_states();
+        assert!(!s.sessions[&sid].workspace_dirty);
+        assert!(ws_path.is_file());
+
+        // Enqueue a save immediately followed by deleting the connection; delete must win.
+        let tab = s
+            .sessions
+            .get_mut(&sid)
+            .and_then(SessionState::active_query_tab_mut)
+            .expect("active query tab");
+        tab.editor = TextEdit::new("SELECT 'troy'");
+        s.flush_session_workspace_state(sid);
+        assert!(s.latest_workspace_save_req.contains_key(&conn_id));
+        s.delete_connection(conn_id);
+        assert!(!s.latest_workspace_save_req.contains_key(&conn_id));
+        assert!(s.worker.as_ref().expect("worker").flush_file_writes());
+        drain_worker_events_in_test(&mut s);
+        assert!(!ws_path.exists());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn async_export_renders_and_writes_on_worker_and_handles_write_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("greendale.csv");
+        let connector: crate::worker::SessionConnector = std::sync::Arc::new(|_, _, _| {
+            Box::pin(async { Err(DbError::ConnectionFailed("unused".to_owned())) })
+        });
+        let mut s = AppState::init_in_memory(crate::scenes::sample_store_data());
+        s.worker = Some(crate::worker::WorkerBridge::spawn_with_connector(connector).expect("worker"));
+
+        let modal = ExportModalState {
+            engine: DbEngine::Sqlite,
+            source_label: "students".to_owned(),
+            scope: ExportScope::Query { total_rows_seen: 1 },
+            excludes_staged_edits: false,
+            schema: None,
+            table_name: TextEdit::new("students"),
+            columns: vec![ColumnMeta {
+                name: "full_name".to_owned(),
+                data_type: "text".to_owned(),
+                udt_name: "text".to_owned(),
+                nullable: false,
+                default_expr: None,
+                is_primary_key: false,
+                is_unique: false,
+                comment: None,
+                foreign_key: None,
+            }],
+            rows: vec![vec![CellValue::Text("Troy Barnes".to_owned())]],
+            format: ExportFormat::Csv,
+            exporting_req: None,
+        };
+        s.overlay = OverlayState::Export(Box::new(modal.clone()));
+        s.dispatch_export_to_file(out_path.clone(), ExportFormat::Csv, "students".to_owned());
+        assert!(matches!(&s.overlay, OverlayState::Export(m) if m.exporting_req.is_some()));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while matches!(s.overlay, OverlayState::Export(_)) && std::time::Instant::now() < deadline {
+            drain_worker_events_in_test(&mut s);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(s.overlay, OverlayState::None));
+        assert!(
+            std::fs::read_to_string(&out_path)
+                .expect("read export")
+                .contains("Troy Barnes")
+        );
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| !n.is_error && n.message.contains("Exported 1 rows"))
+        );
+
+        let blocked_dir = dir.path().join("blocked_export");
+        std::fs::create_dir(&blocked_dir).expect("create blocking dir");
+        s.overlay = OverlayState::Export(Box::new(modal.clone()));
+        s.dispatch_export_to_file(blocked_dir, ExportFormat::Csv, "students".to_owned());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while matches!(&s.overlay, OverlayState::Export(m) if m.exporting_req.is_some())
+            && std::time::Instant::now() < deadline
+        {
+            drain_worker_events_in_test(&mut s);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(&s.overlay, OverlayState::Export(m) if m.exporting_req.is_none()));
+        assert!(
+            s.status_notice
+                .as_ref()
+                .is_some_and(|n| n.is_error && n.message.contains("Failed to write export file:"))
+        );
+
+        // Shutdown flush must drain in-flight exports even without polling.
+        let quit_path = dir.path().join("quit-export.csv");
+        s.overlay = OverlayState::Export(Box::new(modal));
+        s.dispatch_export_to_file(quit_path.clone(), ExportFormat::Csv, "students".to_owned());
+        s.flush_all_workspace_states();
+        assert!(quit_path.is_file());
+        assert!(
+            std::fs::read_to_string(&quit_path)
+                .expect("read quit export")
+                .contains("Troy Barnes")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn async_closed_session_failed_save_retries_on_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let connector: crate::worker::SessionConnector = std::sync::Arc::new(|_, _, _| {
+            Box::pin(async { Err(DbError::ConnectionFailed("unused".to_owned())) })
+        });
+        let profile = ConnectionProfile::new_sqlite("Greendale", ":memory:");
+        let conn_id = profile.id;
+        let mut s = AppState::init_in_memory(StoreData {
+            connections: vec![profile.clone()],
+            ..StoreData::default()
+        });
+        s.store_path = dir.path().join("connections.json");
+        s.persist_enabled = true;
+        s.workspace_state_dir = Some(dir.path().to_path_buf());
+        s.worker = Some(crate::worker::WorkerBridge::spawn_with_connector(connector).expect("worker"));
+
+        let sid = s.alloc_session_id();
+        let tid = s.alloc_tab_id();
+        let mut session = SessionState::new(sid, profile, RequestId::new(1));
+        session.workspace_scope = Some("sqlite".to_owned());
+        session.tabs.push(WorkspaceTab::new_query(
+            tid,
+            "Q".to_owned(),
+            "SELECT 'britta'".to_owned(),
+            None,
+        ));
+        session.active_tab = Some(tid);
+        s.sessions.insert(sid, session);
+        s.workspace_states.insert(conn_id, ConnectionWorkspaceState::default());
+
+        let ws_path = dir.path().join(format!("{conn_id}.json"));
+        std::fs::create_dir(&ws_path).expect("block workspace file with dir");
+        let mut tx = Tx::default();
+        s.close_session(sid, &mut tx);
+        assert!(!s.sessions.contains_key(&sid));
+        assert!(s.latest_workspace_save_req.contains_key(&conn_id));
+        assert!(s.worker.as_ref().expect("worker").flush_file_writes());
+
+        std::fs::remove_dir(&ws_path).expect("unblock workspace file");
+        s.flush_all_workspace_states();
+        assert!(ws_path.is_file());
+        let loaded = WorkspaceStateStore::at(dir.path().to_path_buf())
+            .load(conn_id)
+            .expect("load retried workspace state");
+        assert_eq!(
+            loaded
+                .database("sqlite")
+                .expect("sqlite scope")
+                .query_tabs[0]
+                .sql,
+            "SELECT 'britta'"
+        );
+        assert!(!s.workspace_persist_failed.contains(&conn_id));
+
+        // Dead-worker / synchronous fallback must also cache next_state on close failure.
+        s.worker = None;
+        let profile2 = ConnectionProfile::new_sqlite("Greendale Sync", ":memory:");
+        let conn_id2 = profile2.id;
+        s.connections.push(profile2.clone());
+        let sid2 = s.alloc_session_id();
+        let tid2 = s.alloc_tab_id();
+        let mut session2 = SessionState::new(sid2, profile2, RequestId::new(2));
+        session2.workspace_scope = Some("sqlite".to_owned());
+        session2.tabs.push(WorkspaceTab::new_query(
+            tid2,
+            "Q2".to_owned(),
+            "SELECT 'annie'".to_owned(),
+            None,
+        ));
+        session2.active_tab = Some(tid2);
+        s.sessions.insert(sid2, session2);
+        s.workspace_states.insert(conn_id2, ConnectionWorkspaceState::default());
+
+        let ws_path2 = dir.path().join(format!("{conn_id2}.json"));
+        std::fs::create_dir(&ws_path2).expect("block second workspace file with dir");
+        s.close_session(sid2, &mut tx);
+        assert!(!s.sessions.contains_key(&sid2));
+        assert!(s.workspace_persist_failed.contains(&conn_id2));
+
+        std::fs::remove_dir(&ws_path2).expect("unblock second workspace file");
+        s.flush_all_workspace_states();
+        assert!(ws_path2.is_file());
+        let loaded2 = WorkspaceStateStore::at(dir.path().to_path_buf())
+            .load(conn_id2)
+            .expect("load retried sync workspace state");
+        assert_eq!(
+            loaded2
+                .database("sqlite")
+                .expect("sqlite scope")
+                .query_tabs[0]
+                .sql,
+            "SELECT 'annie'"
+        );
+        assert!(!s.workspace_persist_failed.contains(&conn_id2));
     }
 }

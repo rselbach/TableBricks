@@ -166,13 +166,18 @@ pub fn build_export_modal(modal: &ExportModalState, k: &Kit, layer: &mut Vec<El>
                 .key("export-copy-btn"),
         )
         .child(
-            Button::new("Save to File…")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::DOWNLOAD)
-                .on_press(|s: &mut AppState, tx: &mut Tx| s.save_export_to_file(tx))
-                .build(k)
-                .key("export-save-btn"),
+            Button::new(if modal.exporting_req.is_some() {
+                "Exporting…"
+            } else {
+                "Save to File…"
+            })
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::DOWNLOAD)
+            .disabled(modal.exporting_req.is_some())
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.save_export_to_file(tx))
+            .build(k)
+            .key("export-save-btn"),
         );
 
     Dialog::new("export-modal", title)

@@ -6916,6 +6916,9 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("record query history switch");
     rt.pointer_down(sw_x, sw_y);
     rt.pointer_up(sw_x, sw_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        !rt.state.has_pending_settings_save()
+    });
     rt.frame(0.1);
     assert!(!rt.state.record_query_history);
 
@@ -7004,6 +7007,9 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("record query history switch");
     rt.pointer_down(sw_x, sw_y);
     rt.pointer_up(sw_x, sw_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        !rt.state.has_pending_settings_save()
+    });
     rt.frame(0.1);
     assert!(rt.state.record_query_history);
     assert!(
@@ -7248,6 +7254,9 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("record query history switch");
     rt.pointer_down(sw_x, sw_y);
     rt.pointer_up(sw_x, sw_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        !rt.state.has_pending_settings_save()
+    });
     rt.frame(0.1);
     assert!(!rt.state.record_query_history);
     assert!(
@@ -7267,6 +7276,9 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("record query history switch on retry");
     rt.pointer_down(sw_x, sw_y);
     rt.pointer_up(sw_x, sw_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        !rt.state.has_pending_settings_save()
+    });
     rt.frame(0.1);
     assert!(rt.state.record_query_history);
     assert!(rt.state.settings_save_error.is_none());
@@ -7281,6 +7293,9 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("record query history switch for fail");
     rt.pointer_down(sw_x, sw_y);
     rt.pointer_up(sw_x, sw_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        !rt.state.has_pending_settings_save()
+    });
     rt.frame(0.1);
     assert!(rt.state.settings_save_error.is_some());
 
@@ -7293,6 +7308,9 @@ fn settings_history_toggle_persists_pauses_recording_and_omits_raw_errors() {
         .expect("record query history switch for unrelated notice");
     rt.pointer_down(sw_x, sw_y);
     rt.pointer_up(sw_x, sw_y);
+    poll_until(&mut rt, Duration::from_secs(3), |rt| {
+        !rt.state.has_pending_settings_save()
+    });
     rt.frame(0.1);
     assert!(rt.state.settings_save_error.is_none());
     assert_eq!(

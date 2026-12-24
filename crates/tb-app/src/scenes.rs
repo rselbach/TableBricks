@@ -917,6 +917,7 @@ fn scene_workspace_export_modal(s: &mut AppState) {
         columns: cols,
         rows: page.rows,
         format: ExportFormat::SqlInsert,
+        exporting_req: None,
     }));
 }
 

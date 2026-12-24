@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -6,13 +7,14 @@ use rune::Waker;
 use rune::credentials::Credentials;
 use tb_core::engine::{connect_session, test_connection};
 use tb_core::{
-    AccentColor, ColumnSummary, ConnectionId, ConnectionProfile, DatabaseInfo, DbEngine, DbError, DbObject, DbSession,
-    EnvTag, ExecutedSql, ExplainPlan, FkLookupComponent, FkPeekRow, ForeignKeyRef, MysqlQuoteMode, NewHistoryEntry,
-    PageRequest, PasswordMode, PostgresSessionMode, QueryBatchResult, QueryHistoryEntry, QueryStatementResult,
-    QueryStore, RequestId, SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo, ServerInfo, SessionId,
-    SqlSessionMode, StagedCommitBatch, TabId, TablePage, TableStructure, TransactionOutcome,
-    batch_sets_credentials_with_session_mode, build_explain_sql_for_engine,
-    evaluate_sql_safety_for_engine_with_session_mode, trim_sql_whitespace_for_engine,
+    AccentColor, AppSettings, CellValue, ColumnMeta, ColumnSummary, ConnectionId, ConnectionProfile,
+    ConnectionWorkspaceState, DatabaseInfo, DbEngine, DbError, DbObject, DbSession, EnvTag, ExecutedSql, ExplainPlan,
+    ExportFormat, FkLookupComponent, FkPeekRow, ForeignKeyRef, MysqlQuoteMode, NewHistoryEntry, PageRequest,
+    PasswordMode, PostgresSessionMode, QueryBatchResult, QueryHistoryEntry, QueryStatementResult, QueryStore,
+    RequestId, SafetyDecision, SafetyPolicy, SavedQuery, SavedQueryId, SchemaInfo, ServerInfo, SessionId,
+    SettingsStore, SqlSessionMode, StagedCommitBatch, TabId, TablePage, TableStructure, TransactionOutcome,
+    WorkspaceStateStore, atomic_write_bytes, batch_sets_credentials_with_session_mode, build_explain_sql_for_engine,
+    evaluate_sql_safety_for_engine_with_session_mode, export_rows_for_engine, trim_sql_whitespace_for_engine,
 };
 
 pub(crate) const QUERY_HISTORY_LIMIT: usize = 200;
@@ -189,6 +191,37 @@ pub enum WorkerCmd {
         fk: ForeignKeyRef,
         components: Vec<FkLookupComponent>,
     },
+    SaveSettings {
+        req_id: RequestId,
+        path: PathBuf,
+        settings: AppSettings,
+        backup_epoch: Option<u64>,
+    },
+    SaveWorkspaceState {
+        req_id: RequestId,
+        dir: PathBuf,
+        connection_id: ConnectionId,
+        connection_name: String,
+        session_id: SessionId,
+        state: ConnectionWorkspaceState,
+    },
+    DeleteWorkspaceState {
+        dir: PathBuf,
+        connection_id: ConnectionId,
+    },
+    FlushFileWrites {
+        reply: mpsc::SyncSender<()>,
+    },
+    ExportRows {
+        req_id: RequestId,
+        path: PathBuf,
+        engine: DbEngine,
+        format: ExportFormat,
+        schema: Option<String>,
+        table_name: String,
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<CellValue>>,
+    },
 }
 
 #[derive(Debug)]
@@ -355,6 +388,23 @@ pub enum WorkerEvent {
         req_id: RequestId,
         result: Result<FkPeekRow, DbError>,
         logs: Vec<ExecutedSql>,
+    },
+    SettingsSaved {
+        req_id: RequestId,
+        result: Result<(), String>,
+    },
+    WorkspaceStateSaved {
+        req_id: RequestId,
+        connection_id: ConnectionId,
+        connection_name: String,
+        session_id: SessionId,
+        result: Result<(), String>,
+    },
+    ExportCompleted {
+        req_id: RequestId,
+        path: PathBuf,
+        row_count: usize,
+        result: Result<(), String>,
     },
 }
 
@@ -595,9 +645,79 @@ impl CredentialRunner {
     }
 }
 
+enum PathTask {
+    Run(Box<dyn FnOnce() + Send + 'static>),
+    Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+#[derive(Clone, Default)]
+struct PathTaskRunner {
+    queues: Arc<std::sync::Mutex<HashMap<PathBuf, tokio::sync::mpsc::UnboundedSender<PathTask>>>>,
+}
+
+impl PathTaskRunner {
+    fn enqueue(&self, path: PathBuf, task: impl FnOnce() + Send + 'static) {
+        let mut boxed = PathTask::Run(Box::new(task));
+        let Ok(mut map) = self.queues.lock() else {
+            return;
+        };
+        if let Some(tx) = map.get(&path) {
+            match tx.send(boxed) {
+                Ok(()) => return,
+                Err(tokio::sync::mpsc::error::SendError(unsent)) => {
+                    boxed = unsent;
+                }
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathTask>();
+        drop(tx.send(boxed));
+        map.insert(path.clone(), tx);
+        let queues = Arc::clone(&self.queues);
+        tokio::spawn(async move {
+            loop {
+                let next_task = {
+                    let Ok(mut guard) = queues.lock() else {
+                        break;
+                    };
+                    if let Ok(t) = rx.try_recv() {
+                        t
+                    } else {
+                        guard.remove(&path);
+                        drop(rx);
+                        break;
+                    }
+                };
+                match next_task {
+                    PathTask::Run(f) => {
+                        drop(tokio::task::spawn_blocking(f).await);
+                    }
+                    PathTask::Barrier(reply) => {
+                        let _sent = reply.send(());
+                    }
+                }
+            }
+        });
+    }
+
+    fn enqueue_barriers(&self) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        let Ok(map) = self.queues.lock() else {
+            return Vec::new();
+        };
+        let mut waiters = Vec::with_capacity(map.len());
+        for sender in map.values() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if sender.send(PathTask::Barrier(tx)).is_ok() {
+                waiters.push(rx);
+            }
+        }
+        waiters
+    }
+}
+
 pub struct WorkerBridge {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<WorkerCmd>,
     event_rx: mpsc::Receiver<WorkerEvent>,
+    buffered_events: std::sync::Mutex<Vec<WorkerEvent>>,
     waker: Arc<std::sync::Mutex<Option<Waker>>>,
     runtime_handle: tokio::runtime::Handle,
     _thread: Option<std::thread::JoinHandle<()>>,
@@ -667,6 +787,7 @@ impl WorkerBridge {
         Some(Self {
             cmd_tx,
             event_rx,
+            buffered_events: std::sync::Mutex::new(Vec::new()),
             waker,
             runtime_handle,
             _thread: Some(thread),
@@ -691,12 +812,58 @@ impl WorkerBridge {
         self.cmd_tx.send(cmd).is_ok()
     }
 
+    pub(crate) fn try_send_returning(&self, cmd: WorkerCmd) -> Option<WorkerCmd> {
+        self.cmd_tx.send(cmd).err().map(|err| err.0)
+    }
+
+    pub fn flush_file_writes(&self) -> bool {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.cmd_tx.send(WorkerCmd::FlushFileWrites { reply: tx }).is_err() {
+            return false;
+        }
+        rx.recv().is_ok()
+    }
+
     pub fn drain_events(&self) -> Vec<WorkerEvent> {
-        let mut events = Vec::new();
+        let mut events = self
+            .buffered_events
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default();
         while let Ok(ev) = self.event_rx.try_recv() {
             events.push(ev);
         }
         events
+    }
+
+    pub(crate) fn drain_persistence_events(&self) -> Vec<WorkerEvent> {
+        let mut persistence = Vec::new();
+        let Ok(mut buffered) = self.buffered_events.lock() else {
+            return persistence;
+        };
+        let mut remaining = Vec::with_capacity(buffered.len());
+        for ev in buffered.drain(..) {
+            if matches!(
+                ev,
+                WorkerEvent::SettingsSaved { .. } | WorkerEvent::WorkspaceStateSaved { .. }
+            ) {
+                persistence.push(ev);
+            } else {
+                remaining.push(ev);
+            }
+        }
+        while let Ok(ev) = self.event_rx.try_recv() {
+            if matches!(
+                ev,
+                WorkerEvent::SettingsSaved { .. } | WorkerEvent::WorkspaceStateSaved { .. }
+            ) {
+                persistence.push(ev);
+            } else {
+                remaining.push(ev);
+            }
+        }
+        *buffered = remaining;
+        persistence
     }
 }
 
@@ -1042,6 +1209,9 @@ struct Worker {
     // Keep history reads and writes ordered through publication of their UI events.
     history_events: tokio::sync::Mutex<()>,
     credentials: CredentialRunner,
+    persistence: PathTaskRunner,
+    exports: PathTaskRunner,
+    settings_backed_up_epochs: Arc<std::sync::Mutex<HashMap<PathBuf, u64>>>,
 }
 
 enum OpenTarget {
@@ -1240,6 +1410,9 @@ async fn worker_loop(
         query_store,
         history_events: Default::default(),
         credentials,
+        persistence: PathTaskRunner::default(),
+        exports: PathTaskRunner::default(),
+        settings_backed_up_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
     });
     let mut library_task = None;
     while let Some(cmd) = cmd_rx.recv().await {
@@ -1263,6 +1436,135 @@ async fn worker_loop(
             }
             WorkerCmd::Disconnect { session_id } => {
                 worker.sessions.lock().await.remove(session_id);
+                continue;
+            }
+            WorkerCmd::SaveSettings { .. }
+            | WorkerCmd::SaveWorkspaceState { .. }
+            | WorkerCmd::DeleteWorkspaceState { .. }
+            | WorkerCmd::FlushFileWrites { .. }
+            | WorkerCmd::ExportRows { .. } => {
+                match cmd {
+                    WorkerCmd::SaveSettings {
+                        req_id,
+                        path,
+                        settings,
+                        backup_epoch,
+                    } => {
+                        let epochs = Arc::clone(&worker.settings_backed_up_epochs);
+                        let event_tx = worker.event_tx.clone();
+                        let waker = Arc::clone(&worker.waker);
+                        worker.persistence.enqueue(path.clone(), move || {
+                            let should_backup = backup_epoch.is_some_and(|epoch| {
+                                epochs
+                                    .lock()
+                                    .ok()
+                                    .is_none_or(|map| map.get(&path).copied() != Some(epoch))
+                            });
+                            let res = if should_backup {
+                                let backed_up = SettingsStore::at(path.clone())
+                                    .backup_and_save(&settings)
+                                    .map(|_| ());
+                                if backed_up.is_ok()
+                                    && let Some(epoch) = backup_epoch
+                                    && let Ok(mut map) = epochs.lock()
+                                {
+                                    map.insert(path, epoch);
+                                }
+                                backed_up
+                            } else {
+                                SettingsStore::at(path).save(&settings)
+                            };
+                            emit(
+                                &event_tx,
+                                &waker,
+                                WorkerEvent::SettingsSaved {
+                                    req_id,
+                                    result: res.map_err(|e| e.to_string()),
+                                },
+                            );
+                        });
+                    }
+                    WorkerCmd::SaveWorkspaceState {
+                        req_id,
+                        dir,
+                        connection_id,
+                        connection_name,
+                        session_id,
+                        state,
+                    } => {
+                        let store = WorkspaceStateStore::at(dir);
+                        let key = store.path_for(connection_id);
+                        let event_tx = worker.event_tx.clone();
+                        let waker = Arc::clone(&worker.waker);
+                        worker.persistence.enqueue(key, move || {
+                            let res = store.save(connection_id, &state);
+                            emit(
+                                &event_tx,
+                                &waker,
+                                WorkerEvent::WorkspaceStateSaved {
+                                    req_id,
+                                    connection_id,
+                                    connection_name,
+                                    session_id,
+                                    result: res.map_err(|e| e.to_string()),
+                                },
+                            );
+                        });
+                    }
+                    WorkerCmd::DeleteWorkspaceState { dir, connection_id } => {
+                        let store = WorkspaceStateStore::at(dir);
+                        let key = store.path_for(connection_id);
+                        worker.persistence.enqueue(key, move || {
+                            drop(store.delete(connection_id));
+                        });
+                    }
+                    WorkerCmd::FlushFileWrites { reply } => {
+                        let mut waiters = worker.persistence.enqueue_barriers();
+                        waiters.extend(worker.exports.enqueue_barriers());
+                        tokio::spawn(async move {
+                            for rx in waiters {
+                                drop(rx.await);
+                            }
+                            let _sent = reply.send(());
+                        });
+                    }
+                    WorkerCmd::ExportRows {
+                        req_id,
+                        path,
+                        engine,
+                        format,
+                        schema,
+                        table_name,
+                        columns,
+                        rows,
+                    } => {
+                        let event_tx = worker.event_tx.clone();
+                        let waker = Arc::clone(&worker.waker);
+                        worker.exports.enqueue(path.clone(), move || {
+                            let row_count = rows.len();
+                            let content = export_rows_for_engine(
+                                engine,
+                                format,
+                                schema.as_deref(),
+                                &table_name,
+                                &columns,
+                                &rows,
+                            );
+                            let result = atomic_write_bytes(&path, content.as_bytes()).map_err(|e| e.to_string());
+                            emit(
+                                &event_tx,
+                                &waker,
+                                WorkerEvent::ExportCompleted {
+                                    req_id,
+                                    path,
+                                    row_count,
+                                    result,
+                                },
+                            );
+                        });
+                    }
+                    _ => unreachable!(),
+                }
                 continue;
             }
             _ => {}
@@ -2229,7 +2531,12 @@ async fn handle_cmd(
             emit(event_tx, waker, WorkerEvent::LibraryDeleted { target, result });
         }
 
-        WorkerCmd::Disconnect { .. } => unreachable!("handled by the dispatcher"),
+        WorkerCmd::Disconnect { .. }
+        | WorkerCmd::SaveSettings { .. }
+        | WorkerCmd::SaveWorkspaceState { .. }
+        | WorkerCmd::DeleteWorkspaceState { .. }
+        | WorkerCmd::FlushFileWrites { .. }
+        | WorkerCmd::ExportRows { .. } => unreachable!("handled by the dispatcher"),
 
         WorkerCmd::TestConnection {
             req_id,
