@@ -675,6 +675,27 @@ pub fn dispatch_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     }
 }
 
+const fn action_allowed_with_overlay(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Quit
+            | Action::EditUndo
+            | Action::EditRedo
+            | Action::EditCut
+            | Action::EditCopy
+            | Action::EditPaste
+            | Action::EditDelete
+            | Action::EditSelectAll
+    )
+}
+
+pub fn dispatch_native_menu_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
+    if !matches!(s.overlay, OverlayState::None) && !action_allowed_with_overlay(action) {
+        return false;
+    }
+    dispatch_action(s, action, tx)
+}
+
 pub fn dispatch_menu_bar_action(s: &mut AppState, action: Action, tx: &mut Tx) -> bool {
     if let Some(ev) = edit_key_event(action) {
         s.menu_bar.queue_edit_key(ev, tx);
@@ -682,7 +703,7 @@ pub fn dispatch_menu_bar_action(s: &mut AppState, action: Action, tx: &mut Tx) -
     }
     s.menu_bar.close();
     s.menu_bar.restore_focus = None;
-    dispatch_action(s, action, tx)
+    dispatch_native_menu_action(s, action, tx)
 }
 
 pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -880,7 +901,7 @@ impl MenuNode {
                 ..
             } => {
                 let mut item = MenuItem::with_action(title, move |s: &mut AppState, tx: &mut Tx| {
-                    dispatch_action(s, action, tx);
+                    dispatch_native_menu_action(s, action, tx);
                 })
                 .id(id)
                 .enabled(enabled)

@@ -433,3 +433,57 @@ fn macos_info_plist_contains_native_about_panel_metadata() {
         assert!(!value.is_empty(), "empty Info.plist value for {key}");
     }
 }
+
+#[test]
+fn menu_actions_are_blocked_while_modal_overlay_is_open() {
+    let mut rt = Runtime::new(
+        build_workspace_state(),
+        views::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(platform::handle_global_key);
+    rt.poll = Some(AppState::poll);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        let conn_id = s.connections[0].id;
+        s.overlay = tb_app::state::OverlayState::PasswordPrompt(tb_app::state::PasswordPromptState {
+            session_id: None,
+            connection_id: conn_id,
+            connection_name: "Greendale".to_owned(),
+            database_override: None,
+            preferred_schema: None,
+            apply_profile: false,
+            password: TextEdit::new(""),
+            error: None,
+        });
+        for action in [
+            Action::NewConnection,
+            Action::RunCurrentQuery,
+            Action::SaveQuery,
+            Action::CloseSession,
+            Action::OpenSettings,
+        ] {
+            assert!(!platform::dispatch_native_menu_action(s, action, tx), "{action:?}");
+            assert!(matches!(s.overlay, tb_app::state::OverlayState::PasswordPrompt(_)), "{action:?}");
+            assert!(!platform::dispatch_menu_bar_action(s, action, tx), "{action:?}");
+            assert!(matches!(s.overlay, tb_app::state::OverlayState::PasswordPrompt(_)), "{action:?}");
+        }
+        assert!(platform::dispatch_native_menu_action(s, Action::EditCopy, tx));
+        assert!(platform::dispatch_native_menu_action(s, Action::Quit, tx));
+        assert!(platform::dispatch_menu_bar_action(s, Action::EditCopy, tx));
+        assert!(platform::dispatch_menu_bar_action(s, Action::Quit, tx));
+        assert!(dispatch_action(s, Action::DismissOverlay, tx));
+        assert!(matches!(s.overlay, tb_app::state::OverlayState::None));
+    });
+
+    rt.update(|s, tx| {
+        s.overlay = tb_app::state::OverlayState::Settings;
+        assert!(!platform::dispatch_native_menu_action(s, Action::NewConnection, tx));
+        assert!(!platform::dispatch_menu_bar_action(s, Action::OpenSettings, tx));
+        assert!(matches!(s.overlay, tb_app::state::OverlayState::Settings));
+        assert!(dispatch_action(s, Action::DismissOverlay, tx));
+        assert!(matches!(s.overlay, tb_app::state::OverlayState::None));
+    });
+}
